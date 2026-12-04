@@ -1044,6 +1044,29 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             else:
                 self.assertIsNone(marker)
 
+    def test_dedup_failure_is_durable_and_duplicate_is_acknowledged(self) -> None:
+        job = UploadRead(id="job-archive", kind="mod_archive", status="created",
+                         transfer_url="https://storage.example/transfer/upload",
+                         ws_url="wss://storage.example/transfer/ws/job-archive",
+                         owner_type="mod", owner_id=7, mode="create")
+        api_uploads.UPLOAD_JOBS[job.id] = job
+        row = SimpleNamespace(id=job.id, status="created")
+        session = _MutableSession(get_map={sql_catalog.UploadJob: row})
+        callback = {"job_id": job.id, "transfer_kind": "archive", "status": "failed",
+                    "mod_id": 7, "storage_layout": "dedup-v1"}
+        with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
+             patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session), \
+             patch.object(session, "commit", AsyncMock(side_effect=[RuntimeError("database failure"), None, None])):
+            with self.assertRaises(RuntimeError):
+                self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+            self.assertEqual(api_uploads.UPLOAD_JOBS[job.id].status, "created")
+            response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(api_uploads.UPLOAD_JOBS[job.id].status, "failed")
+            self.assertEqual(row.status, "failed")
+            response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+            self.assertEqual(response.status_code, 200)
+
     def test_dedup_move_pending_or_lost_reply_keeps_upload_retryable(self) -> None:
         for first in [(202, {"status": "pending"}, False), TimeoutError("lost reply")]:
             with self.subTest(first=first):

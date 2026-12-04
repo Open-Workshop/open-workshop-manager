@@ -137,6 +137,19 @@ async def _update_job_status(job_id: str, status: str) -> None:
         await session.commit()
 
 
+async def _update_job_status_durable(job_id: str, status: str) -> None:
+    """Publish the cached status only after the database has committed it."""
+    async with catalog.AsyncSessionLocal() as session:
+        row = await session.get(catalog.UploadJob, job_id)
+        if row is None:
+            raise RuntimeError("upload job disappeared before status update")
+        row.status = status
+        await session.commit()
+    job = UPLOAD_JOBS.get(job_id)
+    if job is not None:
+        UPLOAD_JOBS[job_id] = job.model_copy(update={"status": status})
+
+
 def _coerce_int(value: object | None, default: int = 0) -> int:
     try:
         if value is None:
@@ -288,7 +301,10 @@ async def _handle_archive_completion(
     status = str(payload.get("status") or "").strip().lower()
     if status != "success":
         logger.warning("transfer failed job_id=%s status=%s", job_id, status or "-")
-        await _update_job_status(job_id, "failed")
+        if payload.get("storage_layout") == "dedup-v1":
+            await _update_job_status_durable(job_id, "failed")
+        else:
+            await _update_job_status(job_id, "failed")
         return Response(status_code=202, content="Transfer failed")
 
     pack_format = str(payload.get("pack_format") or "zip").strip() or "zip"
@@ -989,6 +1005,11 @@ async def storage_transfer_completion(
     if job.status == "completed":
         return Response(status_code=200)
     if job.status == "failed":
+        if token_data.get("storage_layout") == "dedup-v1" and token_data.get("status") == "failed":
+            # Acknowledging a repeated failure is safe after the first commit;
+            # this lets Storage reconcile an interrupted response.
+            await _update_job_status_durable(job_id, "failed")
+            return Response(status_code=200)
         return Response(status_code=409)
     if job.status != "created":
         return Response(status_code=409)
