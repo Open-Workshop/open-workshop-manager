@@ -322,11 +322,20 @@ async def _handle_archive_completion(
         )
     except Exception:
         logger.exception("transfer move exception job_id=%s mod_id=%s", job_id, mod_id)
+        if payload.get("storage_layout") == "dedup-v1":
+            # The queued move may have committed even if the response was
+            # lost. Keep the upload retryable until Storage reconciles it.
+            return Response(status_code=503, headers={"Retry-After": "2"})
         await _update_job_status(job_id, "failed")
         raise standarts.GatewayTimeoutError(
             detail="Move timeout",
             instance=str(request.url),
         )
+
+    if move_code == 202 and payload.get("storage_layout") == "dedup-v1":
+        # Storage accepted the move into its single-writer queue; a retry of
+        # the same callback reconciles the eventual durable outcome.
+        return Response(status_code=503, headers={"Retry-After": "2"})
 
     if not move_ok:
         logger.warning(

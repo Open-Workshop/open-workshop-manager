@@ -1044,6 +1044,35 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             else:
                 self.assertIsNone(marker)
 
+    def test_dedup_move_pending_or_lost_reply_keeps_upload_retryable(self) -> None:
+        for first in [(202, {"status": "pending"}, False), TimeoutError("lost reply")]:
+            with self.subTest(first=first):
+                mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
+                                      condition=1, source="local", source_id=None,
+                                      game=None, size=0, size_unpacked=None)
+                session = _MutableSession(get_map={sql_catalog.Mod: mod})
+                api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
+                    id="job-archive", kind="mod_archive", status="created",
+                    transfer_url="https://storage.example/transfer/upload",
+                    ws_url="wss://storage.example/transfer/ws/job-archive",
+                    owner_type="mod", owner_id=7, mode="create",
+                )
+                callback = {"job_id": "job-archive", "transfer_kind": "archive", "status": "success",
+                            "mod_id": 7, "pack_format": "zip", "storage_layout": "dedup-v1"}
+                with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
+                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(side_effect=[first, (200, {"final_bytes": 321, "unpacked_bytes": 654}, True)])), \
+                     patch.object(api_uploads.mod_events, "publish_mod_event", AsyncMock()), \
+                     patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+                    response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+                    self.assertEqual(response.status_code, 503)
+                    self.assertEqual(response.headers["retry-after"], "2")
+                    self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "created")
+                    self.assertEqual(mod.condition, 1)
+                    response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
+                    self.assertEqual(mod.size, 321)
+
     def test_archive_transfer_completion_updates_mod_and_game(self) -> None:
         mod = SimpleNamespace(
             id=7,
