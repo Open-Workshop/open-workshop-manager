@@ -137,14 +137,23 @@ async def _update_job_status(job_id: str, status: str) -> None:
         await session.commit()
 
 
-async def _update_job_status_durable(job_id: str, status: str) -> None:
+async def _update_job_status_durable(job_id: str, status: str) -> bool:
     """Publish the cached status only after the database has committed it."""
     async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.UploadJob, job_id)
+        row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
         if row is None:
             raise RuntimeError("upload job disappeared before status update")
+        if row.status == "completed":
+            return False
         row.status = status
         await session.commit()
+    job = UPLOAD_JOBS.get(job_id)
+    if job is not None:
+        UPLOAD_JOBS[job_id] = job.model_copy(update={"status": status})
+    return True
+
+
+def _cache_committed_job_status(job_id: str, status: str) -> None:
     job = UPLOAD_JOBS.get(job_id)
     if job is not None:
         UPLOAD_JOBS[job_id] = job.model_copy(update={"status": status})
@@ -302,7 +311,8 @@ async def _handle_archive_completion(
     if status != "success":
         logger.warning("transfer failed job_id=%s status=%s", job_id, status or "-")
         if payload.get("storage_layout") == "dedup-v1":
-            await _update_job_status_durable(job_id, "failed")
+            if not await _update_job_status_durable(job_id, "failed"):
+                return Response(status_code=200)
         else:
             await _update_job_status(job_id, "failed")
         return Response(status_code=202, content="Transfer failed")
@@ -312,9 +322,23 @@ async def _handle_archive_completion(
     if mode not in VALID_UPLOAD_MODES:
         mode = "replace" if bool(payload.get("update_only") or payload.get("keep_condition")) else "create"
     update_only = mode == "replace"
+    is_dedup = payload.get("storage_layout") == "dedup-v1"
     destination_path = f"mods/{mod_id}/main.{pack_format}"
 
     async with catalog.AsyncSessionLocal() as session:
+        if is_dedup:
+            upload_row = await session.get(catalog.UploadJob, job_id)
+            if upload_row is None:
+                raise RuntimeError("upload job disappeared during finalization")
+            if upload_row.status == "completed":
+                _cache_committed_job_status(job_id, "completed")
+                return Response(status_code=200)
+            if upload_row.status != "created":
+                return Response(status_code=409)
+            if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
+                return Response(status_code=409)
+        else:
+            upload_row = None
         mod = await session.get(catalog.Mod, mod_id)
         if mod is None:
             await _update_job_status(job_id, "failed")
@@ -380,13 +404,32 @@ async def _handle_archive_completion(
     unpacked_size_value = _coerce_optional_int(unpacked_size)
 
     async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
+        if is_dedup:
+            # Lock and modify the job in the same transaction as the catalog;
+            # the preflight session is closed before the Storage request.
+            upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
+            if upload_row is None:
+                raise RuntimeError("upload job disappeared during finalization")
+            if upload_row.status == "completed":
+                _cache_committed_job_status(job_id, "completed")
+                return Response(status_code=200)
+            if upload_row.status != "created":
+                return Response(status_code=409)
+            if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
+                return Response(status_code=409)
+            mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
+        else:
+            upload_row = None
+            mod = await session.get(catalog.Mod, mod_id)
         if mod is None:
-            await _update_job_status(job_id, "failed")
+            if not is_dedup:
+                await _update_job_status(job_id, "failed")
             raise standarts.NotFoundError(
                 detail="Mod not found",
                 instance=str(request.url),
             )
+        if is_dedup:
+            _validate_mod_archive_mode(request, mod=mod, mode=mode)
 
         if update_only:
             update_values: dict[str, object] = {
@@ -398,7 +441,11 @@ async def _handle_archive_completion(
             await session.execute(
                 update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
             )
+            if upload_row is not None:
+                upload_row.status = "completed"
             await session.commit()
+            if upload_row is not None:
+                _cache_committed_job_status(job_id, "completed")
             await mod_events.publish_mod_event(
                 mod_events.MOD_EVENT_CHANGED,
                 mod_id,
@@ -406,7 +453,8 @@ async def _handle_archive_completion(
                 mod_description,
                 mod_public,
             )
-            await _update_job_status(job_id, "completed")
+            if not is_dedup:
+                await _update_job_status(job_id, "completed")
             return Response(status_code=200)
 
         if mod_source != "local" and mod_source_id is not None:
@@ -487,7 +535,11 @@ async def _handle_archive_completion(
                     }
                 )
             )
+        if upload_row is not None:
+            upload_row.status = "completed"
         await session.commit()
+        if upload_row is not None:
+            _cache_committed_job_status(job_id, "completed")
 
     await mod_events.publish_mod_event(
         mod_events.MOD_EVENT_ADDED,
@@ -496,7 +548,8 @@ async def _handle_archive_completion(
         mod_description,
         mod_public,
     )
-    await _update_job_status(job_id, "completed")
+    if not is_dedup:
+        await _update_job_status(job_id, "completed")
     return Response(status_code=200)
 
 
@@ -1002,6 +1055,14 @@ async def storage_transfer_completion(
     job = await _load_job(job_id)
     if job is None:
         _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
+    if token_data.get("storage_layout") == "dedup-v1":
+        # Another Manager worker may have finished the upload while this
+        # process still has an older value in its in-memory job cache.
+        async with catalog.AsyncSessionLocal() as session:
+            upload_row = await session.get(catalog.UploadJob, job_id)
+            if upload_row is None:
+                _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
+            job = job.model_copy(update={"status": upload_row.status})
     if job.status == "completed":
         return Response(status_code=200)
     if job.status == "failed":

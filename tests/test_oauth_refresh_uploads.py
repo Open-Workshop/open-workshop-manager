@@ -188,7 +188,7 @@ class _MutableSession:
         first_value = self.execute_first_values.pop(0) if self.execute_first_values else None
         return _DummyResult(first_value)
 
-    async def get(self, entity, ident) -> object | None:
+    async def get(self, entity, ident, **kwargs) -> object | None:
         return self._resolve_target(entity, ident)
 
     def add(self, obj) -> None:
@@ -1060,6 +1060,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
             self.assertEqual(api_uploads.UPLOAD_JOBS[job.id].status, "created")
+            # The fake session does not implement database rollback.
+            row.status = "created"
             response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
             self.assertEqual(response.status_code, 202)
             self.assertEqual(api_uploads.UPLOAD_JOBS[job.id].status, "failed")
@@ -1073,7 +1075,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
                                       game=None, size=0, size_unpacked=None)
-                session = _MutableSession(get_map={sql_catalog.Mod: mod})
+                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+                                      owner_type="mod", owner_id=7, mode="create")
+                session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
                 api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
                     id="job-archive", kind="mod_archive", status="created",
                     transfer_url="https://storage.example/transfer/upload",
@@ -1095,6 +1099,11 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
                     self.assertEqual(mod.size, 321)
+                    # A different worker can still have an outdated cached job.
+                    api_uploads.UPLOAD_JOBS["job-archive"] = api_uploads.UPLOAD_JOBS["job-archive"].model_copy(update={"status": "created"})
+                    response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(row.status, "completed")
 
     def test_archive_transfer_completion_updates_mod_and_game(self) -> None:
         mod = SimpleNamespace(
