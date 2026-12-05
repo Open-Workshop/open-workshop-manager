@@ -830,6 +830,23 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(access_mods.await_args.kwargs["mods_ids"], [7])
         self.assertTrue(access_mods.await_args.kwargs["edit"])
 
+    def test_get_upload_refreshes_status_changed_by_another_worker(self) -> None:
+        cached = UploadRead(
+            id="job-db", kind="mod_archive", status="created",
+            transfer_url="https://storage.example/upload",
+            ws_url="wss://storage.example/ws/job-db",
+            owner_type="mod", owner_id=7, mode="create",
+        )
+        api_uploads.UPLOAD_JOBS[cached.id] = cached
+        row = SimpleNamespace(**cached.model_dump())
+        row.status = "completed"
+        session = _MutableSession(get_map={sql_catalog.UploadJob: row})
+        with patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)), \
+             patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+            response = self.client.get("/uploads/job-db")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "completed")
+
     def test_profile_patch_allows_clearing_mute_until(self) -> None:
         profile_row = SimpleNamespace(
             id=7,

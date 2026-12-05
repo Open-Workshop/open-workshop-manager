@@ -112,8 +112,8 @@ def _upload_row(job: UploadRead) -> catalog.UploadJob:
     )
 
 
-async def _load_job(job_id: str) -> UploadRead | None:
-    job = UPLOAD_JOBS.get(job_id)
+async def _load_job(job_id: str, *, fresh: bool = False) -> UploadRead | None:
+    job = None if fresh else UPLOAD_JOBS.get(job_id)
     if job is None:
         async with catalog.AsyncSessionLocal() as session:
             row = await session.get(catalog.UploadJob, job_id)
@@ -1018,7 +1018,9 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
     responses={404: UPLOAD_NOT_FOUND_RESPONSE},
 )
 async def get_upload(request: Request, upload_id: str) -> UploadStatusRead:
-    job = await _load_job(upload_id)
+    # Upload completion can be handled by another worker; a process-local
+    # cached snapshot must not make the user poll a stale status indefinitely.
+    job = await _load_job(upload_id, fresh=True)
     if job is None:
         _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
     await _require_upload_access(request, job)
