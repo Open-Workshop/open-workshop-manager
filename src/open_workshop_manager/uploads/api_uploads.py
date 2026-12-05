@@ -327,7 +327,9 @@ async def _handle_archive_completion(
 
     async with catalog.AsyncSessionLocal() as session:
         if is_dedup:
-            upload_row = await session.get(catalog.UploadJob, job_id)
+            # Keep the job stable through the corresponding mod check. A
+            # different callback may otherwise finish between the two reads.
+            upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
             if upload_row is None:
                 raise RuntimeError("upload job disappeared during finalization")
             if upload_row.status == "completed":
@@ -339,9 +341,10 @@ async def _handle_archive_completion(
                 return Response(status_code=409)
         else:
             upload_row = None
-        mod = await session.get(catalog.Mod, mod_id)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=is_dedup)
         if mod is None:
-            await _update_job_status(job_id, "failed")
+            if not is_dedup:
+                await _update_job_status(job_id, "failed")
             raise standarts.NotFoundError(
                 detail="Mod not found",
                 instance=str(request.url),
@@ -384,6 +387,14 @@ async def _handle_archive_completion(
             move_code,
             move_payload,
         )
+        if is_dedup:
+            if move_code == 409:
+                if not await _update_job_status_durable(job_id, "failed"):
+                    return Response(status_code=200)
+                return Response(status_code=202, content="Transfer move conflict")
+            # A temporary Storage or proxy failure does not establish that the
+            # queued move failed. Retry with the same stable request ID.
+            return Response(status_code=503, headers={"Retry-After": "2"})
         await _update_job_status(job_id, "failed")
         raise standarts.InternalServerError(
             detail="Move failed",

@@ -1087,7 +1087,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
 
     def test_dedup_move_pending_or_lost_reply_keeps_upload_retryable(self) -> None:
-        for first in [(202, {"status": "pending"}, False), TimeoutError("lost reply")]:
+        for first in [(202, {"status": "pending"}, False), (503, {}, False), TimeoutError("lost reply")]:
             with self.subTest(first=first):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
@@ -1121,6 +1121,32 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(row.status, "completed")
+
+    def test_dedup_move_conflict_does_not_overwrite_concurrent_success(self) -> None:
+        mod = SimpleNamespace(id=7, name="Mod", description=None, public=0,
+                              condition=1, source="local", source_id=None,
+                              game=None, size=0, size_unpacked=None)
+        row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+                              owner_type="mod", owner_id=7, mode="create")
+        session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
+        api_uploads.UPLOAD_JOBS[row.id] = UploadRead(
+            id=row.id, kind="mod_archive", status="created",
+            transfer_url="https://storage.example/upload", ws_url="wss://storage.example/ws",
+            owner_type="mod", owner_id=7, mode="create",
+        )
+        callback = {"job_id": row.id, "transfer_kind": "archive", "status": "success",
+                    "mod_id": 7, "mode": "create", "storage_layout": "dedup-v1"}
+
+        async def conflicting_move(**_kwargs):
+            row.status = "completed"  # Another worker committed first.
+            return 409, {}, False
+
+        with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
+             patch.object(api_uploads.tools, "storage_job_move", side_effect=conflicting_move), \
+             patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+            response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(row.status, "completed")
 
     def test_archive_transfer_completion_updates_mod_and_game(self) -> None:
         mod = SimpleNamespace(
