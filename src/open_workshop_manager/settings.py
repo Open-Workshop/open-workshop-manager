@@ -83,16 +83,16 @@ def _read_list(name: str, default: list[str], legacy_name: str | None = None) ->
 yandex_client_id = _read_str("YANDEX_CLIENT_ID", "", "yandex_client_id")
 yandex_client_secret = _read_str("YANDEX_CLIENT_SECRET", "", "yandex_client_secret")
 
-STORAGE_URL = _read_str("STORAGE_URL", "http://127.0.0.1:7070")
+STORAGE_URL = _read_str("STORAGE_URL")
 API_BASE_URL = _read_str("API_BASE_URL", "https://api.openworkshop.miskler.ru")
 ACCESS_SERVICE_URL = _read_str("ACCESS_SERVICE_URL", "http://127.0.0.1:7777")
 ACCESS_CALLBACK_TOKEN = _read_str("ACCESS_CALLBACK_TOKEN", "", "access_callback_token")
 ACCESS_TIMEOUT_SECONDS = _read_int("ACCESS_TIMEOUT_SECONDS", 30)
 SESSION_TOUCH_INTERVAL_SECONDS = _read_int("SESSION_TOUCH_INTERVAL_SECONDS", 60)
 TRANSFER_JWT_SECRET = _read_str("TRANSFER_JWT_SECRET", "")
-TRANSFER_JWT_TTL_SECONDS = _read_int("TRANSFER_JWT_TTL_SECONDS", 900)
-STORAGE_TIMEOUT_SECONDS = _read_int("STORAGE_TIMEOUT_SECONDS", 1800)
-STORAGE_DELETE_TIMEOUT_SECONDS = _read_int("STORAGE_DELETE_TIMEOUT_SECONDS", 30)
+TRANSFER_JWT_TTL_SECONDS = _read("TRANSFER_JWT_TTL_SECONDS")
+STORAGE_TIMEOUT_SECONDS = _read("STORAGE_TIMEOUT_SECONDS")
+STORAGE_DELETE_TIMEOUT_SECONDS = _read("STORAGE_DELETE_TIMEOUT_SECONDS")
 
 
 def _required_positive_int(name: str) -> int:
@@ -104,6 +104,28 @@ def _required_positive_int(name: str) -> int:
     if limit <= 0:
         raise ValueError(f"{name} must be configured as a positive integer")
     return limit
+
+
+def _required_setting_int(name: str, value: object) -> int:
+    try:
+        parsed = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        parsed = 0
+    if parsed <= 0:
+        raise ValueError(f"{name} must be configured as a positive integer")
+    return parsed
+
+
+def transfer_jwt_ttl_seconds() -> int:
+    return _required_setting_int("TRANSFER_JWT_TTL_SECONDS", TRANSFER_JWT_TTL_SECONDS)
+
+
+def storage_timeout_seconds() -> int:
+    return _required_setting_int("STORAGE_TIMEOUT_SECONDS", STORAGE_TIMEOUT_SECONDS)
+
+
+def storage_delete_timeout_seconds() -> int:
+    return _required_setting_int("STORAGE_DELETE_TIMEOUT_SECONDS", STORAGE_DELETE_TIMEOUT_SECONDS)
 
 
 def provider_avatar_max_bytes() -> int:

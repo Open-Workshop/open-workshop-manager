@@ -59,6 +59,7 @@ class HealthzTests(unittest.TestCase):
             patch.object(main.config, "storage_callback_retry_seconds", return_value=2),
             patch.object(main.config, "storage_manage_token", "test-manage-token"),
             patch.object(main.config, "TRANSFER_JWT_SECRET", "test-transfer-secret"),
+            patch.object(main.config, "STORAGE_URL", "http://localhost:7070"),
         ):
             with TestClient(main.app) as client:
                 response = client.get("/healthz")
@@ -68,6 +69,20 @@ class HealthzTests(unittest.TestCase):
 
 
 class CleanupTracingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_storage_runtime_settings_are_required_at_startup(self) -> None:
+        for missing in ("TRANSFER_JWT_TTL_SECONDS", "STORAGE_TIMEOUT_SECONDS", "STORAGE_DELETE_TIMEOUT_SECONDS"):
+            with self.subTest(missing=missing), \
+                 patch.object(main.config, "provider_avatar_max_bytes", return_value=1024), \
+                 patch.object(main.config, "provider_avatar_retry_seconds", return_value=5), \
+                 patch.object(main.config, "provider_avatar_timeout_seconds", return_value=5), \
+                 patch.object(main.config, "storage_callback_retry_seconds", return_value=2), \
+                 patch.object(main.config, "TRANSFER_JWT_TTL_SECONDS", 60), \
+                 patch.object(main.config, "STORAGE_TIMEOUT_SECONDS", 60), \
+                 patch.object(main.config, "STORAGE_DELETE_TIMEOUT_SECONDS", 60), \
+                 patch.object(main.config, missing, None):
+                with self.assertRaisesRegex(ValueError, missing):
+                    await main._start_cleanup_task()
+
     async def test_database_work_shares_the_background_trace(self) -> None:
         exporter = InMemorySpanExporter()
         provider = TracerProvider()

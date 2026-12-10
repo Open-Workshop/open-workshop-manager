@@ -709,11 +709,7 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         _invalid_upload_payload(request)
 
     job_id = uuid.uuid4().hex
-    ttl_raw = getattr(config, "TRANSFER_JWT_TTL_SECONDS", 900)
-    try:
-        ttl_seconds = int(ttl_raw)
-    except (TypeError, ValueError):
-        ttl_seconds = 900
+    ttl_seconds = config.transfer_jwt_ttl_seconds()
     expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
         seconds=ttl_seconds
     )
@@ -737,7 +733,6 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
                 "transfer_kind": "archive",
                 "mod_id": payload.owner_id,
                 "pack_format": payload.format or "zip",
-                "pack_level": _coerce_int(payload.compression_level, default=3),
                 "update_only": mode == "replace",
                 "mode": mode,
             },
@@ -991,8 +986,11 @@ async def renew_upload_credential(request: Request, upload_id: str) -> UploadRea
             code="UPLOAD_NOT_PENDING", instance=str(request.url),
         )
     secret = getattr(config, "TRANSFER_JWT_SECRET", None)
-    ttl = getattr(config, "TRANSFER_JWT_TTL_SECONDS", None)
-    if not secret or not isinstance(ttl, int) or ttl <= 0:
+    try:
+        ttl = config.transfer_jwt_ttl_seconds()
+    except ValueError:
+        ttl = None
+    if not secret or ttl is None:
         raise standarts.InternalServerError(detail="Transfer signing configuration unavailable.", instance=str(request.url), code="STORAGE_UNAVAILABLE")
     try:
         old_tokens = parse_qs(urlsplit(job.transfer_url).query).get("token", [])

@@ -691,14 +691,15 @@ async def storage_file_delete(type: str, path: str) -> bool:
 
 async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     """Use one stable request ID until Loader confirms the queued operation."""
-    if not config.storage_manage_token or config.STORAGE_DELETE_TIMEOUT_SECONDS <= 0:
+    if not config.storage_manage_token:
         logger.error("Deduplicated storage deletion is not configured")
         return False
     request_id = str(uuid.uuid4())
-    timeout = aiohttp.ClientTimeout(total=config.STORAGE_DELETE_TIMEOUT_SECONDS)
+    timeout_seconds = config.storage_delete_timeout_seconds()
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     data = {"type": storage_type, "path": path, "token": config.storage_manage_token, "request_id": request_id}
     try:
-        async with asyncio.timeout(config.STORAGE_DELETE_TIMEOUT_SECONDS):
+        async with asyncio.timeout(timeout_seconds):
             async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
                 while True:
                     async with session.post(f"{config.STORAGE_URL}/transfer/delete", data=data, timeout=timeout) as response:
@@ -723,45 +724,11 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
         return False
 
 
-async def storage_job_repack(
-    job_id: str, pack_format: str = "zip", pack_level: int = 3
-) -> tuple[int, dict | str, bool]:
-    real_url = f"{config.STORAGE_URL}/transfer/repack"
-    timeout_raw = getattr(config, "STORAGE_TIMEOUT_SECONDS", 1800)
-    try:
-        timeout_seconds = int(timeout_raw)
-    except (TypeError, ValueError):
-        timeout_seconds = 1800
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-
-    async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
-        async with session.post(
-            real_url,
-            timeout=timeout,
-            data={
-                "job_id": job_id,
-                "format": pack_format,
-                "compression_level": pack_level,
-                "token": config.storage_manage_token,
-            },
-        ) as resp:
-            body = await resp.text()
-            try:
-                payload = json.loads(body)
-            except json.JSONDecodeError:
-                payload = body
-            return resp.status, payload, resp.status == 200
-
-
 async def storage_job_move(
     job_id: str, type: str, path: str
 ) -> tuple[int, dict | str, bool]:
     real_url = f"{config.STORAGE_URL}/transfer/move"
-    timeout_raw = getattr(config, "STORAGE_TIMEOUT_SECONDS", 1800)
-    try:
-        timeout_seconds = int(timeout_raw)
-    except (TypeError, ValueError):
-        timeout_seconds = 1800
+    timeout_seconds = config.storage_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
 
     async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
@@ -785,7 +752,8 @@ async def storage_job_move(
 
 async def storage_retire_abandoned_job(job_id: str) -> bool:
     """Retire an inactive job in Loader; all uncertain outcomes are retried."""
-    timeout = aiohttp.ClientTimeout(total=config.STORAGE_DELETE_TIMEOUT_SECONDS)
+    timeout_seconds = config.storage_delete_timeout_seconds()
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
         async with session.post(
             f"{config.STORAGE_URL}/transfer/abandon",

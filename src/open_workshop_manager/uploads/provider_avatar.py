@@ -38,9 +38,7 @@ def _now() -> datetime.datetime:
 
 
 def _job(job_id: str, user_id: int) -> catalog.UploadJob:
-    ttl = config.TRANSFER_JWT_TTL_SECONDS
-    if not isinstance(ttl, int) or ttl <= 0:
-        raise ValueError("TRANSFER_JWT_TTL_SECONDS must be positive")
+    ttl = config.transfer_jwt_ttl_seconds()
     return catalog.UploadJob(
         id=job_id, kind="profile_avatar", status="created",
         transfer_url=f"{config.STORAGE_URL}/transfer/upload", ws_url="",
@@ -97,7 +95,7 @@ async def _next() -> _Import | None:
             await session.commit()
             return None
         row.next_attempt_at = _now() + datetime.timedelta(seconds=config.provider_avatar_retry_seconds())
-        job.expires_at = _now() + datetime.timedelta(seconds=config.TRANSFER_JWT_TTL_SECONDS)
+        job.expires_at = _now() + datetime.timedelta(seconds=config.transfer_jwt_ttl_seconds())
         result = _Import(str(row.id), str(row.job_id), int(row.user_id), str(row.source_url), int(row.max_bytes), bool(row.reset_pending))
         await session.commit()
         return result
@@ -136,7 +134,7 @@ async def _rotate(item: _Import) -> None:
 
 
 def _token(item: _Import) -> str:
-    ttl = config.TRANSFER_JWT_TTL_SECONDS
+    ttl = config.transfer_jwt_ttl_seconds()
     token = tools.create_transfer_jwt({
         "job_id": item.job_id, "aud": "storage", "iss": "manager",
         "transfer_kind": "img", "storage_type": "avatar", "file_kind": "img",
