@@ -622,7 +622,6 @@ class UploadCreate(ApiModel):
     owner_id: int | None = Field(default=None, ge=1)
     mode: Literal["create", "replace"]
     format: str | None = Field(default=None, min_length=1, max_length=16)
-    compression_level: int | None = Field(default=None, ge=0, le=9)
     resource_owner_type: Literal["mods", "games", "modpacks"] | None = None
     resource_owner_id: int | None = Field(default=None, ge=1)
     resource_type: str | None = Field(
