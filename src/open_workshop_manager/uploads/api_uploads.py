@@ -707,6 +707,12 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         _invalid_upload_payload(request)
     if kind != "resource_image" and payload.resource_sort_order is not None:
         _invalid_upload_payload(request)
+    # Storage controls compression. The old per-upload repack option is no
+    # longer supported; reject it instead of silently ignoring the request.
+    if payload.compression_level is not None:
+        _invalid_upload_payload(request)
+    if kind == "mod_archive" and payload.format not in (None, "zip"):
+        _invalid_upload_payload(request)
 
     job_id = uuid.uuid4().hex
     ttl_seconds = config.transfer_jwt_ttl_seconds()

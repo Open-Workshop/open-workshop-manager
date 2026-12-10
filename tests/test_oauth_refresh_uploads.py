@@ -782,6 +782,18 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(captured_payload["target_path"], "7.webp")
         access_profile.assert_awaited_once()
 
+    def test_mod_upload_rejects_old_repacking_options(self) -> None:
+        for extra in ({"compression_level": 3}, {"format": "rar"}):
+            with self.subTest(extra=extra), \
+                 patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"), \
+                 patch.object(api_uploads.tools, "access_mods", AsyncMock()) as access:
+                response = self.client.post("/uploads", json={
+                    "kind": "mod_archive", "owner_type": "mod", "owner_id": 7,
+                    "mode": "create", **extra,
+                })
+                self.assertEqual(response.status_code, 400)
+                access.assert_not_awaited()
+
     def test_mod_archive_create_rejects_published_mod(self) -> None:
         mod = SimpleNamespace(
             id=7,
