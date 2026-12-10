@@ -930,6 +930,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
              patch.object(api_uploads.config, "STORAGE_URL", "https://storage.example"):
             response = self.client.post("/uploads/abcd1234/credential")
         self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["transfer_url"].startswith("https://storage.example/transfer/upload?"))
+        self.assertTrue(response.json()["ws_url"].startswith("https://storage.example/transfer/ws/"))
         token = api_uploads.parse_qs(api_uploads.urlsplit(response.json()["transfer_url"]).query)["token"][0]
         renewed = api_uploads.jwt.decode(token, secret, algorithms=["HS256"], audience="storage", issuer="manager")
         for name in ("job_id", "transfer_kind", "mod_id", "mode", "pack_format"):
