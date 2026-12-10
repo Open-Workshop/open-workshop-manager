@@ -385,18 +385,15 @@ async def _handle_archive_completion(
         # queued move failed. Retry with the same stable request ID.
         return _retry_callback()
 
-    final_size = None
-    unpacked_size = None
-    if isinstance(move_payload, dict):
-        final_size = move_payload.get("final_bytes")
-        unpacked_size = move_payload.get("unpacked_bytes")
-    if final_size is None:
-        final_size = payload.get("bytes", 0)
-    if unpacked_size is None:
-        unpacked_size = payload.get("unpacked_bytes")
-
-    final_size_value = _coerce_int(final_size, default=0)
-    unpacked_size_value = _coerce_optional_int(unpacked_size)
+    final_size_value = _coerce_optional_int(
+        move_payload.get("final_bytes") if isinstance(move_payload, dict) else None
+    )
+    unpacked_size_value = _coerce_optional_int(
+        move_payload.get("unpacked_bytes") if isinstance(move_payload, dict) else None
+    )
+    if final_size_value is None or final_size_value == 0 or unpacked_size_value is None:
+        logger.warning("archive move returned invalid sizes job_id=%s", job_id)
+        return _retry_callback()
 
     async with catalog.AsyncSessionLocal() as session:
         # Lock and modify the job in the same transaction as the catalog;

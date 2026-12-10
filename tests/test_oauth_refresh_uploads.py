@@ -1259,6 +1259,31 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(row.status, "completed")
 
+    def test_archive_move_with_invalid_sizes_is_retried_without_publishing(self) -> None:
+        for result in ({}, {"final_bytes": 0, "unpacked_bytes": 7},
+                       {"final_bytes": 321}, {"final_bytes": 321, "unpacked_bytes": -1}):
+            with self.subTest(result=result):
+                mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
+                                      condition=1, source="local", source_id=None,
+                                      game=None, size=0, size_unpacked=None)
+                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+                                      owner_type="mod", owner_id=7, mode="create",
+                                      transfer_url="https://storage.example/transfer/upload",
+                                      ws_url="wss://storage.example/transfer/ws/job-archive")
+                session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
+                callback = {"job_id": row.id, "transfer_kind": "archive", "status": "success",
+                            "mod_id": 7, "mode": "create", "pack_format": "zip",
+                            "storage_layout": "dedup-v1", "bytes": 321, "unpacked_bytes": 654}
+                with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
+                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(return_value=(200, result, True))), \
+                     patch.object(api_uploads.mod_events, "publish_mod_event", AsyncMock()) as publish, \
+                     patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+                    response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(row.status, "created")
+                self.assertEqual(mod.condition, 1)
+                publish.assert_not_awaited()
+
     def test_dedup_move_conflict_does_not_overwrite_concurrent_success(self) -> None:
         mod = SimpleNamespace(id=7, name="Mod", description=None, public=0,
                               condition=1, source="local", source_id=None,
