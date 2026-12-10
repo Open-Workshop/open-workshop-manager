@@ -4,7 +4,7 @@ import hashlib
 import json
 import logging
 import secrets
-from io import BytesIO
+import uuid
 from typing import Literal, Sequence, overload
 
 import aiohttp
@@ -671,38 +671,6 @@ async def check_game_exists(game_id: int) -> bool:
         return bool(result)
 
 
-async def storage_file_upload(
-    type: str, path: str, file: BytesIO, file_kind: str = "bin"
-) -> tuple[int, str, bool]:
-    """
-    Uploads a file to the storage service.
-
-    Args:
-        type (str): The type of the file.
-        path (str): Path of the file to be uploaded.
-        file (BytesIO): The file content to be uploaded.
-
-    Returns:
-        bool | str: False if the file upload failed.
-                    If the file was uploaded successfully, the response body is returned as a path to the uploaded file.
-    """
-
-    real_url = f"{config.STORAGE_URL}/upload"
-
-    async with outbound_http.session_scope(name="storage") as session:
-        async with session.post(
-            real_url,
-            data={
-                "file": file,
-                "type": type,
-                "path": path,
-                "file_kind": file_kind,
-                "token": config.storage_upload_token,
-            },
-        ) as resp:
-            return resp.status, str(await resp.text()), resp.status == 201
-
-
 async def storage_file_delete(type: str, path: str) -> bool:
     """
     Deletes a file from the storage.
@@ -715,59 +683,43 @@ async def storage_file_delete(type: str, path: str) -> bool:
         bool: True if the file was successfully deleted, False otherwise.
     """
 
-    real_url = f"{config.STORAGE_URL}/delete"
-    timeout_raw = getattr(config, "STORAGE_DELETE_TIMEOUT_SECONDS", 30)
-    try:
-        timeout_seconds = int(timeout_raw)
-    except (TypeError, ValueError):
-        timeout_seconds = 30
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-
-    try:
-        async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
-            async with session.delete(
-                real_url,
-                timeout=timeout,
-                data={
-                    "type": type,
-                    "path": path,
-                    "token": config.storage_delete_token,
-                },
-            ) as resp:
-                if resp.status in [404, 200]:
-                    logger.info(
-                        "Storage delete result type=%s path=%s status=%s",
-                        type,
-                        path,
-                        resp.status,
-                    )
-                    return True
-
-                body = await resp.text()
-                logger.warning(
-                    "Storage delete failed type=%s path=%s status=%s body=%s",
-                    type,
-                    path,
-                    resp.status,
-                    body,
-                )
-                return False
-    except asyncio.TimeoutError:
-        logger.warning(
-            "Storage delete timeout type=%s path=%s timeout=%ss",
-            type,
-            path,
-            timeout_seconds,
-        )
+    if type not in {"archive", "resource", "avatar"}:
+        logger.error("Unknown storage type for deletion: %s", type)
         return False
-    except aiohttp.ClientError as exc:
-        logger.warning(
-            "Storage delete client error type=%s path=%s timeout=%ss error=%s",
-            type,
-            path,
-            timeout_seconds,
-            exc,
-        )
+    return await _storage_delete_dedup_file(type, path)
+
+
+async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
+    """Use one stable request ID until Loader confirms the queued operation."""
+    if not config.storage_manage_token or config.STORAGE_DELETE_TIMEOUT_SECONDS <= 0:
+        logger.error("Deduplicated storage deletion is not configured")
+        return False
+    request_id = str(uuid.uuid4())
+    timeout = aiohttp.ClientTimeout(total=config.STORAGE_DELETE_TIMEOUT_SECONDS)
+    data = {"type": storage_type, "path": path, "token": config.storage_manage_token, "request_id": request_id}
+    try:
+        async with asyncio.timeout(config.STORAGE_DELETE_TIMEOUT_SECONDS):
+            async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
+                while True:
+                    async with session.post(f"{config.STORAGE_URL}/transfer/delete", data=data, timeout=timeout) as response:
+                        if response.status == 200:
+                            payload = await response.json()
+                            expected_operation = "delete" if storage_type == "archive" else "delete_file"
+                            return isinstance(payload, dict) and payload.get("operation") == expected_operation and payload.get("object_key") == f"{storage_type}/{path}"
+                        if response.status != 202:
+                            logger.warning("Queued storage delete failed type=%s status=%s", storage_type, response.status)
+                            return False
+                        payload = await response.json()
+                        if not isinstance(payload, dict) or payload.get("request_id") != request_id or payload.get("status") not in {"queued", "running"}:
+                            logger.warning("Queued storage delete returned an invalid job")
+                            return False
+                        retry = response.headers.get("Retry-After", "")
+                        if not retry.isascii() or not retry.isdigit() or int(retry) <= 0:
+                            logger.warning("Queued storage delete returned an invalid retry interval")
+                            return False
+                    await asyncio.sleep(int(retry))
+    except (TimeoutError, aiohttp.ClientError, ValueError, TypeError):
+        logger.warning("Queued storage delete could not be confirmed type=%s", storage_type)
         return False
 
 
@@ -829,6 +781,18 @@ async def storage_job_move(
             except json.JSONDecodeError:
                 payload = body
             return resp.status, payload, resp.status == 200
+
+
+async def storage_retire_abandoned_job(job_id: str) -> bool:
+    """Retire an inactive job in Loader; all uncertain outcomes are retried."""
+    timeout = aiohttp.ClientTimeout(total=config.STORAGE_DELETE_TIMEOUT_SECONDS)
+    async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
+        async with session.post(
+            f"{config.STORAGE_URL}/transfer/abandon",
+            timeout=timeout,
+            data={"job_id": job_id, "token": config.storage_manage_token},
+        ) as response:
+            return response.status == 204
 
 
 async def delete_resources(

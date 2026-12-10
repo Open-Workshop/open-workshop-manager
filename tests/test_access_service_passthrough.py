@@ -85,7 +85,7 @@ class _DeleteTimeoutSession:
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         return False
 
-    def delete(self, *args, **kwargs) -> _DeleteTimeoutResponse:
+    def post(self, *args, **kwargs) -> _DeleteTimeoutResponse:
         return _DeleteTimeoutResponse()
 
 
@@ -551,6 +551,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
     def test_storage_file_delete_timeout_returns_false(self) -> None:
         _DeleteTimeoutSession.last_kwargs = None
         with (
+            patch.object(tools.config, "storage_manage_token", "test-token"),
             patch.object(
                 tools.config,
                 "STORAGE_DELETE_TIMEOUT_SECONDS",

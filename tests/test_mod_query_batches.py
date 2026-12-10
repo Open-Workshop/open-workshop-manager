@@ -153,8 +153,50 @@ class ModBatchQueryTests(unittest.TestCase):
             with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter):
                 await app_main._cleanup_expired_upload_jobs_once()
         asyncio.run(check())
-        self.assertEqual(set(self.session.execute(select(catalog.Resource.id)).scalars()), {1, 2, 5, 6})
-        self.assertEqual(self.session.execute(select(catalog.UploadJob.id)).scalars().all(), [])
+        self.assertEqual(set(self.session.execute(select(catalog.Resource.id)).scalars()), {1, 2, 4, 5, 6})
+        self.assertEqual(set(self.session.execute(select(catalog.UploadJob.id)).scalars()), {"a", "d"})
+
+    def test_stale_draft_with_pending_upload_is_preserved(self):
+        catalog.Mod.__table__.create(self.engine)
+        catalog.UploadJob.__table__.create(self.engine)
+        old = datetime.datetime(2020, 1, 1)
+        with self.engine.begin() as connection:
+            for mod_id in (1, 2):
+                connection.exec_driver_sql("INSERT INTO mods (id, name, size, rating, `condition`, public, source, downloads, adult, date_creation) VALUES (?, 'x', 0, 0, 1, 0, 'local', 0, 0, ?)", (mod_id, old))
+            connection.execute(insert(catalog.UploadJob), [dict(id="pending", kind="mod_archive", status="created", transfer_url="x", ws_url="x", expires_at=old, owner_id=1, mode="create")])
+        async def check():
+            with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), patch.object(account, "AsyncSessionLocal", return_value=self.adapter):
+                await app_main._cleanup_stale_mods_once()
+        asyncio.run(check())
+        self.assertEqual(self.session.execute(select(catalog.Mod.id)).scalars().all(), [1])
+        self.assertTrue(self.session.execute(select(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == 1)).first())
+
+    def test_abandoned_jobs_are_retired_only_after_loader_confirms(self):
+        catalog.UploadJob.__table__.create(self.engine)
+        catalog.ProviderAvatarImport.__table__.create(self.engine)
+        old = datetime.datetime(2020, 1, 1)
+        future = datetime.datetime(2099, 1, 1)
+        common = dict(kind="resource_image", transfer_url="x", ws_url="x", mode="create")
+        with self.engine.begin() as connection:
+            connection.execute(insert(catalog.UploadJob), [
+                dict(common, id="abandoned", status="created", expires_at=old),
+                dict(common, id="active", status="created", expires_at=old),
+                dict(common, id="unavailable", status="created", expires_at=old),
+                dict(common, id="fresh", status="created", expires_at=future),
+            ])
+        async def retire(job_id):
+            if job_id == "unavailable":
+                raise OSError("Loader unavailable")
+            return job_id == "abandoned"
+        async def check():
+            with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), \
+                 patch.object(app_main.config, "storage_manage_token", "test"), \
+                 patch.object(app_main.tools, "storage_retire_abandoned_job", side_effect=retire):
+                await app_main._retire_abandoned_upload_jobs_once()
+        with self.assertLogs(app_main.logger, level="ERROR"):
+            asyncio.run(check())
+        statuses = dict(self.session.execute(select(catalog.UploadJob.id, catalog.UploadJob.status)).all())
+        self.assertEqual(statuses, {"abandoned": "failed", "active": "created", "unavailable": "created", "fresh": "created"})
 
     def test_catalog_statistics_aggregates_including_missing_unpacked_sizes(self):
         catalog.Mod.__table__.create(self.engine)

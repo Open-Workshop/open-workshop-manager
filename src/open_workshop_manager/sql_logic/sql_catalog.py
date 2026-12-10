@@ -16,6 +16,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from open_workshop_manager import settings as config
@@ -316,6 +317,20 @@ class UploadJob(Base):  # Очередь загрузочных задач
     owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
     resource_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class ProviderAvatarImport(Base):
+    """Durable source metadata; image bytes live only in Loader's queue."""
+    __tablename__ = "provider_avatar_imports"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("upload_jobs.id", ondelete="CASCADE"), unique=True)
+    user_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    max_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reset_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime.datetime] = mapped_column(DateTime().with_variant(MySQLDateTime(fsp=6), "mysql"), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), index=True)
+    next_attempt_at: Mapped[datetime.datetime] = mapped_column(DateTime().with_variant(MySQLDateTime(fsp=6), "mysql"), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), index=True)
 
 
 # Теги

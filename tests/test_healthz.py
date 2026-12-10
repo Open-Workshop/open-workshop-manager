@@ -52,6 +52,13 @@ class HealthzTests(unittest.TestCase):
             patch.object(main.mod_events, "start", AsyncMock(return_value=None)),
             patch.object(main.mod_events, "stop", AsyncMock(return_value=None)),
             patch.object(main, "_cleanup_stale_mods_loop", AsyncMock(return_value=None)),
+            patch.object(main.provider_avatar, "run", AsyncMock(return_value=None)),
+            patch.object(main.config, "provider_avatar_max_bytes", return_value=1024),
+            patch.object(main.config, "provider_avatar_retry_seconds", return_value=5),
+            patch.object(main.config, "provider_avatar_timeout_seconds", return_value=10),
+            patch.object(main.config, "storage_callback_retry_seconds", return_value=2),
+            patch.object(main.config, "storage_manage_token", "test-manage-token"),
+            patch.object(main.config, "TRANSFER_JWT_SECRET", "test-transfer-secret"),
         ):
             with TestClient(main.app) as client:
                 response = client.get("/healthz")

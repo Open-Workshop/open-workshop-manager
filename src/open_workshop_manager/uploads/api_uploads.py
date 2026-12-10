@@ -5,12 +5,14 @@ from __future__ import annotations
 import datetime
 import logging
 import uuid
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
+import aiohttp
+import jwt
 from fastapi import APIRouter, Header, Request, Response
 from sqlalchemy import delete, func, select, update
 
-from open_workshop_manager import mod_events
+from open_workshop_manager import mod_events, outbound_http
 from open_workshop_manager import settings as config, standarts, tools
 from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead, stringify_source_id
 from open_workshop_manager.sql_logic import sql_account as account
@@ -18,6 +20,10 @@ from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+def _retry_callback() -> Response:
+    return Response(status_code=503, headers={"Retry-After": str(config.storage_callback_retry_seconds())})
 
 UPLOAD_JOBS: dict[str, UploadRead] = {}
 
@@ -310,41 +316,32 @@ async def _handle_archive_completion(
     status = str(payload.get("status") or "").strip().lower()
     if status != "success":
         logger.warning("transfer failed job_id=%s status=%s", job_id, status or "-")
-        if payload.get("storage_layout") == "dedup-v1":
-            if not await _update_job_status_durable(job_id, "failed"):
-                return Response(status_code=200)
-        else:
-            await _update_job_status(job_id, "failed")
+        if not await _update_job_status_durable(job_id, "failed"):
+            return Response(status_code=200)
         return Response(status_code=202, content="Transfer failed")
 
-    pack_format = str(payload.get("pack_format") or "zip").strip() or "zip"
+    pack_format = str(payload.get("pack_format") or "").strip()
     mode = str(payload.get("mode") or "").strip().lower()
-    if mode not in VALID_UPLOAD_MODES:
-        mode = "replace" if bool(payload.get("update_only") or payload.get("keep_condition")) else "create"
+    if mode not in VALID_UPLOAD_MODES or pack_format != "zip":
+        _invalid_upload_payload(request)
     update_only = mode == "replace"
-    is_dedup = payload.get("storage_layout") == "dedup-v1"
     destination_path = f"mods/{mod_id}/main.{pack_format}"
 
     async with catalog.AsyncSessionLocal() as session:
-        if is_dedup:
-            # Keep the job stable through the corresponding mod check. A
-            # different callback may otherwise finish between the two reads.
-            upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
-            if upload_row is None:
-                raise RuntimeError("upload job disappeared during finalization")
-            if upload_row.status == "completed":
-                _cache_committed_job_status(job_id, "completed")
-                return Response(status_code=200)
-            if upload_row.status != "created":
-                return Response(status_code=409)
-            if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
-                return Response(status_code=409)
-        else:
-            upload_row = None
-        mod = await session.get(catalog.Mod, mod_id, with_for_update=is_dedup)
+        # Keep the job stable through the corresponding mod check. A
+        # different callback may otherwise finish between the two reads.
+        upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
+        if upload_row is None:
+            raise RuntimeError("upload job disappeared during finalization")
+        if upload_row.status == "completed":
+            _cache_committed_job_status(job_id, "completed")
+            return Response(status_code=200)
+        if upload_row.status != "created":
+            return Response(status_code=409)
+        if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
+            return Response(status_code=409)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if mod is None:
-            if not is_dedup:
-                await _update_job_status(job_id, "failed")
             raise standarts.NotFoundError(
                 detail="Mod not found",
                 instance=str(request.url),
@@ -365,20 +362,13 @@ async def _handle_archive_completion(
         )
     except Exception:
         logger.exception("transfer move exception job_id=%s mod_id=%s", job_id, mod_id)
-        if payload.get("storage_layout") == "dedup-v1":
-            # The queued move may have committed even if the response was
-            # lost. Keep the upload retryable until Storage reconciles it.
-            return Response(status_code=503, headers={"Retry-After": "2"})
-        await _update_job_status(job_id, "failed")
-        raise standarts.GatewayTimeoutError(
-            detail="Move timeout",
-            instance=str(request.url),
-        )
+        # The queued move may have committed even if the response was lost.
+        return _retry_callback()
 
-    if move_code == 202 and payload.get("storage_layout") == "dedup-v1":
+    if move_code == 202:
         # Storage accepted the move into its single-writer queue; a retry of
         # the same callback reconciles the eventual durable outcome.
-        return Response(status_code=503, headers={"Retry-After": "2"})
+        return _retry_callback()
 
     if not move_ok:
         logger.warning(
@@ -387,19 +377,13 @@ async def _handle_archive_completion(
             move_code,
             move_payload,
         )
-        if is_dedup:
-            if move_code == 409:
-                if not await _update_job_status_durable(job_id, "failed"):
-                    return Response(status_code=200)
-                return Response(status_code=202, content="Transfer move conflict")
-            # A temporary Storage or proxy failure does not establish that the
-            # queued move failed. Retry with the same stable request ID.
-            return Response(status_code=503, headers={"Retry-After": "2"})
-        await _update_job_status(job_id, "failed")
-        raise standarts.InternalServerError(
-            detail="Move failed",
-            instance=str(request.url),
-        )
+        if move_code == 409:
+            if not await _update_job_status_durable(job_id, "failed"):
+                return Response(status_code=200)
+            return Response(status_code=202, content="Transfer move conflict")
+        # A temporary Storage or proxy failure does not establish that the
+        # queued move failed. Retry with the same stable request ID.
+        return _retry_callback()
 
     final_size = None
     unpacked_size = None
@@ -415,32 +399,25 @@ async def _handle_archive_completion(
     unpacked_size_value = _coerce_optional_int(unpacked_size)
 
     async with catalog.AsyncSessionLocal() as session:
-        if is_dedup:
-            # Lock and modify the job in the same transaction as the catalog;
-            # the preflight session is closed before the Storage request.
-            upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
-            if upload_row is None:
-                raise RuntimeError("upload job disappeared during finalization")
-            if upload_row.status == "completed":
-                _cache_committed_job_status(job_id, "completed")
-                return Response(status_code=200)
-            if upload_row.status != "created":
-                return Response(status_code=409)
-            if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
-                return Response(status_code=409)
-            mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
-        else:
-            upload_row = None
-            mod = await session.get(catalog.Mod, mod_id)
+        # Lock and modify the job in the same transaction as the catalog;
+        # the preflight session is closed before the Storage request.
+        upload_row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
+        if upload_row is None:
+            raise RuntimeError("upload job disappeared during finalization")
+        if upload_row.status == "completed":
+            _cache_committed_job_status(job_id, "completed")
+            return Response(status_code=200)
+        if upload_row.status != "created":
+            return Response(status_code=409)
+        if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
+            return Response(status_code=409)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if mod is None:
-            if not is_dedup:
-                await _update_job_status(job_id, "failed")
             raise standarts.NotFoundError(
                 detail="Mod not found",
                 instance=str(request.url),
             )
-        if is_dedup:
-            _validate_mod_archive_mode(request, mod=mod, mode=mode)
+        _validate_mod_archive_mode(request, mod=mod, mode=mode)
 
         if update_only:
             update_values: dict[str, object] = {
@@ -452,11 +429,9 @@ async def _handle_archive_completion(
             await session.execute(
                 update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
             )
-            if upload_row is not None:
-                upload_row.status = "completed"
+            upload_row.status = "completed"
             await session.commit()
-            if upload_row is not None:
-                _cache_committed_job_status(job_id, "completed")
+            _cache_committed_job_status(job_id, "completed")
             await mod_events.publish_mod_event(
                 mod_events.MOD_EVENT_CHANGED,
                 mod_id,
@@ -464,8 +439,6 @@ async def _handle_archive_completion(
                 mod_description,
                 mod_public,
             )
-            if not is_dedup:
-                await _update_job_status(job_id, "completed")
             return Response(status_code=200)
 
         if mod_source != "local" and mod_source_id is not None:
@@ -546,11 +519,9 @@ async def _handle_archive_completion(
                     }
                 )
             )
-        if upload_row is not None:
-            upload_row.status = "completed"
+        upload_row.status = "completed"
         await session.commit()
-        if upload_row is not None:
-            _cache_committed_job_status(job_id, "completed")
+        _cache_committed_job_status(job_id, "completed")
 
     await mod_events.publish_mod_event(
         mod_events.MOD_EVENT_ADDED,
@@ -559,177 +530,143 @@ async def _handle_archive_completion(
         mod_description,
         mod_public,
     )
-    if not is_dedup:
-        await _update_job_status(job_id, "completed")
     return Response(status_code=200)
 
 
-async def _handle_image_completion(
+async def _handle_dedup_image_completion(
     request: Request,
     payload: dict[str, object],
     job_id: str,
 ) -> Response:
-    status = str(payload.get("status") or "").strip().lower()
-    callback_action = str(payload.get("callback_action") or "").strip().lower()
-    storage_type = str(payload.get("storage_type") or "").strip().lower()
-    target_path = str(payload.get("target_path") or "").strip()
-    callback_context = payload.get("callback_context")
-    if not target_path or not callback_action or not storage_type:
+    """Reconcile queued image promotion without exposing an uncommitted file."""
+    action = str(payload.get("callback_action") or "")
+    storage_type = str(payload.get("storage_type") or "")
+    target_path = str(payload.get("target_path") or "")
+    context = payload.get("callback_context")
+    if not isinstance(context, dict) or (storage_type, action) not in {
+        ("avatar", "avatar_set"),
+        ("resource", "resource_add"),
+        ("resource", "resource_edit"),
+    }:
         _invalid_upload_payload(request)
-    if callback_action not in VALID_IMAGE_CALLBACK_ACTIONS:
-        _invalid_upload_payload(request)
-    if storage_type not in VALID_IMAGE_STORAGE_TYPES:
-        _invalid_upload_payload(request)
-    if not isinstance(callback_context, dict):
-        _invalid_upload_payload(request)
-    if callback_action == "avatar_set" and storage_type != "avatar":
-        _invalid_upload_payload(request)
-    if callback_action in {"resource_add", "resource_edit"} and storage_type != "resource":
-        _invalid_upload_payload(request)
+    user_id = _coerce_int(context.get("user_id"), 0)
+    resource_id = _coerce_int(context.get("resource_id"), 0)
+    mode = "create" if action == "resource_add" else "replace"
 
-    resource_id_value = _coerce_int(callback_context.get("resource_id"), default=0)
-    user_id_value = _coerce_int(callback_context.get("user_id"), default=0)
-    resource_sort_order_value = _coerce_optional_int(payload.get("resource_sort_order"))
+    async def fail_locked(session, row):
+        row.status = "failed"
+        await session.commit()
+        _cache_committed_job_status(job_id, "failed")
+        return Response(status_code=202)
 
-    if status != "success":
-        logger.warning(
-            "transfer img failed job_id=%s action=%s status=%s",
-            job_id,
-            callback_action,
-            status or "-",
-        )
-        if callback_action == "resource_add" and resource_id_value > 0:
-            async with catalog.AsyncSessionLocal() as session:
-                await session.execute(
-                    delete(catalog.Resource).where(catalog.Resource.id == resource_id_value)
-                )
-                await session.commit()
-        await _update_job_status(job_id, "failed")
-        return Response(status_code=202, content="Transfer failed")
+    async with catalog.AsyncSessionLocal() as session:
+        row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
+        if row is None:
+            raise RuntimeError("image upload job disappeared")
+        if row.status == "completed":
+            _cache_committed_job_status(job_id, "completed")
+            return Response(status_code=200)
+        if row.status != "created":
+            return Response(status_code=409)
+        if action == "avatar_set":
+            if (
+                user_id <= 0
+                or row.kind != "profile_avatar"
+                or row.owner_type != "profile"
+                or row.owner_id != user_id
+                or target_path != f"{user_id}.webp"
+            ):
+                return Response(status_code=409)
+        else:
+            if (
+                row.kind != "resource_image"
+                or row.owner_type != "resource"
+                or row.resource_id != resource_id
+                or row.mode != mode
+            ):
+                return Response(status_code=409)
+            resource = await session.get(
+                catalog.Resource, resource_id, with_for_update=True
+            )
+            if resource is None or row.owner_id != resource.owner_id:
+                return await fail_locked(session, row)
+            if (
+                target_path
+                != f"{resource.owner_type}/{resource.owner_id}/{resource_id}.webp"
+            ):
+                return Response(status_code=409)
+        if str(payload.get("status") or "").lower() != "success":
+            if action == "resource_add" and not resource.url:
+                await session.delete(resource)
+            row.status = "failed"
+            await session.commit()
+            _cache_committed_job_status(job_id, "failed")
+            return Response(status_code=202)
 
     try:
         move_code, move_payload, move_ok = await tools.storage_job_move(
-            job_id=job_id,
-            type=storage_type,
-            path=target_path,
+            job_id=job_id, type=storage_type, path=target_path
         )
     except Exception:
-        logger.exception(
-            "transfer img move exception job_id=%s action=%s path=%s",
-            job_id,
-            callback_action,
-            target_path,
-        )
-        if callback_action == "resource_add" and resource_id_value > 0:
-            async with catalog.AsyncSessionLocal() as session:
-                await session.execute(
-                    delete(catalog.Resource).where(catalog.Resource.id == resource_id_value)
-                )
-                await session.commit()
-        await _update_job_status(job_id, "failed")
-        raise standarts.GatewayTimeoutError(
-            detail="Move timeout",
-            instance=str(request.url),
-        )
-
+        logger.exception("image move response lost job_id=%s", job_id)
+        return _retry_callback()
     if not move_ok:
-        logger.warning(
-            "transfer img move failed job_id=%s action=%s status=%s body=%s",
-            job_id,
-            callback_action,
-            move_code,
-            move_payload,
-        )
-        if callback_action == "resource_add" and resource_id_value > 0:
-            async with catalog.AsyncSessionLocal() as session:
-                await session.execute(
-                    delete(catalog.Resource).where(catalog.Resource.id == resource_id_value)
-                )
-                await session.commit()
-        await _update_job_status(job_id, "failed")
-        raise standarts.InternalServerError(
-            detail="Move failed",
-            instance=str(request.url),
-        )
-
-    resource_size = None
-    if isinstance(move_payload, dict):
-        resource_size = move_payload.get("final_bytes")
-    resource_size_value = _coerce_optional_int(resource_size)
-
-    if callback_action == "avatar_set":
-        if user_id_value <= 0:
-            _invalid_upload_payload(request)
-
-        async with account.AsyncSessionLocal() as session:
-            user = await session.get(account.Account, user_id_value)
-            if user is None:
-                await tools.storage_file_delete(type="avatar", path=target_path)
-                await _update_job_status(job_id, "failed")
-                raise standarts.NotFoundError(
-                    detail="User not found",
-                    instance=str(request.url),
-                )
-
-            old_avatar_url = str(getattr(user, "avatar_url", "") or "")
-            user.avatar_url = "local.webp"
-            await session.commit()
-
-        if old_avatar_url.startswith("local"):
-            old_ext = old_avatar_url.split(".", 1)[1] if "." in old_avatar_url else "webp"
-            old_path = f"{user_id_value}.{old_ext}"
-            if old_path != target_path:
-                await tools.storage_file_delete(type="avatar", path=old_path)
-
-        await _update_job_status(job_id, "completed")
-        return Response(status_code=200)
-
-    if resource_id_value <= 0:
-        _invalid_upload_payload(request)
-
-    if resource_size_value is None:
-        logger.warning(
-            "resource transfer rejected (invalid final_bytes) job_id=%s action=%s resource_id=%s target=%s move_payload=%s",
-            job_id,
-            callback_action,
-            resource_id_value,
-            target_path,
-            move_payload,
-        )
-        await tools.storage_file_delete(type="resource", path=target_path)
-        if callback_action == "resource_add":
-            async with catalog.AsyncSessionLocal() as session:
-                await session.execute(
-                    delete(catalog.Resource).where(catalog.Resource.id == resource_id_value)
-                )
-                await session.commit()
-        await _update_job_status(job_id, "failed")
-        return Response(status_code=202, content="Invalid file size")
+        if move_code == 409:
+            # Reuse the locked failure path so an uncommitted resource stub
+            # is removed together with the failed upload status.
+            return await _handle_dedup_image_completion(
+                request, {**payload, "status": "failed"}, job_id
+            )
+        return _retry_callback()
+    size = _coerce_optional_int(
+        move_payload.get("final_bytes") if isinstance(move_payload, dict) else None
+    )
+    if size is None or size <= 0:
+        return _retry_callback()
 
     async with catalog.AsyncSessionLocal() as session:
-        resource = await session.get(catalog.Resource, resource_id_value)
-        if resource is None:
-            await tools.storage_file_delete(type="resource", path=target_path)
-            await _update_job_status(job_id, "failed")
-            raise standarts.NotFoundError(
-                detail="Resource not found",
-                instance=str(request.url),
+        row = await session.get(catalog.UploadJob, job_id, with_for_update=True)
+        if row is None:
+            raise RuntimeError("image upload job disappeared")
+        if row.status == "completed":
+            return Response(status_code=200)
+        if row.status != "created":
+            return Response(status_code=409)
+        if action == "avatar_set":
+            async with account.AsyncSessionLocal() as asession:
+                user = await asession.get(
+                    account.Account, user_id, with_for_update=True
+                )
+                if user is None:
+                    return await fail_locked(session, row)
+                user.avatar_url = "local.webp"
+                await asession.commit()
+        else:
+            resource = await session.get(
+                catalog.Resource, resource_id, with_for_update=True
             )
-
-        old_url = str(getattr(resource, "url", "") or "")
-        resource.url = f"local/{target_path}"
-        resource.date_event = datetime.datetime.now()
-        resource.size = resource_size_value
-        if resource_sort_order_value is not None:
-            resource.sort_order = resource_sort_order_value
+            if (
+                row.kind != "resource_image"
+                or row.resource_id != resource_id
+                or row.mode != mode
+            ):
+                return Response(status_code=409)
+            if resource is None or row.owner_id != resource.owner_id:
+                return await fail_locked(session, row)
+            if (
+                target_path
+                != f"{resource.owner_type}/{resource.owner_id}/{resource_id}.webp"
+            ):
+                return Response(status_code=409)
+            resource.url = f"local/{target_path}"
+            resource.date_event = datetime.datetime.now()
+            resource.size = size
+            sort_order = _coerce_optional_int(payload.get("resource_sort_order"))
+            if sort_order is not None:
+                resource.sort_order = sort_order
+        row.status = "completed"
         await session.commit()
-
-    if callback_action == "resource_edit" and old_url.startswith("local/"):
-        old_path = old_url.replace("local/", "", 1)
-        if old_path != target_path:
-            await tools.storage_file_delete(type="resource", path=old_path)
-
-    await _update_job_status(job_id, "completed")
+    _cache_committed_job_status(job_id, "completed")
     return Response(status_code=200)
 
 
@@ -792,7 +729,7 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         await _require_mod_access(request, payload.owner_id)
 
         async with catalog.AsyncSessionLocal() as session:
-            mod = await session.get(catalog.Mod, payload.owner_id)
+            mod = await session.get(catalog.Mod, payload.owner_id, with_for_update=True)
             if mod is None:
                 _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
             _validate_mod_archive_mode(request, mod=mod, mode=mode)
@@ -1039,6 +976,56 @@ async def get_upload(request: Request, upload_id: str) -> UploadStatusRead:
 
 
 @router.post(
+    "/uploads/{upload_id}/credential",
+    tags=["Upload"],
+    summary="Renew upload credentials",
+    response_model=UploadRead,
+    response_model_exclude_none=True,
+)
+async def renew_upload_credential(request: Request, upload_id: str) -> UploadRead:
+    """Refresh a queued upload without changing its signed target or queue ID."""
+    job = await _load_job(upload_id, fresh=True)
+    if job is None or job.kind not in VALID_UPLOAD_KINDS:
+        _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
+    await _require_upload_access(request, job)
+    if job.status != "created":
+        raise standarts.StandardAPIError(
+            status_code=409, title="Conflict", detail="Upload is no longer awaiting a file.",
+            code="UPLOAD_NOT_PENDING", instance=str(request.url),
+        )
+    secret = getattr(config, "TRANSFER_JWT_SECRET", None)
+    ttl = getattr(config, "TRANSFER_JWT_TTL_SECONDS", None)
+    if not secret or not isinstance(ttl, int) or ttl <= 0:
+        raise standarts.InternalServerError(detail="Transfer signing configuration unavailable.", instance=str(request.url), code="STORAGE_UNAVAILABLE")
+    try:
+        old_tokens = parse_qs(urlsplit(job.transfer_url).query).get("token", [])
+        if len(old_tokens) != 1:
+            raise ValueError("missing transfer credential")
+        old = jwt.decode(old_tokens[0], secret, algorithms=[tools.TRANSFER_JWT_ALG], audience="storage", issuer="manager", options={"verify_exp": False})
+        if old.get("job_id") != job.id:
+            raise ValueError("credential job mismatch")
+        claims = {key: value for key, value in old.items() if key not in {"aud", "iss", "iat", "exp", "nbf"}}
+        refreshed = tools.create_transfer_jwt(claims, audience="storage", ttl_seconds=ttl)
+        if not refreshed:
+            raise ValueError("cannot sign transfer credential")
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        logger.warning("Cannot renew upload credential job_id=%s: %s", upload_id, type(exc).__name__)
+        raise standarts.InternalServerError(detail="Upload credential unavailable.", instance=str(request.url), code="STORAGE_UNAVAILABLE") from exc
+    transfer_url, ws_url = _make_transfer_urls(job.id, refreshed)
+    expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ttl)
+    async with catalog.AsyncSessionLocal() as session:
+        row = await session.get(catalog.UploadJob, upload_id, with_for_update=True)
+        if row is None:
+            _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
+        if row.status != "created" or row.transfer_url != job.transfer_url:
+            raise standarts.StandardAPIError(status_code=409, title="Conflict", detail="Upload changed while renewing.", code="UPLOAD_NOT_PENDING", instance=str(request.url))
+        row.expires_at = expires_at
+        await session.commit()
+    _store_job(job.model_copy(update={"expires_at": expires_at}))
+    return job.model_copy(update={"transfer_url": transfer_url, "ws_url": ws_url, "expires_at": expires_at})
+
+
+@router.post(
     "/internal/storage/transfer-completions",
     tags=["Upload"],
     status_code=200,
@@ -1061,6 +1048,9 @@ async def storage_transfer_completion(
             instance=str(request.url),
         )
 
+    if token_data.get("storage_layout") != "dedup-v1":
+        raise standarts.ForbiddenError(detail="Unsupported storage format", instance=str(request.url))
+
     job_id = _job_id_from_payload(request, token_data)
     if not job_id:
         _invalid_upload_payload(request)
@@ -1068,33 +1058,30 @@ async def storage_transfer_completion(
     job = await _load_job(job_id)
     if job is None:
         _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
-    if token_data.get("storage_layout") == "dedup-v1":
-        # Another Manager worker may have finished the upload while this
-        # process still has an older value in its in-memory job cache.
-        async with catalog.AsyncSessionLocal() as session:
-            upload_row = await session.get(catalog.UploadJob, job_id)
-            if upload_row is None:
-                _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
-            job = job.model_copy(update={"status": upload_row.status})
+    # Another Manager worker may have finished the upload while this
+    # process still has an older value in its in-memory job cache.
+    async with catalog.AsyncSessionLocal() as session:
+        upload_row = await session.get(catalog.UploadJob, job_id)
+        if upload_row is None:
+            _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
+        job = job.model_copy(update={"status": upload_row.status})
     if job.status == "completed":
         return Response(status_code=200)
     if job.status == "failed":
-        if token_data.get("storage_layout") == "dedup-v1" and token_data.get("status") == "failed":
-            # Acknowledging a repeated failure is safe after the first commit;
-            # this lets Storage reconcile an interrupted response.
-            await _update_job_status_durable(job_id, "failed")
-            return Response(status_code=200)
-        return Response(status_code=409)
+        # A retry may follow a lost response after a durable failure.
+        return Response(status_code=200)
     if job.status != "created":
         return Response(status_code=409)
 
-    transfer_kind = str(token_data.get("transfer_kind") or "archive").strip().lower()
+    transfer_kind = str(token_data.get("transfer_kind") or "").strip().lower()
     if transfer_kind == "img":
-        return await _handle_image_completion(
+        return await _handle_dedup_image_completion(
             request=request,
             payload=token_data,
             job_id=job_id,
         )
+    if transfer_kind != "archive":
+        _invalid_upload_payload(request)
     return await _handle_archive_completion(
         request=request,
         payload=token_data,

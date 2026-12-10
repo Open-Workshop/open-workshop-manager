@@ -121,6 +121,10 @@ start.bat
 - `TRANSFER_JWT_SECRET` - секрет для transfer JWT
 - `TRANSFER_JWT_TTL_SECONDS` - TTL для transfer JWT
 - `STORAGE_TIMEOUT_SECONDS` - таймаут запросов к storage
+- `PROVIDER_AVATAR_MAX_BYTES` — обязательный предел размера аватара от OAuth-провайдера; должен быть не больше допустимого размера изображения и ёмкости входящей очереди Loader.
+- `PROVIDER_AVATAR_RETRY_SECONDS` — обязательный интервал повтора импорта; должен быть меньше срока ожидания билета Loader.
+- `PROVIDER_AVATAR_TIMEOUT_SECONDS` — обязательный таймаут HTTP-запросов импорта; должен быть меньше срока ожидания билета Loader.
+- `STORAGE_CALLBACK_RETRY_SECONDS` — обязательный интервал повтора уведомлений Loader при временной ошибке.
 
 ### OAuth и куки
 
@@ -136,8 +140,6 @@ start.bat
 
 ### Токены для storage
 
-- `STORAGE_UPLOAD_TOKEN`
-- `STORAGE_DELETE_TOKEN`
 - `STORAGE_MANAGE_TOKEN`
 
 ### Токены для access

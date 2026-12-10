@@ -8,6 +8,7 @@ and delete only rows they insert; never point them at real catalog data.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import os
 import unittest
 import uuid
@@ -19,6 +20,7 @@ from sqlalchemy.engine import make_url
 from starlette.requests import Request
 
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.uploads import api_uploads
 
 URL = os.environ.get("OW_MANAGER_UPLOAD_TEST_DATABASE_URL")
@@ -43,7 +45,13 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                         catalog.Game.__table__,
                         catalog.Mod.__table__,
                         catalog.UploadJob.__table__,
+                        catalog.Resource.__table__,
                     ],
+                )
+            )
+            await conn.run_sync(
+                lambda sync: account.Base.metadata.create_all(
+                    sync, tables=[account.Account.__table__]
                 )
             )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -220,3 +228,248 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.assertEqual(await self.snapshot(), ("created", 1, 0))
         publish.assert_not_awaited()
+
+    async def test_parallel_image_callbacks_publish_one_resource(self) -> None:
+        image_job = uuid.uuid4().hex
+        async with self.sessions() as session:
+            resource = catalog.Resource(
+                type="screenshot",
+                sort_order=0,
+                url="",
+                owner_type="mods",
+                owner_id=self.mod_id,
+            )
+            session.add(resource)
+            await session.flush()
+            resource_id = resource.id
+            session.add(
+                catalog.UploadJob(
+                    id=image_job,
+                    kind="resource_image",
+                    status="created",
+                    transfer_url="https://example.invalid/upload",
+                    ws_url="",
+                    owner_type="resource",
+                    owner_id=self.mod_id,
+                    mode="create",
+                    resource_id=resource_id,
+                )
+            )
+            await session.commit()
+        payload = {
+            "storage_layout": "dedup-v1",
+            "status": "success",
+            "storage_type": "resource",
+            "callback_action": "resource_add",
+            "callback_context": {"resource_id": resource_id},
+            "target_path": f"mods/{self.mod_id}/{resource_id}.webp",
+            "resource_sort_order": 3,
+        }
+        ready = asyncio.Event()
+        count = 0
+
+        async def move(**_kwargs):
+            nonlocal count
+            count += 1
+            if count == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=10)
+            return 200, {"final_bytes": 52}, True
+
+        try:
+            with (
+                patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
+                patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
+            ):
+                responses = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(
+                            api_uploads._handle_dedup_image_completion(
+                                self.request, payload, image_job
+                            )
+                            for _ in range(2)
+                        )
+                    ),
+                    timeout=15,
+                )
+            self.assertEqual([r.status_code for r in responses], [200, 200])
+            async with self.sessions() as session:
+                resource = await session.get(catalog.Resource, resource_id)
+                job = await session.get(catalog.UploadJob, image_job)
+                self.assertEqual(
+                    (resource.url, resource.size, resource.sort_order, job.status),
+                    (
+                        f"local/mods/{self.mod_id}/{resource_id}.webp",
+                        52,
+                        3,
+                        "completed",
+                    ),
+                )
+        finally:
+            async with self.sessions() as session:
+                await session.execute(
+                    delete(catalog.UploadJob).where(catalog.UploadJob.id == image_job)
+                )
+                await session.execute(
+                    delete(catalog.Resource).where(catalog.Resource.id == resource_id)
+                )
+                await session.commit()
+
+    async def test_avatar_retries_after_account_commit_and_job_commit_failure(
+        self,
+    ) -> None:
+        avatar_job = uuid.uuid4().hex
+        async with self.sessions() as session:
+            user = account.Account(
+                username="upload-test", registration_date=datetime.datetime.now()
+            )
+            session.add(user)
+            await session.flush()
+            user_id = user.id
+            session.add(
+                catalog.UploadJob(
+                    id=avatar_job,
+                    kind="profile_avatar",
+                    status="created",
+                    transfer_url="https://example.invalid/upload",
+                    ws_url="",
+                    owner_type="profile",
+                    owner_id=user_id,
+                    mode="replace",
+                )
+            )
+            await session.commit()
+        payload = {
+            "storage_layout": "dedup-v1",
+            "status": "success",
+            "storage_type": "avatar",
+            "callback_action": "avatar_set",
+            "callback_context": {"user_id": user_id},
+            "target_path": f"{user_id}.webp",
+        }
+
+        class FailCommitSession(AsyncSession):
+            async def commit(self):
+                raise RuntimeError("simulated catalog commit failure")
+
+        failing_sessions = async_sessionmaker(
+            self.engine, class_=FailCommitSession, expire_on_commit=False
+        )
+        try:
+            with (
+                patch.object(
+                    api_uploads.catalog, "AsyncSessionLocal", failing_sessions
+                ),
+                patch.object(api_uploads.account, "AsyncSessionLocal", self.sessions),
+                patch.object(
+                    api_uploads.tools,
+                    "storage_job_move",
+                    AsyncMock(return_value=(200, {"final_bytes": 52}, True)),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "simulated catalog commit failure"
+                ):
+                    await api_uploads._handle_dedup_image_completion(
+                        self.request, payload, avatar_job
+                    )
+            async with self.sessions() as session:
+                self.assertEqual(
+                    (await session.get(account.Account, user_id)).avatar_url,
+                    "local.webp",
+                )
+                self.assertEqual(
+                    (await session.get(catalog.UploadJob, avatar_job)).status, "created"
+                )
+            with (
+                patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
+                patch.object(api_uploads.account, "AsyncSessionLocal", self.sessions),
+                patch.object(
+                    api_uploads.tools,
+                    "storage_job_move",
+                    AsyncMock(return_value=(200, {"final_bytes": 52}, True)),
+                ),
+            ):
+                result = await api_uploads._handle_dedup_image_completion(
+                    self.request, payload, avatar_job
+                )
+            self.assertEqual(result.status_code, 200)
+            async with self.sessions() as session:
+                self.assertEqual(
+                    (await session.get(catalog.UploadJob, avatar_job)).status,
+                    "completed",
+                )
+        finally:
+            async with self.sessions() as session:
+                await session.execute(
+                    delete(catalog.UploadJob).where(catalog.UploadJob.id == avatar_job)
+                )
+                await session.execute(
+                    delete(account.Account).where(account.Account.id == user_id)
+                )
+                await session.commit()
+
+    async def test_image_move_conflict_marks_job_failed_and_removes_empty_stub(
+        self,
+    ) -> None:
+        image_job = uuid.uuid4().hex
+        async with self.sessions() as session:
+            resource = catalog.Resource(
+                type="screenshot",
+                sort_order=0,
+                url="",
+                owner_type="mods",
+                owner_id=self.mod_id,
+            )
+            session.add(resource)
+            await session.flush()
+            resource_id = resource.id
+            session.add(
+                catalog.UploadJob(
+                    id=image_job,
+                    kind="resource_image",
+                    status="created",
+                    transfer_url="https://example.invalid/upload",
+                    ws_url="",
+                    owner_type="resource",
+                    owner_id=self.mod_id,
+                    mode="create",
+                    resource_id=resource_id,
+                )
+            )
+            await session.commit()
+        payload = {
+            "storage_layout": "dedup-v1",
+            "status": "success",
+            "storage_type": "resource",
+            "callback_action": "resource_add",
+            "callback_context": {"resource_id": resource_id},
+            "target_path": f"mods/{self.mod_id}/{resource_id}.webp",
+        }
+        try:
+            with (
+                patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
+                patch.object(
+                    api_uploads.tools,
+                    "storage_job_move",
+                    AsyncMock(return_value=(409, {}, False)),
+                ),
+            ):
+                result = await api_uploads._handle_dedup_image_completion(
+                    self.request, payload, image_job
+                )
+            self.assertEqual(result.status_code, 202)
+            async with self.sessions() as session:
+                self.assertEqual(
+                    (await session.get(catalog.UploadJob, image_job)).status, "failed"
+                )
+                self.assertIsNone(await session.get(catalog.Resource, resource_id))
+        finally:
+            async with self.sessions() as session:
+                await session.execute(
+                    delete(catalog.UploadJob).where(catalog.UploadJob.id == image_job)
+                )
+                await session.execute(
+                    delete(catalog.Resource).where(catalog.Resource.id == resource_id)
+                )
+                await session.commit()

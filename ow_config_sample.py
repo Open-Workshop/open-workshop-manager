@@ -9,6 +9,12 @@ ACCESS_TIMEOUT_SECONDS = 30
 TRANSFER_JWT_SECRET = ""
 TRANSFER_JWT_TTL_SECONDS = 900
 STORAGE_TIMEOUT_SECONDS = 1800
+# Required for provider-avatar imports. Keep within Loader's image
+# and incoming-queue limits.
+PROVIDER_AVATAR_MAX_BYTES = 33554432
+PROVIDER_AVATAR_RETRY_SECONDS = 5
+PROVIDER_AVATAR_TIMEOUT_SECONDS = 30
+STORAGE_CALLBACK_RETRY_SECONDS = 2
 
 # NATS JetStream events for mod add/change/delete.
 # Disabled by default; set NATS_URLS or NATS_MOD_EVENTS_ENABLED = True.
@@ -46,8 +52,6 @@ access_mods_check_anonymous = ""
 
 # Storage
 
-storage_upload_token = ""
-storage_delete_token = ""
 storage_manage_token = ""
 
 

@@ -94,6 +94,33 @@ TRANSFER_JWT_TTL_SECONDS = _read_int("TRANSFER_JWT_TTL_SECONDS", 900)
 STORAGE_TIMEOUT_SECONDS = _read_int("STORAGE_TIMEOUT_SECONDS", 1800)
 STORAGE_DELETE_TIMEOUT_SECONDS = _read_int("STORAGE_DELETE_TIMEOUT_SECONDS", 30)
 
+
+def _required_positive_int(name: str) -> int:
+    value = _read(name)
+    try:
+        limit = int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        limit = 0
+    if limit <= 0:
+        raise ValueError(f"{name} must be configured as a positive integer")
+    return limit
+
+
+def provider_avatar_max_bytes() -> int:
+    return _required_positive_int("PROVIDER_AVATAR_MAX_BYTES")
+
+
+def provider_avatar_retry_seconds() -> int:
+    return _required_positive_int("PROVIDER_AVATAR_RETRY_SECONDS")
+
+
+def provider_avatar_timeout_seconds() -> int:
+    return _required_positive_int("PROVIDER_AVATAR_TIMEOUT_SECONDS")
+
+
+def storage_callback_retry_seconds() -> int:
+    return _required_positive_int("STORAGE_CALLBACK_RETRY_SECONDS")
+
 NATS_URLS = _read_list("NATS_URLS", [])
 NATS_MOD_EVENTS_ENABLED = _read_bool(
     "NATS_MOD_EVENTS_ENABLED",
@@ -137,8 +164,6 @@ access_mods_check_anonymous = _read_str(
     "ACCESS_MODS_CHECK_ANONYMOUS", "", "access_mods_check_anonymous"
 )
 
-storage_upload_token = _read_str("STORAGE_UPLOAD_TOKEN", "", "storage_upload_token")
-storage_delete_token = _read_str("STORAGE_DELETE_TOKEN", "", "storage_delete_token")
 storage_manage_token = _read_str("STORAGE_MANAGE_TOKEN", "", "storage_manage_token")
 
 COOKIE_DOMAIN = _read_str("COOKIE_DOMAIN", ".openworkshop.miskler.ru")

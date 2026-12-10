@@ -10,7 +10,6 @@ import random
 import secrets
 import string
 from functools import lru_cache
-from io import BytesIO
 from pathlib import Path as FilePath
 from typing import TypedDict, cast
 from urllib.parse import unquote
@@ -40,6 +39,15 @@ GOOGLE_OAUTH_CODE_VERIFIER_COOKIE = "googleOAuthCodeVerifier"
 GOOGLE_OAUTH_COOKIE_MAX_AGE = 600
 YANDEX_OAUTH_STATE_COOKIE = "yandexOAuthState"
 AUTH_ANALYTICS_COOKIE = "owAuthEvent"
+
+
+async def _queue_provider_avatar(source_url: str, user_id: int) -> bool:
+    from open_workshop_manager.uploads import provider_avatar
+    try:
+        return await provider_avatar.enqueue(user_id, source_url)
+    except Exception as error:
+        logger.warning("Provider avatar could not be queued user_id=%s error=%s", user_id, type(error).__name__)
+        return False
 
 
 class _GoogleWebConfig(TypedDict):
@@ -599,32 +607,8 @@ async def _oauth_google_callback(
 
                 if picture_url:
                     await session.commit()
-                    async with outbound_http.session_scope(name="external") as net_session:
-                        async with net_session.get(picture_url) as picture_response:
-                            if picture_response.status == 200:
-                                _, _, upload_ok = await tools.storage_file_upload(
-                                    type="avatar",
-                                    path=f"{user_id}.webp",
-                                    file=BytesIO(await picture_response.read()),
-                                    file_kind="img",
-                                )
-                                if upload_ok:
-                                    await session.execute(
-                                        update(account.Account)
-                                        .where(account.Account.id == user_id)
-                                        .values(avatar_url="local.webp")
-                                    )
-                                    await session.commit()
-                                else:
-                                    logger.warning(
-                                        "Google registration: avatar upload failed user_id=%s",
-                                        user_id,
-                                    )
-                            else:
-                                logger.warning(
-                                    "Google registration: avatar download failed status=%s",
-                                    picture_response.status,
-                                )
+                    if not await _queue_provider_avatar(picture_url, user_id):
+                        logger.warning("Google registration: avatar import not queued user_id=%s", user_id)
         else:
             user_id = int(existing_account_id)
 
@@ -736,34 +720,9 @@ async def _oauth_yandex_callback(
 
                 if not is_avatar_empty and default_avatar_id:
                     await session.commit()
-                    async with outbound_http.session_scope(name="external") as net_session:
-                        async with net_session.get(
-                            f"https://avatars.yandex.net/get-yapic/{default_avatar_id}/islands-200"
-                        ) as avatar_response:
-                            if avatar_response.status == 200:
-                                _, _, upload_ok = await tools.storage_file_upload(
-                                    type="avatar",
-                                    path=f"{user_id}.webp",
-                                    file=BytesIO(await avatar_response.read()),
-                                    file_kind="img",
-                                )
-                                if upload_ok:
-                                    await session.execute(
-                                        update(account.Account)
-                                        .where(account.Account.id == user_id)
-                                        .values(avatar_url="local.webp")
-                                    )
-                                    await session.commit()
-                                else:
-                                    logger.warning(
-                                        "Yandex registration: avatar upload failed user_id=%s",
-                                        user_id,
-                                    )
-                            else:
-                                logger.warning(
-                                    "Yandex registration: avatar download failed status=%s",
-                                    avatar_response.status,
-                                )
+                    url = f"https://avatars.yandex.net/get-yapic/{default_avatar_id}/islands-200"
+                    if not await _queue_provider_avatar(url, user_id):
+                        logger.warning("Yandex registration: avatar import not queued user_id=%s", user_id)
         else:
             user_id = int(existing_account_id)
 

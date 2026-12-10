@@ -12,7 +12,7 @@ from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import delete, or_, select
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from open_workshop_manager import mod_events, outbound_http
+from open_workshop_manager import mod_events, outbound_http, tools
 from open_workshop_manager import settings as config
 from open_workshop_manager import standarts
 from open_workshop_manager.association.api_association_control import (
@@ -37,6 +37,7 @@ from open_workshop_manager.mods.api_tag import router as tag_router
 from open_workshop_manager.mods.api_tag_group import router as tag_group_router
 from open_workshop_manager.modpacks.api_modpack import router as modpack_router
 from open_workshop_manager.uploads import api_uploads as upload_api
+from open_workshop_manager.uploads import provider_avatar
 from open_workshop_manager.uploads.api_uploads import router as upload_router
 from open_workshop_manager.social.api_profile import router as profile_router
 from open_workshop_manager.social.api_session import router as session_router
@@ -50,24 +51,31 @@ logger = logging.getLogger(__name__)
 
 CLEANUP_INTERVAL_SECONDS = 600
 CLEANUP_STALE_SECONDS = 2 * 60 * 60
-UPLOAD_JOB_CLEANUP_STATUSES = {"created", "failed", "completed"}
+# A created job may be waiting in Storage or processing after its browser
+# disconnected. Deleting it based on the JWT expiry can lose a real upload.
+UPLOAD_JOB_CLEANUP_STATUSES = {"failed", "completed"}
 _cleanup_task: asyncio.Task | None = None
+_provider_avatar_task: asyncio.Task | None = None
 
 
 async def _cleanup_stale_mods_once() -> None:
     cutoff = datetime.datetime.now() - datetime.timedelta(seconds=CLEANUP_STALE_SECONDS)
     async with catalog.AsyncSessionLocal() as session:
+        active_upload = select(catalog.UploadJob.id).where(
+            catalog.UploadJob.kind == "mod_archive",
+            catalog.UploadJob.owner_id == catalog.Mod.id,
+            catalog.UploadJob.status == "created",
+        ).exists()
         stale_result = await session.execute(
             select(catalog.Mod.id)
             .where(catalog.Mod.condition == 1)
             .where(catalog.Mod.date_creation < cutoff)
+            .where(~active_upload)
+            .with_for_update()
         )
         stale_ids = list(stale_result.scalars().all())
-
-    if not stale_ids:
-        return
-
-    async with catalog.AsyncSessionLocal() as session:
+        if not stale_ids:
+            return
         await session.execute(
             delete(catalog.mods_dependencies).where(
                 (catalog.mods_dependencies.c.mod_id.in_(stale_ids))
@@ -83,7 +91,7 @@ async def _cleanup_stale_mods_once() -> None:
         await session.execute(
             delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id.in_(stale_ids))
         )
-        await session.execute(delete(catalog.Mod).where(catalog.Mod.id.in_(stale_ids)))
+        await session.execute(delete(catalog.Mod).where(catalog.Mod.id.in_(stale_ids), ~active_upload))
         await session.commit()
 
     async with account.AsyncSessionLocal() as session:
@@ -144,6 +152,45 @@ async def _cleanup_expired_upload_jobs_once() -> None:
     logger.info("Cleanup expired upload jobs deleted count=%s", len(stale_ids))
 
 
+async def _retire_abandoned_upload_jobs_once() -> None:
+    """Retire expired created jobs only after Loader prevents late admission."""
+    if not config.storage_manage_token:
+        return
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
+        seconds=CLEANUP_STALE_SECONDS
+    )
+    async with catalog.AsyncSessionLocal() as session:
+        result = await session.execute(
+            select(catalog.UploadJob.id)
+            .where(catalog.UploadJob.status == "created")
+            .where(catalog.UploadJob.expires_at.is_not(None))
+            .where(catalog.UploadJob.expires_at < cutoff)
+            .where(~select(catalog.ProviderAvatarImport.id).where(catalog.ProviderAvatarImport.job_id == catalog.UploadJob.id).exists())
+        )
+        candidates = list(result.scalars())
+    for job_id in candidates:
+        try:
+            async with catalog.AsyncSessionLocal() as session:
+                result = await session.execute(
+                    select(catalog.UploadJob)
+                    .where(catalog.UploadJob.id == job_id)
+                    .where(catalog.UploadJob.status == "created")
+                    .where(catalog.UploadJob.expires_at < cutoff)
+                    .where(~select(catalog.ProviderAvatarImport.id).where(catalog.ProviderAvatarImport.job_id == catalog.UploadJob.id).exists())
+                    .with_for_update()
+                )
+                job = result.scalar_one_or_none()
+                if job is None:
+                    continue
+                if not await tools.storage_retire_abandoned_job(str(job_id)):
+                    continue
+                job.status = "failed"
+                await session.commit()
+                upload_api.UPLOAD_JOBS.pop(str(job_id), None)
+        except Exception:
+            logger.exception("Retiring stale upload job deferred job_id=%s", job_id)
+
+
 async def _run_cleanup_cycle() -> None:
     tracer = trace.get_tracer(__name__)
     with tracer.start_as_current_span("maintenance.cleanup") as span:
@@ -153,6 +200,12 @@ async def _run_cleanup_cycle() -> None:
             span.record_exception(exc)
             span.set_status(Status(StatusCode.ERROR))
             logger.exception("Cleanup stale mods failed")
+        try:
+            await _retire_abandoned_upload_jobs_once()
+        except Exception as exc:
+            span.record_exception(exc)
+            span.set_status(Status(StatusCode.ERROR))
+            logger.exception("Retiring abandoned upload jobs failed")
         try:
             await _cleanup_expired_upload_jobs_once()
         except Exception as exc:
@@ -313,7 +366,13 @@ app.add_middleware(CookieDefaultsMiddleware)
 
 @app.on_event("startup")
 async def _start_cleanup_task() -> None:
-    global _cleanup_task
+    global _cleanup_task, _provider_avatar_task
+    config.provider_avatar_max_bytes()
+    config.provider_avatar_retry_seconds()
+    config.provider_avatar_timeout_seconds()
+    config.storage_callback_retry_seconds()
+    if not config.storage_manage_token or not config.TRANSFER_JWT_SECRET:
+        raise ValueError("STORAGE_MANAGE_TOKEN and TRANSFER_JWT_SECRET are required")
     await outbound_http.start()
     if _cleanup_task is None:
         tracer = trace.get_tracer(__name__)
@@ -325,11 +384,19 @@ async def _start_cleanup_task() -> None:
                 mod_events.start(),
             )
         _cleanup_task = asyncio.create_task(_cleanup_stale_mods_loop())
+        _provider_avatar_task = asyncio.create_task(provider_avatar.run())
 
 
 @app.on_event("shutdown")
 async def _stop_cleanup_task() -> None:
-    global _cleanup_task
+    global _cleanup_task, _provider_avatar_task
+    if _provider_avatar_task:
+        _provider_avatar_task.cancel()
+        try:
+            await _provider_avatar_task
+        except asyncio.CancelledError:
+            pass
+        _provider_avatar_task = None
     if _cleanup_task:
         _cleanup_task.cancel()
         try:
