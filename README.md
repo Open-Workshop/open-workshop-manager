@@ -113,14 +113,15 @@ start.bat
 
 ### Базовые URL и токены
 
-- `STORAGE_URL` - адрес storage-сервиса
+- `STORAGE_URL` - обязательный адрес storage-сервиса
 - `API_BASE_URL` - внешний базовый URL приложения
 - `ACCESS_SERVICE_URL` - адрес сервиса расчёта прав
 - `ACCESS_CALLBACK_TOKEN` - доверенный токен access -> manager для fallback callback
 - `ACCESS_TIMEOUT_SECONDS` - таймаут запросов к access-сервису
 - `TRANSFER_JWT_SECRET` - секрет для transfer JWT
-- `TRANSFER_JWT_TTL_SECONDS` - TTL для transfer JWT
-- `STORAGE_TIMEOUT_SECONDS` - таймаут запросов к storage
+- `TRANSFER_JWT_TTL_SECONDS` - обязательный TTL для transfer JWT
+- `STORAGE_TIMEOUT_SECONDS` - обязательный таймаут запросов к storage
+- `STORAGE_DELETE_TIMEOUT_SECONDS` — обязательный таймаут ожидания удаления и отмены загрузки.
 - `PROVIDER_AVATAR_MAX_BYTES` — обязательный предел размера аватара от OAuth-провайдера; должен быть не больше допустимого размера изображения и ёмкости входящей очереди Loader.
 - `PROVIDER_AVATAR_RETRY_SECONDS` — обязательный интервал повтора импорта; должен быть меньше срока ожидания билета Loader.
 - `PROVIDER_AVATAR_TIMEOUT_SECONDS` — обязательный таймаут HTTP-запросов импорта; должен быть меньше срока ожидания билета Loader.
