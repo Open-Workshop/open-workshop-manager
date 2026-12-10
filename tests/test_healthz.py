@@ -60,6 +60,7 @@ class HealthzTests(unittest.TestCase):
             patch.object(main.config, "storage_manage_token", "test-manage-token"),
             patch.object(main.config, "TRANSFER_JWT_SECRET", "test-transfer-secret"),
             patch.object(main.config, "STORAGE_URL", "http://localhost:7070"),
+            patch.object(main.config, "STORAGE_INTERNAL_URL", "http://localhost:7071"),
         ):
             with TestClient(main.app) as client:
                 response = client.get("/healthz")

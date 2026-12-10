@@ -39,6 +39,8 @@ class DedupDeleteTests(unittest.TestCase):
             yield Session()
 
         with patch.object(tools.config, "storage_manage_token", "test-secret"), \
+             patch.object(tools.config, "STORAGE_URL", "https://public.example"), \
+             patch.object(tools.config, "STORAGE_INTERNAL_URL", "http://private.example"), \
              patch.object(tools.config, "STORAGE_DELETE_TIMEOUT_SECONDS", 10), \
              patch.object(tools.outbound_http, "session_scope", scope), \
              patch.object(tools.asyncio, "sleep", AsyncMock()):
@@ -52,7 +54,7 @@ class DedupDeleteTests(unittest.TestCase):
         ])
         self.assertTrue(result)
         self.assertEqual(len(calls), 2)
-        self.assertTrue(calls[0][0].endswith("/transfer/delete"))
+        self.assertEqual(calls[0][0], "http://private.example/transfer/delete")
         self.assertEqual(calls[0][1]["request_id"], calls[1][1]["request_id"])
 
     def test_conflict_and_wrong_result_do_not_report_success(self):
@@ -71,3 +73,27 @@ class DedupDeleteTests(unittest.TestCase):
         ], kind="archive", path="mods/42/main.zip")
         self.assertTrue(result)
         self.assertEqual(calls[0][1]["type"], "archive")
+
+    def test_move_uses_internal_address(self):
+        calls = []
+
+        class MoveResponse(Response):
+            async def text(self):
+                return '{"final_bytes": 1, "unpacked_bytes": 1}'
+
+        class Session:
+            def post(self, url, **_kwargs):
+                calls.append(url)
+                return MoveResponse(200)
+
+        @asynccontextmanager
+        async def scope(**_kwargs):
+            yield Session()
+
+        with patch.object(tools.config, "STORAGE_URL", "https://public.example"), \
+             patch.object(tools.config, "STORAGE_INTERNAL_URL", "http://private.example"), \
+             patch.object(tools.config, "STORAGE_TIMEOUT_SECONDS", 10), \
+             patch.object(tools.outbound_http, "session_scope", scope):
+            result = asyncio.run(tools.storage_job_move("job", "archive", "mods/42/main.zip"))
+        self.assertTrue(result[2])
+        self.assertEqual(calls, ["http://private.example/transfer/move"])

@@ -702,7 +702,7 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
         async with asyncio.timeout(timeout_seconds):
             async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
                 while True:
-                    async with session.post(f"{config.STORAGE_URL}/transfer/delete", data=data, timeout=timeout) as response:
+                    async with session.post(f"{config.STORAGE_INTERNAL_URL}/transfer/delete", data=data, timeout=timeout) as response:
                         if response.status == 200:
                             payload = await response.json()
                             expected_operation = "delete" if storage_type == "archive" else "delete_file"
@@ -727,7 +727,7 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
 async def storage_job_move(
     job_id: str, type: str, path: str
 ) -> tuple[int, dict | str, bool]:
-    real_url = f"{config.STORAGE_URL}/transfer/move"
+    real_url = f"{config.STORAGE_INTERNAL_URL}/transfer/move"
     timeout_seconds = config.storage_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
 
@@ -756,7 +756,7 @@ async def storage_retire_abandoned_job(job_id: str) -> bool:
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
         async with session.post(
-            f"{config.STORAGE_URL}/transfer/abandon",
+            f"{config.STORAGE_INTERNAL_URL}/transfer/abandon",
             timeout=timeout,
             data={"job_id": job_id, "token": config.storage_manage_token},
         ) as response:

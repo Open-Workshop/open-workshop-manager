@@ -173,7 +173,7 @@ async def _process(item: _Import) -> None:
     timeout = aiohttp.ClientTimeout(total=config.provider_avatar_timeout_seconds())
     headers = {"Authorization": f"Bearer {_token(item)}"}
     async with outbound_http.session_scope(name="storage", timeout=timeout) as storage:
-        async with storage.post(f"{config.STORAGE_URL}/transfer/prepare", json={"size": item.max_bytes}, headers=headers, timeout=timeout) as response:
+        async with storage.post(f"{config.STORAGE_INTERNAL_URL}/transfer/prepare", json={"size": item.max_bytes}, headers=headers, timeout=timeout) as response:
             if response.status != 200:
                 if response.status == 409:
                     await _request_reset(item)
@@ -212,7 +212,7 @@ async def _process(item: _Import) -> None:
             return
         # A slow provider response can outlive the first short-lived token.
         upload_headers = {"Authorization": f"Bearer {_token(item)}", "Content-Type": "application/octet-stream"}
-        async with storage.post(f"{config.STORAGE_URL}/transfer/upload", data=data,
+        async with storage.post(f"{config.STORAGE_INTERNAL_URL}/transfer/upload", data=data,
                                 headers=upload_headers,
                                 timeout=timeout) as response:
             if response.status == 202:

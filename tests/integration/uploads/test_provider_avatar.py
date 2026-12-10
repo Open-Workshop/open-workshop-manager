@@ -85,6 +85,8 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
 
         finish, rotate = AsyncMock(), AsyncMock()
         with patch.object(subject.account, "AsyncSessionLocal", return_value=_Session(SimpleNamespace(avatar_url=""))), \
+             patch.object(subject.config, "STORAGE_URL", "https://public.example"), \
+             patch.object(subject.config, "STORAGE_INTERNAL_URL", "http://private.example"), \
              patch.object(subject.outbound_http, "session_scope", scope), \
              patch.object(subject.config, "provider_avatar_timeout_seconds", return_value=5), \
              patch.object(subject.tools, "create_transfer_jwt", return_value="signed") as sign, \
@@ -103,6 +105,8 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
     async def test_ready_reserves_first_then_uploads_bounded_bytes(self):
         item, calls, finish, _, sign = await self._exercise("ready", [b"123", b"456"])
         self.assertEqual([call[0] for call in calls], ["storage", "external", "storage"])
+        self.assertEqual(calls[0][1], "http://private.example/transfer/prepare")
+        self.assertEqual(calls[2][1], "http://private.example/transfer/upload")
         self.assertEqual(calls[0][2]["json"], {"size": 8})
         self.assertFalse(calls[1][2]["allow_redirects"])
         self.assertEqual(bytes(calls[2][2]["data"]), b"123456")

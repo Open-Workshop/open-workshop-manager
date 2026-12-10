@@ -113,7 +113,8 @@ start.bat
 
 ### Базовые URL и токены
 
-- `STORAGE_URL` - обязательный адрес storage-сервиса
+- `STORAGE_URL` — обязательный публичный адрес Storage для браузера.
+- `STORAGE_INTERNAL_URL` — обязательный адрес Loader, доступный Manager для межсервисных запросов.
 - `API_BASE_URL` - внешний базовый URL приложения
 - `ACCESS_SERVICE_URL` - адрес сервиса расчёта прав
 - `ACCESS_CALLBACK_TOKEN` - доверенный токен access -> manager для fallback callback
