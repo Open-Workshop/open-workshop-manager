@@ -11,9 +11,12 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import select, text
 
-from open_workshop_manager import outbound_http, settings as config, tools
+from open_workshop_manager import outbound_http
+from open_workshop_manager import settings as config
+from open_workshop_manager import tools
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -54,15 +57,19 @@ async def enqueue(user_id: int, source_url: str) -> bool:
         return False
     maximum = config.provider_avatar_max_bytes()
     job_id = uuid.uuid4().hex
+    import_id = str(uuid.uuid4())
     async with catalog.AsyncSessionLocal() as session:
         session.add(_job(job_id, user_id))
         await session.flush()
         session.add(catalog.ProviderAvatarImport(
-            id=str(uuid.uuid4()), job_id=job_id, user_id=user_id,
+            id=import_id, job_id=job_id, user_id=user_id,
             source_url=source_url, max_bytes=maximum,
             created_at=_now(), next_attempt_at=_now(),
         ))
         await session.commit()
+    span = trace.get_current_span()
+    span.set_attribute("ow.storage.job.id", str(uuid.UUID(job_id)))
+    span.set_attribute("ow.storage.import.id", import_id)
     return True
 
 
@@ -116,6 +123,7 @@ async def _finish(item: _Import, *, failed: bool) -> None:
 
 async def _rotate(item: _Import) -> None:
     """A released ticket is a tombstone; restart with a new upload ID."""
+    new_id = None
     async with catalog.AsyncSessionLocal() as session:
         row = await session.get(catalog.ProviderAvatarImport, item.id, with_for_update=True)
         if row is None or row.job_id != item.job_id:
@@ -132,6 +140,10 @@ async def _rotate(item: _Import) -> None:
             row.reset_pending = False
             row.next_attempt_at = _now()
         await session.commit()
+    if new_id is not None:
+        trace.get_current_span().set_attribute(
+            "ow.storage.job.next_id", str(uuid.UUID(new_id))
+        )
 
 
 def _token(item: _Import) -> str:
@@ -242,9 +254,17 @@ async def process_once() -> bool:
                 # by job ID rather than pretending to be a synchronous child.
                 with trace.get_tracer(__name__).start_as_current_span(
                     "Storage: import provider avatar",
-                    attributes={"ow.storage.job.id": str(uuid.UUID(item.job_id)), "user.id": str(item.user_id)},
-                ):
-                    await _process(item)
+                    attributes={"ow.storage.job.id": str(uuid.UUID(item.job_id)),
+                                "ow.storage.import.id": item.id,
+                                "user.id": str(item.user_id)},
+                ) as span:
+                    try:
+                        await _process(item)
+                    except Exception as error:
+                        span.set_status(Status(StatusCode.ERROR))
+                        logger.warning("Provider avatar import deferred import_id=%s error=%s",
+                                       item.id, type(error).__name__)
+                        return False
             return item is not None
         finally:
             try:

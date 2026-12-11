@@ -13,6 +13,11 @@ from open_workshop_manager.uploads import provider_avatar as subject
 from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 
 class _Session:
@@ -63,6 +68,84 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((job.id, job.owner_id, job.mode), (pending.job_id, 7, "provider"))
         self.assertEqual((pending.user_id, pending.max_bytes), (7, 100))
         self.assertNotIn("token=", job.transfer_url)
+
+    async def test_enqueue_trace_identifies_only_a_committed_import(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer(__name__)
+        session = _Session()
+        with patch.object(subject.catalog, "AsyncSessionLocal", return_value=session), \
+             patch.object(subject.config, "provider_avatar_max_bytes", return_value=100), \
+             tracer.start_as_current_span("login"):
+            self.assertTrue(await subject.enqueue(7, "https://lh3.googleusercontent.com/avatar"))
+        pending = next(item for item in session.added if isinstance(item, catalog.ProviderAvatarImport))
+        attributes = exporter.get_finished_spans()[0].attributes
+        self.assertEqual(attributes["ow.storage.import.id"], pending.id)
+        self.assertEqual(attributes["ow.storage.job.id"], str(uuid.UUID(pending.job_id)))
+
+        failed = _Session()
+        failed.commit = AsyncMock(side_effect=RuntimeError("commit failed"))
+        with patch.object(subject.catalog, "AsyncSessionLocal", return_value=failed), \
+             patch.object(subject.config, "provider_avatar_max_bytes", return_value=100), \
+             tracer.start_as_current_span("failed login"):
+            with self.assertRaises(RuntimeError):
+                await subject.enqueue(7, "https://lh3.googleusercontent.com/avatar")
+        self.assertNotIn("ow.storage.import.id", exporter.get_finished_spans()[-1].attributes)
+
+    async def test_rotated_job_is_linked_from_old_attempt(self):
+        item = subject._Import(str(uuid.uuid4()), uuid.uuid4().hex, 7,
+                               "https://lh3.googleusercontent.com/avatar", 8, True)
+        row = SimpleNamespace(job_id=item.job_id, reset_pending=True)
+        old = SimpleNamespace(status="created")
+        session = _Session()
+        session.get = AsyncMock(side_effect=[row, old])
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        with patch.object(subject.catalog, "AsyncSessionLocal", return_value=session), \
+             patch.object(subject, "_job", return_value=object()), \
+             provider.get_tracer(__name__).start_as_current_span("attempt"):
+            await subject._rotate(item)
+        self.assertEqual(exporter.get_finished_spans()[0].attributes["ow.storage.job.next_id"],
+                         str(uuid.UUID(row.job_id)))
+        self.assertNotEqual(row.job_id, item.job_id)
+
+    async def test_worker_failure_is_logged_in_the_import_span_and_retried(self):
+        item = subject._Import(str(uuid.uuid4()), uuid.uuid4().hex, 7,
+                               "https://lh3.googleusercontent.com/avatar", 8)
+
+        class Connection:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *_args): return False
+
+            async def execute(self, query, *_args):
+                value = "catalog" if "SELECT DATABASE()" in str(query) else 1
+                return SimpleNamespace(scalar=lambda: value)
+
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer(__name__)
+        log_span_ids = []
+
+        def capture_log(*_args, **_kwargs):
+            log_span_ids.append(trace.get_current_span().get_span_context().span_id)
+
+        with patch.object(subject.catalog, "async_engine", SimpleNamespace(connect=Connection)), \
+             patch.object(subject, "_next", AsyncMock(return_value=item)), \
+             patch.object(subject, "_process", AsyncMock(side_effect=RuntimeError("failure"))), \
+             patch.object(subject.trace, "get_tracer", return_value=tracer), \
+             patch.object(subject.logger, "warning", side_effect=capture_log):
+            self.assertFalse(await subject.process_once())
+        span = exporter.get_finished_spans()[0]
+        self.assertEqual(span.status.status_code, StatusCode.ERROR)
+        self.assertEqual(span.attributes["ow.storage.import.id"], item.id)
+        self.assertEqual(span.attributes["ow.storage.job.id"], str(uuid.UUID(item.job_id)))
+        self.assertEqual(log_span_ids, [span.context.span_id])
 
     async def _exercise(self, status, chunks=(), upload_status=202):
         item = subject._Import("import", "0123456789abcdef0123456789abcdef", 7,
@@ -197,10 +280,33 @@ class ProviderAvatarMySQLTests(unittest.IsolatedAsyncioTestCase):
         async def hold(_item):
             entered.set()
             await release.wait()
-        with patch.object(subject, "_next", AsyncMock(return_value=object())), \
+        item = subject._Import(str(uuid.uuid4()), uuid.uuid4().hex, self.user_id,
+                               "https://lh3.googleusercontent.com/avatar", 100)
+        with patch.object(subject, "_next", AsyncMock(return_value=item)), \
              patch.object(subject, "_process", side_effect=hold):
             first = asyncio.create_task(subject.process_once())
             await asyncio.wait_for(entered.wait(), 5)
             self.assertFalse(await subject.process_once())
             release.set()
             self.assertTrue(await first)
+
+    async def test_durable_failed_attempt_is_linked_and_waits_for_retry(self):
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer(__name__)
+        with tracer.start_as_current_span("login"):
+            self.assertTrue(await subject.enqueue(self.user_id, "https://lh3.googleusercontent.com/avatar"))
+        with patch.object(subject.trace, "get_tracer", return_value=tracer), \
+             patch.object(subject, "_process", AsyncMock(side_effect=RuntimeError("failure"))), \
+             patch.object(subject.logger, "warning"):
+            self.assertFalse(await subject.process_once())
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        login = spans["login"]
+        attempt = spans["Storage: import provider avatar"]
+        self.assertEqual(login.attributes["ow.storage.import.id"], attempt.attributes["ow.storage.import.id"])
+        self.assertEqual(login.attributes["ow.storage.job.id"], attempt.attributes["ow.storage.job.id"])
+        self.assertNotEqual(login.context.trace_id, attempt.context.trace_id)
+        self.assertEqual(attempt.status.status_code, StatusCode.ERROR)
+        self.assertIsNone(await subject._next(), "failed attempt must still respect retry interval")
