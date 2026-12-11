@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI
+from starlette.datastructures import URL
 
 from open_workshop_manager import settings
 
@@ -88,15 +89,13 @@ def _fastapi_server_request_hook(span: Any, scope: dict[str, Any]) -> None:
             return
 
         path = str(scope.get("path", "/"))
-        query_bytes = cast(bytes | bytearray, scope.get("query_string", b""))
-        target = path
-        if isinstance(query_bytes, (bytes, bytearray)) and query_bytes:
-            target = f"{path}?{query_bytes.decode('latin-1')}"
-
         endpoint = scope.get("endpoint")
         endpoint_name = getattr(endpoint, "__name__", None) if endpoint else None
 
-        span.set_attribute("http.target", target)
+        # Upload and WebSocket URLs can carry short-lived credentials.
+        span.set_attribute("http.target", path)
+        span.set_attribute("url.query", "")
+        span.set_attribute("http.url", str(URL(scope=scope).replace(query="")))
         if endpoint_name:
             span.set_attribute("fastapi.endpoint", endpoint_name)
     except Exception:
@@ -126,6 +125,10 @@ def _aiohttp_span_name(params: Any) -> str:
         return "HTTP"
 
 
+def _strip_url_query(url: Any) -> str:
+    return str(url.with_query(None))
+
+
 def _aiohttp_request_hook(span: Any, params: Any) -> None:
     """Add route-like attributes for outbound aiohttp spans."""
     try:
@@ -135,12 +138,11 @@ def _aiohttp_request_hook(span: Any, params: Any) -> None:
         method = str(getattr(params, "method", "HTTP")).upper()
         url = getattr(params, "url", None)
         path = getattr(url, "path", "") or "/"
-        query_string = getattr(url, "query_string", "")
 
         span.update_name(f"{method} {path}")
         span.set_attribute("http.route", path)
         span.set_attribute("http_route", path)
-        span.set_attribute("http.target", f"{path}?{query_string}" if query_string else path)
+        span.set_attribute("http.target", path)
     except Exception:
         _LOG.exception("Failed to enrich aiohttp client span.")
 
@@ -156,12 +158,24 @@ def setup_uptrace_telemetry(app: FastAPI) -> bool:
         return True
 
     dsn = _read_setting("UPTRACE_DSN")
+    if dsn:
+        from open_workshop_manager.trace_logging import install_trace_log_context
+        install_trace_log_context()
+
+    from open_workshop_manager import otel_logging
+    try:
+        otel_logging.setup(
+            _read_setting("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
+            _read_setting("OTEL_SERVICE_NAME", "open-workshop-manager") or "open-workshop-manager",
+            _read_setting("OTEL_SERVICE_VERSION", "dev") or "dev",
+            _read_setting("OTEL_DEPLOYMENT_ENVIRONMENT", "production") or "production",
+        )
+    except Exception:
+        _LOG.exception("Failed to initialize OTLP logs.")
+
     if not dsn:
         _LOG.info("UPTRACE_DSN is not configured, telemetry is disabled.")
         return False
-
-    from open_workshop_manager.trace_logging import install_trace_log_context
-    install_trace_log_context()
 
     service_name = _read_setting("OTEL_SERVICE_NAME", "open-workshop-manager") or "open-workshop-manager"
     service_version = _read_setting("OTEL_SERVICE_VERSION", "dev") or "dev"
@@ -257,10 +271,14 @@ def setup_uptrace_telemetry(app: FastAPI) -> bool:
             aiohttp_instrumentor.instrument(
                 span_name=_aiohttp_span_name,
                 request_hook=_aiohttp_request_hook,
+                url_filter=_strip_url_query,
             )
         except TypeError:
             # Compatibility with older instrumentation versions.
-            aiohttp_instrumentor.instrument(span_name=_aiohttp_span_name)
+            aiohttp_instrumentor.instrument(
+                span_name=_aiohttp_span_name,
+                url_filter=_strip_url_query,
+            )
         atexit.register(_shutdown_provider, provider)
 
         _INSTRUMENTED = True

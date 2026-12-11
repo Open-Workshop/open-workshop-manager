@@ -86,4 +86,5 @@ LOCALHOST_CORS_ORIGINS = [
 # UPTRACE_FASTAPI_EXCLUDED_URLS = "^.*/docs$,^.*/openapi\\.json$,^/favicon\\.ico$,^/robots\\.txt$"
 # UPTRACE_FASTAPI_EXCLUDE_SPANS = "receive,send"  # hide noisy ASGI internal spans
 # UPTRACE_OTLP_TRACES_URL = "https://api.uptrace.dev/v1/traces"
+# OTEL_EXPORTER_OTLP_LOGS_ENDPOINT = "https://collector.example/v1/logs"
 # UPTRACE_OTLP_GRPC_URL = "https://api.uptrace.dev:4317"

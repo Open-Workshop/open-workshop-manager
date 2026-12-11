@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import aiohttp
+from opentelemetry import trace
 from sqlalchemy import select, text
 
 from open_workshop_manager import outbound_http, settings as config, tools
@@ -237,7 +238,13 @@ async def process_once() -> bool:
         try:
             item = await _next()
             if item is not None:
-                await _process(item)
+                # This is its own durable operation, linked to upload requests
+                # by job ID rather than pretending to be a synchronous child.
+                with trace.get_tracer(__name__).start_as_current_span(
+                    "Storage: import provider avatar",
+                    attributes={"ow.storage.job.id": str(uuid.UUID(item.job_id)), "user.id": str(item.user_id)},
+                ):
+                    await _process(item)
             return item is not None
         finally:
             try:

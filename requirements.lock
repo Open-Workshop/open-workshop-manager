@@ -86,6 +86,7 @@ opentelemetry-api==1.45.2
     #   opentelemetry-instrumentation-aiohttp-client
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-sqlalchemy
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
@@ -108,12 +109,15 @@ opentelemetry-instrumentation==0.66b2
     #   opentelemetry-instrumentation-aiohttp-client
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-sqlalchemy
 opentelemetry-instrumentation-aiohttp-client==0.66b2
     # via -r requirements.txt
 opentelemetry-instrumentation-asgi==0.66b2
     # via opentelemetry-instrumentation-fastapi
 opentelemetry-instrumentation-fastapi==0.66b2
+    # via -r requirements.txt
+opentelemetry-instrumentation-logging==0.66b2
     # via -r requirements.txt
 opentelemetry-instrumentation-sqlalchemy==0.66b2
     # via -r requirements.txt
@@ -134,6 +138,7 @@ opentelemetry-semantic-conventions==0.66b2
     #   opentelemetry-instrumentation-aiohttp-client
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-sqlalchemy
     #   opentelemetry-sdk
 opentelemetry-util-http==0.66b2

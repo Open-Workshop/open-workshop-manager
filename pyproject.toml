@@ -28,6 +28,7 @@ dependencies = [
     "opentelemetry-instrumentation-fastapi",
     "opentelemetry-instrumentation-aiohttp-client",
     "opentelemetry-instrumentation-sqlalchemy",
+    "opentelemetry-instrumentation-logging",
 ]
 
 [project.optional-dependencies]

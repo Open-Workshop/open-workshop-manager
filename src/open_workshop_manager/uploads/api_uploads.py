@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import aiohttp
 import jwt
+from opentelemetry import trace
 from fastapi import APIRouter, Header, Request, Response
 from sqlalchemy import delete, func, select, update
 
@@ -62,6 +63,15 @@ VALID_UPLOAD_MODES = {"create", "replace"}
 VALID_RESOURCE_OWNER_TYPES = {"mods", "games", "modpacks"}
 VALID_IMAGE_CALLBACK_ACTIONS = {"avatar_set", "resource_add", "resource_edit"}
 VALID_IMAGE_STORAGE_TYPES = {"avatar", "resource"}
+
+
+def _trace_upload(job_id: str) -> None:
+    """Use the same canonical job ID as Storage's queue and traces."""
+    try:
+        canonical_id = str(uuid.UUID(job_id))
+    except (ValueError, TypeError, AttributeError):
+        return
+    trace.get_current_span().set_attribute("ow.storage.job.id", canonical_id)
 
 
 def _raise_not_found(request: Request, code: str, detail: str) -> None:
@@ -711,6 +721,7 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         _invalid_upload_payload(request)
 
     job_id = uuid.uuid4().hex
+    _trace_upload(job_id)
     ttl_seconds = config.transfer_jwt_ttl_seconds()
     expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
         seconds=ttl_seconds
@@ -966,6 +977,7 @@ async def get_upload(request: Request, upload_id: str) -> UploadStatusRead:
     if job is None:
         _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
     await _require_upload_access(request, job)
+    _trace_upload(job.id)
     return UploadStatusRead(status=job.status, expires_at=job.expires_at)
 
 
@@ -982,6 +994,7 @@ async def renew_upload_credential(request: Request, upload_id: str) -> UploadRea
     if job is None or job.kind not in VALID_UPLOAD_KINDS:
         _raise_not_found(request, "UPLOAD_NOT_FOUND", "Upload not found.")
     await _require_upload_access(request, job)
+    _trace_upload(job.id)
     if job.status != "created":
         raise standarts.StandardAPIError(
             status_code=409, title="Conflict", detail="Upload is no longer awaiting a file.",
@@ -1051,6 +1064,7 @@ async def storage_transfer_completion(
     job_id = _job_id_from_payload(request, token_data)
     if not job_id:
         _invalid_upload_payload(request)
+    _trace_upload(job_id)
 
     job = await _load_job(job_id)
     if job is None:
