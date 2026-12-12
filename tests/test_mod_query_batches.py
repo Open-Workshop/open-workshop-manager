@@ -18,6 +18,7 @@ from open_workshop_manager import main as app_main
 from open_workshop_manager.app import api_catalog_statistics
 from open_workshop_manager.mods import api_mod
 from open_workshop_manager.games import api_game
+from open_workshop_manager.social import api_profile
 from open_workshop_manager.association import api_association_getter
 from open_workshop_manager.sql_logic import sql_account as account, sql_catalog as catalog
 
@@ -163,6 +164,61 @@ class ModBatchQueryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 204)
         self.session.expire_all()
         self.assertIsNone(self.session.get(catalog.Game, 1))
+
+    def test_password_change_and_removal_revoke_only_that_users_active_sessions(self):
+        account.Account.__table__.create(self.engine)
+        account.Session.__table__.create(self.engine)
+        self.session.add_all([
+            account.Account(id=7, username="owner", registration_date=datetime.datetime.now(), password_hash="old"),
+            account.Account(id=8, username="other", registration_date=datetime.datetime.now()),
+            account.Session(id=1, owner_id=7, broken=None),
+            account.Session(id=2, owner_id=7, broken="logged out"),
+            account.Session(id=3, owner_id=8, broken=None),
+        ])
+        self.session.commit()
+        request = SimpleNamespace(url="http://test/profiles/7/password")
+        access = SimpleNamespace(
+            authenticated=True, owner_id=7,
+            edit=SimpleNamespace(password=SimpleNamespace(value=True)),
+        )
+
+        async def change():
+            with (
+                patch.object(account, "AsyncSessionLocal", return_value=self.adapter),
+                patch.object(api_profile.tools, "access_profile", AsyncMock(return_value=access)),
+            ):
+                return await api_profile.patch_profile_password(
+                    request, 7, api_profile.ProfilePasswordPatch(new_password="long-enough-password")
+                )
+
+        async def remove():
+            with (
+                patch.object(account, "AsyncSessionLocal", return_value=self.adapter),
+                patch.object(api_profile.tools, "access_profile", AsyncMock(return_value=access)),
+            ):
+                return await api_profile.delete_profile_password(request, 7)
+
+        self.assertEqual(asyncio.run(change()).status_code, 204)
+        self.session.expire_all()
+        self.assertEqual(self.session.get(account.Session, 1).broken, "password changed")
+        self.assertEqual(self.session.get(account.Session, 2).broken, "logged out")
+        self.assertIsNone(self.session.get(account.Session, 3).broken)
+
+        self.session.get(account.Session, 1).broken = None
+        self.session.commit()
+        self.assertEqual(asyncio.run(remove()).status_code, 204)
+        self.session.expire_all()
+        self.assertEqual(self.session.get(account.Session, 1).broken, "password removed")
+        self.assertEqual(self.session.get(account.Session, 2).broken, "logged out")
+        self.assertIsNone(self.session.get(account.Session, 3).broken)
+        self.assertIsNone(self.session.get(account.Account, 7).password_hash)
+
+        # Adding a first password is account linking, not a password reset.
+        self.session.get(account.Session, 1).broken = None
+        self.session.commit()
+        self.assertEqual(asyncio.run(change()).status_code, 204)
+        self.session.expire_all()
+        self.assertIsNone(self.session.get(account.Session, 1).broken)
 
     def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
         async def check():

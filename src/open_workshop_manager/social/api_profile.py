@@ -637,6 +637,12 @@ async def patch_profile_password(
         added_password = not bool(row.password_hash)
         row.password_hash = bcrypt.hashpw(payload.new_password.encode("utf-8"), bcrypt.gensalt(9)).decode("utf-8")
         row.last_password_reset = datetime.datetime.now()
+        if not added_password:
+            await session.execute(
+                update(account.Session)
+                .where(account.Session.owner_id == user_id, account.Session.broken.is_(None))
+                .values(broken="password changed")
+            )
         await session.commit()
 
     response = Response(status_code=204)
@@ -664,8 +670,15 @@ async def delete_profile_password(request: Request, user_id: int) -> Response:
         row = await session.get(account.Account, user_id)
         if row is None:
             _raise_profile_not_found(request)
+        had_password = bool(row.password_hash)
         row.password_hash = None
         row.last_password_reset = datetime.datetime.now()
+        if had_password:
+            await session.execute(
+                update(account.Session)
+                .where(account.Session.owner_id == user_id, account.Session.broken.is_(None))
+                .values(broken="password removed")
+            )
         await session.commit()
 
     return Response(status_code=204)
