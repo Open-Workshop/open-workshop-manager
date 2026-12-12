@@ -67,7 +67,7 @@ async def _profile_general_payload(
     summary = await reputation.load_profile_content_summary(session, profile_id=int(row.id))
     return ProfileGeneralRead(
         id=int(row.id),
-        username=str(getattr(row, "username", "")),
+        username=str(getattr(row, "username", "") or ""),
         about=str(getattr(row, "about", "") or ""),
         avatar_url=str(getattr(row, "avatar_url", "") or ""),
         grade=str(getattr(row, "grade", "") or ""),
@@ -729,13 +729,13 @@ async def delete_profile(request: Request, user_id: int) -> Response:
         for key in [
             "yandex_id",
             "google_id",
-            "username",
-            "about",
-            "avatar_url",
-            "grade",
             "password_hash",
         ]:
             setattr(row, key, None)
+        # These fields are NOT NULL in the account model. Empty strings erase
+        # the profile data while keeping the retained account row valid.
+        for key in ("username", "about", "avatar_url", "grade"):
+            setattr(row, key, "")
         await session.commit()
 
     return Response(status_code=204)

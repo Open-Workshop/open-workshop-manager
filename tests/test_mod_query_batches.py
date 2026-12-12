@@ -220,6 +220,38 @@ class ModBatchQueryTests(unittest.TestCase):
         self.session.expire_all()
         self.assertIsNone(self.session.get(account.Session, 1).broken)
 
+    def test_profile_deletion_works_with_schema_created_from_models(self):
+        account.Account.__table__.create(self.engine)
+        account.Session.__table__.create(self.engine)
+        account.blocked_account_creation.create(self.engine)
+        self.session.add(account.Account(
+            id=7, username="owner", registration_date=datetime.datetime.now(),
+            google_id="example-provider", about="about", avatar_url="", grade="member", password_hash="hash",
+        ))
+        self.session.add(account.Session(id=1, owner_id=7, broken=None))
+        self.session.commit()
+        request = SimpleNamespace(url="http://test/profiles/7")
+        access = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
+
+        async def delete_profile():
+            with (
+                patch.object(account, "AsyncSessionLocal", return_value=self.adapter),
+                patch.object(api_profile.tools, "access_profile", AsyncMock(return_value=access)),
+            ):
+                return await api_profile.delete_profile(request, 7)
+
+        response = asyncio.run(delete_profile())
+        self.assertEqual(response.status_code, 204)
+        self.session.expire_all()
+        row = self.session.get(account.Account, 7)
+        self.assertIsNone(row.google_id)
+        self.assertIsNone(row.password_hash)
+        self.assertEqual((row.username, row.about, row.avatar_url, row.grade), ("", "", "", ""))
+        self.assertEqual(self.session.get(account.Session, 1).broken, "account deleted")
+        blocked = self.session.execute(select(account.blocked_account_creation)).all()
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0].google_id, "example-provider")
+
     def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
         async def check():
             includes = {"game", "tags", "dependencies", "conflicts", "authors", "resources", "dates", "description"}
