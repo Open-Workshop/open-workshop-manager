@@ -1094,6 +1094,9 @@ async def create_modpack(
         )
 
     async with catalog.AsyncSessionLocal() as session:
+        if payload.game_id is not None:
+            from open_workshop_manager.games.deletion import require_active_game
+            await require_active_game(session, int(payload.game_id), request)
         if candidate_source_id is not None and payload.source != "local":
             existing = await session.scalar(
                 select(catalog.Modpack.id).where(
@@ -1213,6 +1216,9 @@ async def patch_modpack(
         row = await session.get(catalog.Modpack, modpack_id)
         if row is None:
             _raise_modpack_not_found(request)
+        if "game_id" in data and data["game_id"] is not None:
+            from open_workshop_manager.games.deletion import require_active_game
+            await require_active_game(session, int(data["game_id"]), request)
 
         current_source = str(getattr(row, "source", "local") or "local")
         current_source_id = _normalize_source_id(getattr(row, "source_id", None))

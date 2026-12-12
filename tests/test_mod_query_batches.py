@@ -155,15 +155,11 @@ class ModBatchQueryTests(unittest.TestCase):
         self.session.execute(catalog.Modpack.__table__.delete().where(catalog.Modpack.id == 20))
         self.session.commit()
 
-        cleanup.return_value = False
-        with self.assertRaises(api_game.standarts.InternalServerError):
-            asyncio.run(delete_game())
-        self.assertIsNotNone(self.session.get(catalog.Game, 1))
-        cleanup.return_value = True
         response = asyncio.run(delete_game())
-        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.status_code, 202)
         self.session.expire_all()
-        self.assertIsNone(self.session.get(catalog.Game, 1))
+        self.assertEqual(self.session.get(catalog.Game, 1).condition, 1)
+        cleanup.assert_not_awaited()
 
     def test_password_change_and_removal_revoke_only_that_users_active_sessions(self):
         account.Account.__table__.create(self.engine)

@@ -796,6 +796,9 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
             )
 
             async with catalog.AsyncSessionLocal() as session:
+                if payload.resource_owner_type == "games":
+                    from open_workshop_manager.games.deletion import require_active_game
+                    await require_active_game(session, payload.resource_owner_id, request)
                 resource = catalog.Resource(
                     type=payload.resource_type,
                     url="",
@@ -869,6 +872,9 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
                 str(resource.owner_type),
                 int(resource.owner_id),
             )
+            if resource.owner_type == "games":
+                from open_workshop_manager.games.deletion import require_active_game
+                await require_active_game(session, resource.owner_id, request)
 
             if payload.resource_type is not None:
                 resource.type = payload.resource_type

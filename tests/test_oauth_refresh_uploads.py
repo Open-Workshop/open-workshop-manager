@@ -627,7 +627,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             owner_type="games",
             owner_id=7,
         )
-        session = _MutableSession(next_id=555)
+        session = _MutableSession(next_id=555, get_map={sql_catalog.Game: SimpleNamespace(id=7, condition=0)})
 
         access_game_action = AsyncMock(
             return_value=SimpleNamespace(
@@ -1836,8 +1836,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             game=1,
             downloads=0,
         )
-        old_game = SimpleNamespace(id=1, mods_count=3)
-        new_game = SimpleNamespace(id=2, mods_count=4)
+        old_game = SimpleNamespace(id=1, mods_count=3, condition=0)
+        new_game = SimpleNamespace(id=2, mods_count=4, condition=0)
         session = _MutableSession(
             get_map={
                 sql_catalog.Mod: mod,

@@ -149,6 +149,10 @@ def nats_outbox_retry_seconds() -> int:
     return _required_positive_int("NATS_OUTBOX_RETRY_SECONDS")
 
 
+def game_deletion_retry_seconds() -> int:
+    return _required_positive_int("GAME_DELETION_RETRY_SECONDS")
+
+
 NATS_URLS = _read_list("NATS_URLS", [])
 NATS_MOD_EVENTS_ENABLED = _read_bool(
     "NATS_MOD_EVENTS_ENABLED",

@@ -42,6 +42,7 @@ class ListResponse(ApiModel, Generic[T]):
 
 class GameRead(ReadModel):
     id: int
+    condition: int = 0
     name: str
     short_description: str | None = None
     description: str | None = None

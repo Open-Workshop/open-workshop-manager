@@ -68,6 +68,8 @@ class _SourceConflictSession:
         return getattr(self.existing_mod, "id", 1)
 
     async def get(self, *args, **kwargs) -> object | None:
+        if args and args[0] is api_mod.catalog.Game:
+            return SimpleNamespace(id=args[1], condition=0)
         return self.existing_mod
 
     def add(self, obj) -> None:

@@ -185,6 +185,9 @@ class Game(Base):  # Таблица "игры"
 
     source: Mapped[str] = mapped_column(String(64))
     source_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 0: active, 1: resource cleanup is in progress.
+    condition: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    deletion_retry_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
     genres: Mapped[list["Genre"]] = relationship("Genre", secondary=game_genres, backref="games")
     allowed_tags_for_mods: Mapped[list["Tag"]] = relationship(
@@ -193,6 +196,7 @@ class Game(Base):  # Таблица "игры"
 
 
 Index("ix_games_source_id", Game.source_id)
+Index("ix_games_deletion_queue", Game.condition, Game.deletion_retry_at, Game.id)
 
 
 class Mod(Base):  # Таблица "моды"

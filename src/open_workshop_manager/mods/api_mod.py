@@ -1327,6 +1327,8 @@ async def create_mod(
         )
 
     async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+        await require_active_game(session, payload.game_id, request)
         candidate_source_id = stringify_source_id(payload.source_id)
         if candidate_source_id is not None and payload.source != "local":
             # Draft mods are allowed to coexist while they are still uploading.
@@ -1447,14 +1449,9 @@ async def patch_mod(
         )
         row_condition = int(getattr(row, "condition", 0) or 0)
 
-        if "game_id" in data and data["game_id"] is not None and not await tools.check_game_exists(int(data["game_id"])):
-            raise standarts.StandardAPIError(
-                status_code=404,
-                title="Not Found",
-                detail="Game not found.",
-                code="GAME_NOT_FOUND",
-                instance=str(request.url),
-            )
+        if "game_id" in data and data["game_id"] is not None:
+            from open_workshop_manager.games.deletion import require_active_game
+            await require_active_game(session, int(data["game_id"]), request)
 
         if "source" in data or "source_id" in data:
             candidate_source = data.get("source", row.source)

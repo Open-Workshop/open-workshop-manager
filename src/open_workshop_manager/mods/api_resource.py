@@ -273,6 +273,9 @@ async def create_resource(
         )
 
     async with catalog.AsyncSessionLocal() as session:
+        if payload.owner_type == "games":
+            from open_workshop_manager.games.deletion import require_active_game
+            await require_active_game(session, payload.owner_id, request)
         resource = catalog.Resource(
             type=payload.type,
             sort_order=payload.sort_order,
@@ -325,6 +328,9 @@ async def patch_resource(
             _raise_resource_not_found(request)
 
         await _require_owner_access(request, str(resource.owner_type), int(resource.owner_id), edit=True)
+        if resource.owner_type == "games":
+            from open_workshop_manager.games.deletion import require_active_game
+            await require_active_game(session, resource.owner_id, request)
 
         if "url" in data:
             url = str(data["url"])

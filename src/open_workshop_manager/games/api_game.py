@@ -131,6 +131,7 @@ async def _load_game_tags(session, game_id: int) -> list[catalog.Tag]:
 def _serialize_game_base(row: catalog.Game) -> dict[str, object]:
     return {
         "id": int(row.id),
+        "condition": int(getattr(row, "condition", 0) or 0),
         "name": str(getattr(row, "name", "")),
         "short_description": getattr(row, "short_description", None),
         "description": getattr(row, "description", None),
@@ -499,9 +500,8 @@ async def patch_game(
         tools.require_access_right(request, access_result, field_rights.get(field_name))
 
     async with catalog.AsyncSessionLocal() as session:
-        game = await session.get(catalog.Game, game_id)
-        if game is None:
-            _raise_game_not_found(request)
+        from open_workshop_manager.games.deletion import require_active_game
+        game = await require_active_game(session, game_id, request)
 
         if "source" in data or "source_id" in data:
             candidate_source = data.get("source", game.source)
@@ -542,8 +542,8 @@ async def patch_game(
     "/games/{game_id}",
     tags=["Game"],
     summary="Delete game",
-    description="Deletes a game without mods or modpacks and removes its associations and resources.",
-    status_code=204,
+    description="Starts deletion of an empty game. Its condition remains 1 until resource cleanup succeeds.",
+    status_code=202,
     responses={
         403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
         404: GAME_NOT_FOUND_RESPONSE,
@@ -582,17 +582,8 @@ async def delete_game(request: Request, game_id: int) -> Response:
                 instance=str(request.url),
             )
 
-        if not await tools.delete_resources(owner_type="games", owner_id=game_id):
-            raise standarts.InternalServerError(
-                detail="Failed to delete game resources.",
-                code="STORAGE_DELETE_FAILED",
-                instance=str(request.url),
-            )
-        await session.execute(catalog.game_genres.delete().where(catalog.game_genres.c.game_id == game_id))
-        await session.execute(
-            catalog.allowed_mods_tags.delete().where(catalog.allowed_mods_tags.c.game_id == game_id)
-        )
-        await session.execute(delete(catalog.Game).where(catalog.Game.id == game_id))
+        game.condition = 1
+        game.deletion_retry_at = None
         await session.commit()
 
-    return Response(status_code=204)
+    return Response(status_code=202)
