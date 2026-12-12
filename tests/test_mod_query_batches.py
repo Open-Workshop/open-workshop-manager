@@ -41,8 +41,8 @@ class AsyncSessionAdapter:
     async def connection(self):
         return self.session.connection()
 
-    async def get(self, model, key):
-        return self.session.get(model, key)
+    async def get(self, model, key, **kwargs):
+        return self.session.get(model, key, **kwargs)
 
     async def commit(self):
         self.session.commit()
@@ -106,6 +106,63 @@ class ModBatchQueryTests(unittest.TestCase):
                 self.session.expire_all()
                 self.assertIsNone(self.session.get(catalog.Mod, mod_id))
                 self.assertEqual(self.session.get(catalog.Game, 1).mods_count, expected)
+
+    def test_game_deletion_checks_dependents_before_touching_resources(self):
+        catalog.Mod.__table__.create(self.engine)
+        catalog.Modpack.__table__.create(self.engine)
+        catalog.Genre.__table__.create(self.engine)
+        catalog.game_genres.create(self.engine)
+        catalog.allowed_mods_tags.create(self.engine)
+        request = SimpleNamespace(url="http://test/games/1")
+        access = SimpleNamespace(delete=SimpleNamespace(value=True))
+        cleanup = AsyncMock(return_value=True)
+
+        async def delete_game():
+            with (
+                patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter),
+                patch.object(api_game.tools, "access_game_action", AsyncMock(return_value=access)),
+                patch.object(api_game.tools, "require_access_right"),
+                patch.object(api_game.tools, "delete_resources", cleanup),
+            ):
+                return await api_game.delete_game(request, 1)
+
+        # Both published and unfinished mods prevent deletion, including when
+        # the caller has the access service's delete right.
+        for mod_id, condition in ((10, 0), (11, 1)):
+            with self.subTest(condition=condition):
+                self.session.execute(insert(catalog.Mod).values(
+                    id=mod_id, name="test", size=0, rating=0, condition=condition,
+                    public=0, source="local", downloads=0, game=1, adult=False,
+                ))
+                self.session.commit()
+                with self.assertRaises(api_game.standarts.ConflictError) as raised:
+                    asyncio.run(delete_game())
+                self.assertEqual(raised.exception.problem.code, "GAME_NOT_EMPTY")
+                cleanup.assert_not_awaited()
+                self.assertIsNotNone(self.session.get(catalog.Game, 1))
+                self.session.execute(catalog.Mod.__table__.delete().where(catalog.Mod.id == mod_id))
+                self.session.commit()
+
+        self.session.execute(insert(catalog.Modpack).values(
+            id=20, name="pack", condition=0, public=0, source="local",
+            downloads=0, game=1, adult=False, rating=0,
+        ))
+        self.session.commit()
+        with self.assertRaises(api_game.standarts.ConflictError):
+            asyncio.run(delete_game())
+        cleanup.assert_not_awaited()
+        self.session.execute(catalog.Modpack.__table__.delete().where(catalog.Modpack.id == 20))
+        self.session.commit()
+
+        cleanup.return_value = False
+        with self.assertRaises(api_game.standarts.InternalServerError):
+            asyncio.run(delete_game())
+        self.assertIsNotNone(self.session.get(catalog.Game, 1))
+        cleanup.return_value = True
+        response = asyncio.run(delete_game())
+        self.assertEqual(response.status_code, 204)
+        self.session.expire_all()
+        self.assertIsNone(self.session.get(catalog.Game, 1))
 
     def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
         async def check():

@@ -542,11 +542,20 @@ async def patch_game(
     "/games/{game_id}",
     tags=["Game"],
     summary="Delete game",
-    description="Deletes a game and removes its association records and resources.",
+    description="Deletes a game without mods or modpacks and removes its associations and resources.",
     status_code=204,
     responses={
         403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
         404: GAME_NOT_FOUND_RESPONSE,
+        409: standarts.response_spec(
+            standarts.build_problem(
+                409,
+                title="Conflict",
+                detail="Game still has mods or modpacks.",
+                code="GAME_NOT_EMPTY",
+            ),
+            "The game has dependent mods or modpacks.",
+        ),
     },
 )
 async def delete_game(request: Request, game_id: int) -> Response:
@@ -554,11 +563,31 @@ async def delete_game(request: Request, game_id: int) -> Response:
     tools.require_access_right(request, access_result, access_result.delete)
 
     async with catalog.AsyncSessionLocal() as session:
-        game = await session.get(catalog.Game, game_id)
+        # A parent row lock also serializes foreign-key inserts referencing this
+        # game until the dependent check and deletion have committed.
+        game = await session.get(catalog.Game, game_id, with_for_update=True)
         if game is None:
             _raise_game_not_found(request)
 
-        await tools.delete_resources(owner_type="games", owner_id=game_id)
+        has_mod = await session.scalar(
+            select(catalog.Mod.id).where(catalog.Mod.game == game_id).limit(1)
+        )
+        has_modpack = await session.scalar(
+            select(catalog.Modpack.id).where(catalog.Modpack.game == game_id).limit(1)
+        )
+        if has_mod is not None or has_modpack is not None:
+            raise standarts.ConflictError(
+                detail="Delete all mods and modpacks belonging to this game first.",
+                code="GAME_NOT_EMPTY",
+                instance=str(request.url),
+            )
+
+        if not await tools.delete_resources(owner_type="games", owner_id=game_id):
+            raise standarts.InternalServerError(
+                detail="Failed to delete game resources.",
+                code="STORAGE_DELETE_FAILED",
+                instance=str(request.url),
+            )
         await session.execute(catalog.game_genres.delete().where(catalog.game_genres.c.game_id == game_id))
         await session.execute(
             catalog.allowed_mods_tags.delete().where(catalog.allowed_mods_tags.c.game_id == game_id)
