@@ -1562,7 +1562,7 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
         )
         await session.execute(delete(catalog.Mod).where(catalog.Mod.id == mod_id))
         mod_game = getattr(mod, "game", None)
-        if mod_game is not None:
+        if mod_game is not None and mod.condition == 0:
             await session.execute(
                 update(catalog.Game)
                 .where(catalog.Game.id == mod_game)

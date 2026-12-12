@@ -73,6 +73,40 @@ class ModBatchQueryTests(unittest.TestCase):
         self.session.close()
         self.engine.dispose()
 
+    def test_deleting_a_draft_does_not_decrement_game_count(self):
+        catalog.Mod.__table__.create(self.engine)
+        request = SimpleNamespace(url="http://test/mods/1")
+        access = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
+
+        async def delete_one(mod_id):
+            with (
+                patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter),
+                patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=access)),
+                patch.object(api_mod.tools, "delete_resources", AsyncMock(return_value=True)),
+                patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
+                patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+            ):
+                result = await api_mod.delete_mod(request, mod_id)
+                self.assertEqual(result.status_code, 204)
+
+        for mod_id, condition, game, expected in (
+            (10, 1, 1, 2),
+            (11, 0, 1, 1),
+            (12, 0, None, 1),
+        ):
+            with self.subTest(condition=condition, game=game):
+                self.session.execute(
+                    insert(catalog.Mod).values(
+                        id=mod_id, name="test", size=0, rating=0, condition=condition,
+                        public=0, source="local", downloads=0, game=game, adult=False,
+                    )
+                )
+                self.session.commit()
+                asyncio.run(delete_one(mod_id))
+                self.session.expire_all()
+                self.assertIsNone(self.session.get(catalog.Mod, mod_id))
+                self.assertEqual(self.session.get(catalog.Game, 1).mods_count, expected)
+
     def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
         async def check():
             includes = {"game", "tags", "dependencies", "conflicts", "authors", "resources", "dates", "description"}
