@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import secrets
 from typing import TypedDict
 
@@ -15,6 +16,9 @@ from sqlalchemy import (
     String,
     Table,
     insert,
+    and_,
+    func,
+    or_,
     select,
     update,
 )
@@ -347,6 +351,13 @@ class SessionTokens(TypedDict):
     refresh: _SessionTokenEntry
 
 
+SESSION_TOKEN_HASH_PREFIX = "sha256$"
+
+
+def hash_session_token(token: str) -> str:
+    return SESSION_TOKEN_HASH_PREFIX + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def generate_session_pair(
     now: datetime.datetime | None = None,
 ) -> tuple[str, str, datetime.datetime, datetime.datetime]:
@@ -387,8 +398,8 @@ async def gen_session(
     await session.execute(
         insert(Session).values(
             owner_id=user_id,
-            access_token=access_token,
-            refresh_token=refresh_token,
+            access_token=hash_session_token(access_token),
+            refresh_token=hash_session_token(refresh_token),
             login_method=login_method,
             last_request_date=ddate,
             start_date=ddate,
@@ -499,8 +510,8 @@ async def check_access(request: Request) -> access_client.AccessState | bool:
     async with AsyncSessionLocal() as session:
         result = await session.execute(
             select(Session).where(
-                Session.access_token == access_token,
-                Session.refresh_token == refresh_token,
+                Session.access_token == hash_session_token(access_token),
+                Session.refresh_token == hash_session_token(refresh_token),
                 Session.broken.is_(None),
                 Session.end_date_access > now,
                 Session.end_date_refresh > now,
@@ -525,6 +536,32 @@ async def update_session(request: Request) -> bool:
     return bool(access_result and access_result.get("owner_id", -1) >= 0)
 
 
+async def retire_legacy_session_tokens(connection) -> None:
+    # Legacy values are bearer credentials. Retire them without changing
+    # the reason on sessions that had already been closed.
+    await connection.execute(
+        update(Session)
+        .where(
+            or_(
+                and_(
+                    Session.access_token.is_not(None),
+                    ~Session.access_token.startswith(SESSION_TOKEN_HASH_PREFIX),
+                ),
+                and_(
+                    Session.refresh_token.is_not(None),
+                    ~Session.refresh_token.startswith(SESSION_TOKEN_HASH_PREFIX),
+                ),
+            )
+        )
+        .values(
+            access_token=None,
+            refresh_token=None,
+            broken=func.coalesce(Session.broken, "newformat"),
+        )
+    )
+
+
 async def init_models() -> None:
     async with async_engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await retire_legacy_session_tokens(connection)

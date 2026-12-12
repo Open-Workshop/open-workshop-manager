@@ -313,8 +313,8 @@ async def callback_context(
                 select(account.Session, account.Account)
                 .join(account.Account, account.Account.id == account.Session.owner_id)
                 .where(
-                    account.Session.access_token == access_token,
-                    account.Session.refresh_token == refresh_token,
+                    account.Session.access_token == account.hash_session_token(access_token),
+                    account.Session.refresh_token == account.hash_session_token(refresh_token),
                     account.Session.broken.is_(None),
                     account.Session.end_date_access > now,
                     account.Session.end_date_refresh > now,

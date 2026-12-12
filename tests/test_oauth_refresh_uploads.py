@@ -353,8 +353,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         session_row = SimpleNamespace(
             id=1,
             owner_id=42,
-            access_token="old-access",
-            refresh_token="old-refresh",
+            access_token=sql_account.hash_session_token("old-access"),
+            refresh_token=sql_account.hash_session_token("old-refresh"),
             broken=None,
             login_method="password",
             last_request_date=None,
@@ -384,8 +384,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         body = response.json()
         self.assertIn("access_expires_at", body)
         self.assertIn("refresh_expires_at", body)
-        self.assertEqual(session_row.access_token, "new-access-token")
-        self.assertEqual(session_row.refresh_token, "new-refresh-token")
+        self.assertEqual(session_row.access_token, sql_account.hash_session_token("new-access-token"))
+        self.assertEqual(session_row.refresh_token, sql_account.hash_session_token("new-refresh-token"))
         self.assertEqual(session_row.owner_id, 42)
         self.assertEqual(session.commit_count, 1)
         self.assertEqual(response.cookies.get("accessToken"), "new-access-token")

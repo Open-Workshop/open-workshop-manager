@@ -58,8 +58,8 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
             session.add(
                 account.Session(
                     owner_id=1,
-                    access_token="old-access",
-                    refresh_token="old-refresh",
+                    access_token=account.hash_session_token("old-access"),
+                    refresh_token=account.hash_session_token("old-refresh"),
                     end_date_access=now - datetime.timedelta(minutes=1),
                     end_date_refresh=now + datetime.timedelta(days=1),
                 )
@@ -108,8 +108,8 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
             session.add(
                 account.Session(
                     owner_id=1,
-                    access_token="other-access",
-                    refresh_token="old-refresh",
+                    access_token=account.hash_session_token("other-access"),
+                    refresh_token=account.hash_session_token("old-refresh"),
                     end_date_access=now,
                     end_date_refresh=now + datetime.timedelta(days=1),
                 )
@@ -145,7 +145,9 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
                 )
         async with self.sessions() as session:
             row = (await session.execute(select(account.Session))).scalar_one()
-            self.assertEqual(row.refresh_token, "old-refresh")
+            self.assertEqual(
+                row.refresh_token, account.hash_session_token("old-refresh")
+            )
 
     async def test_refresh_lookup_index_can_be_added_to_existing_table(self):
         async with self.engine.begin() as conn:
@@ -155,6 +157,61 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await check_and_install(self.engine, apply=False), 0)
         self.assertEqual(await check_and_install(self.engine, apply=True), 0)
         self.assertEqual(await check_and_install(self.engine, apply=True), 0)
+
+    async def test_parallel_startups_retire_old_tokens_without_revoking_new_sessions(
+        self,
+    ):
+        now = datetime.datetime.now()
+        async with self.sessions.begin() as session:
+            session.add_all(
+                [
+                    account.Session(
+                        owner_id=1,
+                        access_token="legacy-active",
+                        refresh_token="legacy-refresh",
+                        end_date_refresh=now,
+                    ),
+                    account.Session(
+                        owner_id=1,
+                        access_token="legacy-closed",
+                        refresh_token="legacy-closed-refresh",
+                        broken="logout",
+                        end_date_refresh=now,
+                    ),
+                ]
+            )
+
+        async def startup():
+            async with self.engine.begin() as connection:
+                await account.retire_legacy_session_tokens(connection)
+
+        await asyncio.wait_for(asyncio.gather(startup(), startup()), 5)
+        async with self.sessions() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(account.Session).order_by(account.Session.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        self.assertEqual(
+            (rows[0].broken, rows[0].access_token, rows[0].refresh_token),
+            (
+                None,
+                account.hash_session_token("old-access"),
+                account.hash_session_token("old-refresh"),
+            ),
+        )
+        self.assertEqual(
+            (rows[1].broken, rows[1].access_token, rows[1].refresh_token),
+            ("newformat", None, None),
+        )
+        self.assertEqual(
+            (rows[2].broken, rows[2].access_token, rows[2].refresh_token),
+            ("logout", None, None),
+        )
 
     async def test_parallel_refreshes_cannot_both_succeed_with_different_tokens(self):
         first_read, second_read, release = (

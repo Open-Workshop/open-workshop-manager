@@ -25,8 +25,8 @@ class SessionExpirationTests(unittest.IsolatedAsyncioTestCase):
             db.add(
                 account.Session(
                     owner_id=1,
-                    access_token="access",
-                    refresh_token="refresh",
+                    access_token=account.hash_session_token("access"),
+                    refresh_token=account.hash_session_token("refresh"),
                     end_date_access=now - datetime.timedelta(seconds=1),
                     end_date_refresh=now + datetime.timedelta(days=1),
                 )

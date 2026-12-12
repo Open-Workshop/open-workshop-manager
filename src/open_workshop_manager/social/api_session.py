@@ -314,11 +314,12 @@ async def refresh_session(response: Response, request: Request) -> SessionRefres
     if not refresh_token:
         raise standarts.UnauthorizedError(instance=str(request.url))
 
+    refresh_hash = account.hash_session_token(refresh_token)
     now = datetime.datetime.now()
     async with account.AsyncSessionLocal() as session:
         result = await session.execute(
             select(account.Session.id).where(
-                account.Session.refresh_token == refresh_token,
+                account.Session.refresh_token == refresh_hash,
                 account.Session.broken.is_(None),
                 account.Session.end_date_refresh > now,
             ).limit(2)
@@ -333,7 +334,7 @@ async def refresh_session(response: Response, request: Request) -> SessionRefres
         # the row until after its expiry while we waited for the lock.
         now = datetime.datetime.now()
         if (row is None or row.owner_id is None or row.broken is not None
-                or row.refresh_token != refresh_token or row.end_date_refresh is None
+                or row.refresh_token != refresh_hash or row.end_date_refresh is None
                 or row.end_date_refresh <= now):
             raise standarts.UnauthorizedError(instance=str(request.url))
 
@@ -344,8 +345,8 @@ async def refresh_session(response: Response, request: Request) -> SessionRefres
         new_access_token, new_refresh_token, new_access_end, new_refresh_end = account.generate_session_pair(
             now
         )
-        row.access_token = new_access_token
-        row.refresh_token = new_refresh_token
+        row.access_token = account.hash_session_token(new_access_token)
+        row.refresh_token = account.hash_session_token(new_refresh_token)
         row.last_request_date = now
         row.end_date_access = new_access_end
         row.end_date_refresh = new_refresh_end
@@ -377,9 +378,10 @@ async def logout(response: Response, request: Request) -> Response:
     if not access_token:
         raise standarts.UnauthorizedError(instance=str(request.url))
 
+    access_hash = account.hash_session_token(access_token)
     async with account.AsyncSessionLocal() as session:
         result = await session.execute(
-            select(account.Session).where(account.Session.access_token == access_token)
+            select(account.Session).where(account.Session.access_token == access_hash)
         )
         row = result.scalar_one_or_none()
         if row is None:
@@ -387,7 +389,7 @@ async def logout(response: Response, request: Request) -> Response:
 
         await session.execute(
             update(account.Session)
-            .where(account.Session.access_token == access_token)
+            .where(account.Session.access_token == access_hash)
             .values(broken="logout")
         )
         await session.commit()
