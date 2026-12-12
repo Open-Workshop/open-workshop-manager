@@ -294,6 +294,20 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         retry_patch.start()
         self.addCleanup(retry_patch.stop)
 
+    def test_session_pairs_use_distinct_url_safe_tokens_and_keep_lifetimes(self) -> None:
+        now = datetime.datetime(2026, 5, 1, 12, 0)
+        tokens = set()
+        for _ in range(32):
+            access, refresh, access_end, refresh_end = sql_account.generate_session_pair(now)
+            self.assertRegex(access, r"^[A-Za-z0-9_-]{43}$")
+            self.assertRegex(refresh, r"^[A-Za-z0-9_-]{43}$")
+            self.assertNotEqual(access, refresh)
+            self.assertNotIn(access, tokens)
+            self.assertNotIn(refresh, tokens)
+            tokens.update((access, refresh))
+            self.assertEqual(access_end, now + datetime.timedelta(minutes=40))
+            self.assertEqual(refresh_end, now + datetime.timedelta(days=60))
+
     def test_refresh_session_rotates_tokens_and_sets_cookies(self) -> None:
         session_row = SimpleNamespace(
             id=1,
@@ -313,9 +327,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         )
 
         with patch.object(api_session.account, "AsyncSessionLocal", return_value=session), patch.object(
-            api_session.bcrypt,
-            "hashpw",
-            side_effect=[b"new-access-token", b"new-refresh-token"],
+            api_session.account.secrets,
+            "token_urlsafe",
+            side_effect=["new-access-token", "new-refresh-token"],
         ):
             response = self.client.post(
                 "/sessions/current/refresh",
@@ -372,9 +386,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             "AsyncSessionLocal",
             return_value=session,
         ), patch.object(
-            api_session.account.bcrypt,
-            "hashpw",
-            side_effect=[b"google-access-token", b"google-refresh-token"],
+            api_session.account.secrets,
+            "token_urlsafe",
+            side_effect=["google-access-token", "google-refresh-token"],
         ), patch.object(
             api_session.aiohttp,
             "ClientSession",
@@ -435,9 +449,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 api_session.account, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                api_session.account.bcrypt,
-                "hashpw",
-                side_effect=[b"google-access-token", b"google-refresh-token"],
+                api_session.account.secrets,
+                "token_urlsafe",
+                side_effect=["google-access-token", "google-refresh-token"],
             ),
             patch.object(
                 api_session.aiohttp, "ClientSession", return_value=dummy_aiohttp
@@ -525,9 +539,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             "AsyncSessionLocal",
             return_value=session,
         ), patch.object(
-            api_session.account.bcrypt,
-            "hashpw",
-            side_effect=[b"yandex-access-token", b"yandex-refresh-token"],
+            api_session.account.secrets,
+            "token_urlsafe",
+            side_effect=["yandex-access-token", "yandex-refresh-token"],
         ):
             response = self.client.get(
                 "/oauth/yandex/callback",

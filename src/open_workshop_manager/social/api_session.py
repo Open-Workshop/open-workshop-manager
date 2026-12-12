@@ -166,23 +166,6 @@ def _set_auth_analytics_cookie(response: Response, event: str, method: str, user
     )
 
 
-def _generate_session_pair(
-    now: datetime.datetime | None = None,
-) -> tuple[str, str, datetime.datetime, datetime.datetime]:
-    now = now or datetime.datetime.now()
-    access_token = bcrypt.hashpw(
-        str(now.microsecond).encode("utf-8"),
-        bcrypt.gensalt(6),
-    ).decode("utf-8")
-    refresh_token = bcrypt.hashpw(
-        str(now.microsecond).encode("utf-8"),
-        bcrypt.gensalt(7),
-    ).decode("utf-8")
-    access_end = now + datetime.timedelta(minutes=40)
-    refresh_end = now + datetime.timedelta(days=60)
-    return access_token, refresh_token, access_end, refresh_end
-
-
 def _random_username(prefix: str = "OW user ", length: int = 6) -> str:
     suffix = "".join(random.choices(string.ascii_letters + string.digits, k=length))
     return f"{prefix}{suffix}"
@@ -335,7 +318,7 @@ async def refresh_session(response: Response, request: Request) -> SessionRefres
         if account_row is None:
             raise standarts.UnauthorizedError(instance=str(request.url))
 
-        new_access_token, new_refresh_token, new_access_end, new_refresh_end = _generate_session_pair(
+        new_access_token, new_refresh_token, new_access_end, new_refresh_end = account.generate_session_pair(
             now
         )
         row.access_token = new_access_token

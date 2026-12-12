@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import datetime
+import secrets
 from typing import TypedDict
 
-import bcrypt
 from fastapi import Request
 from sqlalchemy import (
     Boolean,
@@ -336,6 +336,19 @@ class SessionTokens(TypedDict):
     refresh: _SessionTokenEntry
 
 
+def generate_session_pair(
+    now: datetime.datetime | None = None,
+) -> tuple[str, str, datetime.datetime, datetime.datetime]:
+    now = now or datetime.datetime.now()
+    # Each URL-safe token contains 256 bits from the operating system CSPRNG.
+    return (
+        secrets.token_urlsafe(32),
+        secrets.token_urlsafe(32),
+        now + datetime.timedelta(minutes=40),
+        now + datetime.timedelta(days=60),
+    )
+
+
 async def gen_session(
     user_id: int,
     session: AsyncSession,
@@ -358,19 +371,7 @@ async def gen_session(
             .values(broken="too many sessions")
         )
 
-    access_token = (
-        bcrypt.hashpw(
-            str(datetime.datetime.now().microsecond).encode("utf-8"), bcrypt.gensalt(6)
-        )
-    ).decode("utf-8")
-    refresh_token = (
-        bcrypt.hashpw(
-            str(datetime.datetime.now().microsecond).encode("utf-8"), bcrypt.gensalt(7)
-        )
-    ).decode("utf-8")
-
-    end_access = ddate + datetime.timedelta(minutes=40)
-    end_refresh = ddate + datetime.timedelta(days=60)
+    access_token, refresh_token, end_access, end_refresh = generate_session_pair(ddate)
 
     await session.execute(
         insert(Session).values(
