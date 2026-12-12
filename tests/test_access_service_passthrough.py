@@ -193,6 +193,43 @@ def _mod_response(catalog: bool, download: bool) -> access_client.ModResponse:
 
 
 class AccessServicePassThroughTests(unittest.TestCase):
+    def test_large_access_requests_are_split_without_changing_permissions(self) -> None:
+        template = _mod_response(catalog=True, download=True).model_dump()
+        request = types.SimpleNamespace(cookies={"accessToken": "a", "refreshToken": "r"})
+
+        async def post(path, payload, *, cookies):
+            self.assertEqual(cookies, {"accessToken": "a", "refreshToken": "r"})
+            self.assertEqual(payload["author_id"], 7)
+            self.assertIs(payload["mode"], False)
+            field = "mods_ids" if path == "/mods" else "modpacks_ids"
+            return {str(value): template for value in payload[field]}
+
+        for path, field, resolver in (
+            ("/mods", "mods_ids", access_client.resolve_mods),
+            ("/modpacks", "modpacks_ids", access_client.resolve_modpacks),
+        ):
+            with self.subTest(path=path):
+                post_mock = AsyncMock(side_effect=post)
+                with patch.object(access_client, "_post_json", post_mock):
+                    result = asyncio.run(resolver(
+                        request=request, **{field: list(range(2050)) + [1, 2]},
+                        author_id=7, mode=False,
+                    ))
+                self.assertEqual(set(result), set(range(2050)))
+                self.assertTrue(all(value.info.value for value in result.values()))
+                self.assertEqual(
+                    [len(call.args[1][field]) for call in post_mock.await_args_list],
+                    [1024, 1024, 2],
+                )
+
+    def test_failed_access_batch_does_not_return_partial_rights(self) -> None:
+        response = {"1": _mod_response(catalog=True, download=True).model_dump()}
+        with patch.object(access_client, "_post_json", AsyncMock(side_effect=[
+            response, access_client.AccessServiceError("unavailable")
+        ])):
+            with self.assertRaises(access_client.AccessServiceError):
+                asyncio.run(access_client.resolve_mods(mods_ids=list(range(1025))))
+
     def test_resolve_mod_add_uses_access_put_endpoint(self) -> None:
         access_payload = {
             "authenticated": True,

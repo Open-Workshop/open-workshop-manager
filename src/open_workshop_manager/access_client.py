@@ -14,6 +14,7 @@ from open_workshop_manager import outbound_http
 from open_workshop_manager.standarts.schemas import ProblemDetails
 
 T = TypeVar("T", bound=BaseModel)
+ACCESS_BATCH_MAX_IDS = 1024
 
 
 class AccessModel(BaseModel):
@@ -448,25 +449,9 @@ async def resolve_mods(
     author_id: int | None = None,
     mode: bool | None = None,
 ) -> dict[int, ModResponse]:
-    payload = {
-        "mods_ids": _normalize_mod_ids(mods_ids),
-    }
-    if author_id is not None:
-        payload["author_id"] = author_id
-    if mode is not None:
-        payload["mode"] = mode
-    data = await _post_json(
-        "/mods",
-        payload,
-        cookies=_session_cookies(request),
+    return await _resolve_access_batches(
+        request, "/mods", "mods_ids", mods_ids, ModResponse, author_id, mode
     )
-    if not isinstance(data, dict):
-        raise AccessServiceError("Access service returned unexpected batch response")
-
-    return {
-        int(mod_id): ModResponse.model_validate(mod_payload)
-        for mod_id, mod_payload in data.items()
-    }
 
 
 async def resolve_modpacks(
@@ -476,25 +461,35 @@ async def resolve_modpacks(
     author_id: int | None = None,
     mode: bool | None = None,
 ) -> dict[int, ModpackResponse]:
-    payload = {
-        "modpacks_ids": _normalize_mod_ids(modpacks_ids),
-    }
-    if author_id is not None:
-        payload["author_id"] = author_id
-    if mode is not None:
-        payload["mode"] = mode
-    data = await _post_json(
-        "/modpacks",
-        payload,
-        cookies=_session_cookies(request),
+    return await _resolve_access_batches(
+        request, "/modpacks", "modpacks_ids", modpacks_ids, ModpackResponse, author_id, mode
     )
-    if not isinstance(data, dict):
-        raise AccessServiceError("Access service returned unexpected batch response")
 
-    return {
-        int(modpack_id): ModpackResponse.model_validate(modpack_payload)
-        for modpack_id, modpack_payload in data.items()
-    }
+
+async def _resolve_access_batches(
+    request: Request | None,
+    path: str,
+    field: str,
+    values: list[int] | int,
+    model: type[T],
+    author_id: int | None,
+    mode: bool | None,
+) -> dict[int, T]:
+    ids = list(dict.fromkeys(_normalize_mod_ids(values)))
+    result: dict[int, T] = {}
+    cookies = _session_cookies(request)
+    for offset in range(0, max(len(ids), 1), ACCESS_BATCH_MAX_IDS):
+        batch = ids[offset : offset + ACCESS_BATCH_MAX_IDS]
+        payload: dict[str, Any] = {field: batch}
+        if author_id is not None:
+            payload["author_id"] = author_id
+        if mode is not None:
+            payload["mode"] = mode
+        data = await _post_json(path, payload, cookies=cookies)
+        if not isinstance(data, dict):
+            raise AccessServiceError("Access service returned unexpected batch response")
+        result.update({int(item_id): model.model_validate(value) for item_id, value in data.items()})
+    return result
 
 
 async def resolve_profile(
