@@ -149,6 +149,43 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                 release_first.set()
             return await asyncio.wait_for(asyncio.gather(first, second), 5)
 
+    async def test_votes_release_single_mysql_connection_before_access_callback(self):
+        # Access's callback needs a connection from the same Manager pool.
+        engine = create_async_engine(MYSQL_URL, pool_size=1, max_overflow=0, pool_timeout=1)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        callbacks = []
+
+        async def vote_access(request, **_kwargs):
+            return SimpleNamespace(owner_id=request.voter_id, vote_for_reputation=SimpleNamespace(value=True))
+
+        async def callback(**_kwargs):
+            async with sessions() as session:
+                await session.execute(select(account.Account.id).where(account.Account.id == 1))
+                callbacks.append(True)
+                await asyncio.sleep(0.05)
+            return True
+
+        async def vote(voter_id, is_mod):
+            request = SimpleNamespace(url="http://local.test/", voter_id=voter_id)
+            payload = api_mod.RatingVoteUpsert(value=1)
+            if is_mod:
+                return await api_mod.put_mod_rating(request, 7, payload)
+            return await api_modpack.put_modpack_rating(request, 17, payload)
+
+        try:
+            with (
+                patch.object(account, "AsyncSessionLocal", sessions),
+                patch.object(api_mod.tools, "access_vote_for_reputation", side_effect=vote_access),
+                patch.object(api_mod.tools, "access_mods", side_effect=callback),
+                patch.object(api_mod.tools, "access_modpacks", side_effect=callback),
+                patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+            ):
+                results = await asyncio.wait_for(asyncio.gather(vote(1, True), vote(2, False)), 5)
+            self.assertEqual(len(callbacks), 2)
+            self.assertEqual([result.rating for result in results], [100, 100])
+        finally:
+            await engine.dispose()
+
     async def test_parallel_votes_match_persisted_aggregates(self):
         for kind, model, item_id in (("mod", catalog.Mod, 7), ("modpack", catalog.Modpack, 17),
                                      ("profile", account.Account, 3)):
