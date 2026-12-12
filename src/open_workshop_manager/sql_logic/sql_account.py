@@ -486,12 +486,15 @@ async def check_access(request: Request) -> access_client.AccessState | bool:
     if not access_token or not refresh_token:
         return False
 
+    now = datetime.datetime.now()
     async with AsyncSessionLocal() as session:
         result = await session.execute(
             select(Session).where(
                 Session.access_token == access_token,
                 Session.refresh_token == refresh_token,
                 Session.broken.is_(None),
+                Session.end_date_access > now,
+                Session.end_date_refresh > now,
             )
         )
         session_row = result.scalar_one_or_none()
@@ -502,7 +505,6 @@ async def check_access(request: Request) -> access_client.AccessState | bool:
         if account_row is None:
             return False
 
-        now = datetime.datetime.now()
         if should_touch_session(session_row.last_request_date, now):
             session_row.last_request_date = now
             await session.commit()

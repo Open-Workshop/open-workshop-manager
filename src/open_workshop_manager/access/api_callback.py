@@ -308,6 +308,7 @@ async def callback_context(
         session_row = None
         account_row = None
         if access_token and refresh_token:
+            now = datetime.datetime.now()
             result = await session.execute(
                 select(account.Session, account.Account)
                 .join(account.Account, account.Account.id == account.Session.owner_id)
@@ -315,6 +316,8 @@ async def callback_context(
                     account.Session.access_token == access_token,
                     account.Session.refresh_token == refresh_token,
                     account.Session.broken.is_(None),
+                    account.Session.end_date_access > now,
+                    account.Session.end_date_refresh > now,
                 )
             )
             row = result.first()
