@@ -242,6 +242,20 @@ async def get_profile(
     ),
 ) -> ProfileRead:
     include_set = _normalize_include(request, include)
+    if "private" in include_set or "rights" in include_set:
+        async with account.AsyncSessionLocal() as session:
+            if await session.get(account.Account, user_id) is None:
+                _raise_profile_not_found(request)
+        access_result = await tools.access_profile(request=request, profile_id=user_id)
+        if not access_result.authenticated:
+            raise standarts.UnauthorizedError(instance=str(request.url))
+        if user_id != access_result.owner_id and not access_result.info.meta.value:
+            raise standarts.ForbiddenError(
+                detail=access_result.info.meta.reason,
+                instance=str(request.url),
+                context={"reason_code": access_result.info.meta.reason_code},
+            )
+
     async with account.AsyncSessionLocal() as session:
         row = await session.get(account.Account, user_id)
         if row is None:
@@ -254,16 +268,6 @@ async def get_profile(
             result.general = await _profile_general_payload(session, row, now)
 
         if "private" in include_set or "rights" in include_set:
-            access_result = await tools.access_profile(request=request, profile_id=user_id)
-            if not access_result.authenticated:
-                raise standarts.UnauthorizedError(instance=str(request.url))
-            if user_id != access_result.owner_id and not access_result.info.meta.value:
-                raise standarts.ForbiddenError(
-                    detail=access_result.info.meta.reason,
-                    instance=str(request.url),
-                    context={"reason_code": access_result.info.meta.reason_code},
-                )
-
             if "private" in include_set:
                 result.private = _profile_private_payload(row)
             if "rights" in include_set:

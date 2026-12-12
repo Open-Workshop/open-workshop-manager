@@ -1028,11 +1028,14 @@ async def put_modpack_rating(
         _raise_vote_right_denied(request, vote_access.vote_for_reputation)
 
     async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Modpack, modpack_id) is None:
+            _raise_modpack_not_found(request)
+    await tools.access_modpacks(request=request, modpack_ids=[modpack_id], catalog=True)
+
+    async with account.AsyncSessionLocal() as session:
         modpack = await session.get(catalog.Modpack, modpack_id)
         if modpack is None:
             _raise_modpack_not_found(request)
-
-        await tools.access_modpacks(request=request, modpack_ids=[modpack_id], catalog=True)
 
         summary = await reputation.apply_modpack_vote(
             session,

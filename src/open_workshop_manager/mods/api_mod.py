@@ -1241,12 +1241,18 @@ async def put_mod_rating(
     if not vote_access.vote_for_reputation.value:
         _raise_vote_right_denied(request, vote_access.vote_for_reputation)
 
+    # Do not keep an account-pool connection while Access calls back into
+    # Manager for the same pool. Preserve the existing not-found response and
+    # re-read the mod after the network round trip.
+    async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Mod, mod_id) is None:
+            _raise_mod_not_found(request)
+    await tools.access_mods(request=request, mods_ids=[mod_id], catalog=True)
+
     async with account.AsyncSessionLocal() as session:
         mod = await session.get(catalog.Mod, mod_id)
         if mod is None:
             _raise_mod_not_found(request)
-
-        await tools.access_mods(request=request, mods_ids=[mod_id], catalog=True)
 
         summary = await reputation.apply_mod_vote(
             session,

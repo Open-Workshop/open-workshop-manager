@@ -117,6 +117,63 @@ class _RatingSession:
         self.commit_count += 1
 
 
+class AccessPoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_parallel_votes_release_the_only_connection_before_access_callback(self) -> None:
+        import asyncio
+
+        semaphore = asyncio.Semaphore(1)
+        mod = SimpleNamespace(id=7, name="Mod", rating=0, public=0, description=None)
+        modpack = SimpleNamespace(id=17, name="Pack", rating=0)
+        vote_access = SimpleNamespace(
+            authenticated=True, owner_id=99,
+            vote_for_reputation=SimpleNamespace(value=True, reason="ok", reason_code="allowed"),
+        )
+
+        class Session:
+            acquired = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                if self.acquired:
+                    semaphore.release()
+                return False
+
+            async def get(self, model, item_id):
+                if not self.acquired:
+                    await semaphore.acquire()
+                    self.acquired = True
+                return mod if model is sql_catalog.Mod else modpack
+
+            async def commit(self):
+                return None
+
+        async def access_callback(**_kwargs):
+            # Simulate Access calling Manager, whose callback needs the same
+            # account pool. Previously both voting requests could deadlock here.
+            async with semaphore:
+                await asyncio.sleep(0.01)
+            return True
+
+        summary = SimpleNamespace(rating=100, votes_count=1)
+        request = SimpleNamespace(url="http://test/")
+        with (
+            patch.object(api_mod.account, "AsyncSessionLocal", side_effect=Session),
+            patch.object(api_mod.tools, "access_vote_for_reputation", AsyncMock(return_value=vote_access)),
+            patch.object(api_mod.tools, "access_mods", side_effect=access_callback),
+            patch.object(api_modpack.tools, "access_modpacks", side_effect=access_callback),
+            patch.object(api_mod.reputation, "apply_mod_vote", AsyncMock(return_value=summary)),
+            patch.object(api_modpack.reputation, "apply_modpack_vote", AsyncMock(return_value=summary)),
+            patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+        ):
+            results = await asyncio.wait_for(asyncio.gather(
+                api_mod.put_mod_rating(request, 7, api_mod.RatingVoteUpsert(value=1)),
+                api_modpack.put_modpack_rating(request, 17, api_modpack.RatingVoteUpsert(value=1)),
+            ), timeout=1)
+        self.assertEqual([value.rating for value in results], [100, 100])
+
+
 class ReputationRouteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
