@@ -198,7 +198,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
         request = types.SimpleNamespace(cookies={"accessToken": "a", "refreshToken": "r"})
 
         async def post(path, payload, *, cookies):
-            self.assertEqual(cookies, {"accessToken": "a", "refreshToken": "r"})
+            self.assertEqual(cookies, {"accessToken": "a"})
             self.assertEqual(payload["author_id"], 7)
             self.assertIs(payload["mode"], False)
             field = "mods_ids" if path == "/mods" else "modpacks_ids"

@@ -244,10 +244,6 @@ def _session_cookies(request: Request | None) -> dict[str, str]:
     if access_token:
         cookies["accessToken"] = access_token
 
-    refresh_token = request.cookies.get("refreshToken", "")
-    if refresh_token:
-        cookies["refreshToken"] = refresh_token
-
     return cookies
 
 

@@ -40,6 +40,7 @@ GOOGLE_OAUTH_CODE_VERIFIER_COOKIE = "googleOAuthCodeVerifier"
 GOOGLE_OAUTH_COOKIE_MAX_AGE = 600
 YANDEX_OAUTH_STATE_COOKIE = "yandexOAuthState"
 AUTH_ANALYTICS_COOKIE = "owAuthEvent"
+REFRESH_COOKIE_PATH = "/sessions/current/refresh"
 
 
 async def _queue_provider_avatar(source_url: str, user_id: int) -> bool:
@@ -124,6 +125,8 @@ def _set_session_cookies(response: Response, access_token: str, refresh_token: s
         samesite=config.COOKIE_SAMESITE,
         max_age=2100,
     )
+    # Remove the old root-scoped cookie so it cannot shadow the scoped one.
+    response.delete_cookie(key="refreshToken", path="/")
     response.set_cookie(
         key="refreshToken",
         value=refresh_token,
@@ -131,6 +134,7 @@ def _set_session_cookies(response: Response, access_token: str, refresh_token: s
         secure=config.COOKIE_SECURE,
         samesite=config.COOKIE_SAMESITE,
         max_age=5184000,
+        path=REFRESH_COOKIE_PATH,
     )
     response.set_cookie(
         key="loginJS",
@@ -144,7 +148,7 @@ def _set_session_cookies(response: Response, access_token: str, refresh_token: s
         value=access_end.strftime(account.STANDART_STR_TIME),
         secure=config.COOKIE_SECURE,
         samesite=config.COOKIE_SAMESITE,
-        max_age=5184000,
+        max_age=2100,
     )
     response.set_cookie(
         key="userID",
@@ -247,42 +251,13 @@ async def create_session(response: Response, request: Request, payload: SessionC
                 login_method="password",
             )
 
-            response.set_cookie(
-                key="accessToken",
-                value=sessions_data["access"]["token"],
-                httponly=True,
-                secure=config.COOKIE_SECURE,
-                samesite=config.COOKIE_SAMESITE,
-                max_age=2100,
-            )
-            response.set_cookie(
-                key="refreshToken",
-                value=sessions_data["refresh"]["token"],
-                httponly=True,
-                secure=config.COOKIE_SECURE,
-                samesite=config.COOKIE_SAMESITE,
-                max_age=5184000,
-            )
-            response.set_cookie(
-                key="loginJS",
-                value=sessions_data["refresh"]["end"].strftime(account.STANDART_STR_TIME),
-                secure=config.COOKIE_SECURE,
-                samesite=config.COOKIE_SAMESITE,
-                max_age=5184000,
-            )
-            response.set_cookie(
-                key="accessJS",
-                value=sessions_data["access"]["end"].strftime(account.STANDART_STR_TIME),
-                secure=config.COOKIE_SECURE,
-                samesite=config.COOKIE_SAMESITE,
-                max_age=5184000,
-            )
-            response.set_cookie(
-                key="userID",
-                value=str(user.id),
-                secure=config.COOKIE_SECURE,
-                samesite=config.COOKIE_SAMESITE,
-                max_age=5184000,
+            _set_session_cookies(
+                response=response,
+                access_token=sessions_data["access"]["token"],
+                refresh_token=sessions_data["refresh"]["token"],
+                access_end=sessions_data["access"]["end"],
+                refresh_end=sessions_data["refresh"]["end"],
+                user_id=int(user.id),
             )
 
             await session.commit()
@@ -395,7 +370,8 @@ async def logout(response: Response, request: Request) -> Response:
         await session.commit()
 
     response.delete_cookie(key="accessToken")
-    response.delete_cookie(key="refreshToken")
+    response.delete_cookie(key="refreshToken", path=REFRESH_COOKIE_PATH)
+    response.delete_cookie(key="refreshToken", path="/")
     response.delete_cookie(key="loginJS")
     response.delete_cookie(key="accessJS")
     response.delete_cookie(key="userID")

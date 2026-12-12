@@ -5,6 +5,8 @@ import unittest
 from http.cookies import SimpleCookie
 from unittest.mock import AsyncMock, patch
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session as SyncSession
 from starlette.requests import Request
@@ -90,6 +92,35 @@ class SessionTokensStorageTests(unittest.IsolatedAsyncioTestCase):
                 ("newformat", None, None),
             )
         engine.dispose()
+
+
+class CookieScopeTests(unittest.IsolatedAsyncioTestCase):
+    def test_refresh_cookie_is_sent_only_to_refresh_endpoint(self):
+        app = FastAPI()
+
+        @app.get("/login")
+        def login(response: Response):
+            now = datetime.datetime.now()
+            api_session._set_session_cookies(response, "access", "refresh", now + datetime.timedelta(minutes=40), now + datetime.timedelta(days=60), 1)
+            return {"ok": True}
+
+        @app.get("/mods")
+        def ordinary(request: Request):
+            return dict(request.cookies)
+
+        @app.post("/sessions/current/refresh")
+        def refresh(request: Request):
+            return dict(request.cookies)
+
+        with patch.object(api_session.config, "COOKIE_SECURE", False):
+            with TestClient(app, base_url="http://testserver") as client:
+                client.cookies.set("refreshToken", "old-root", domain="testserver.local", path="/")
+                client.get("/login")
+                ordinary = client.get("/mods").json()
+                refreshed = client.post("/sessions/current/refresh").json()
+        self.assertEqual(ordinary["accessToken"], "access")
+        self.assertNotIn("refreshToken", ordinary)
+        self.assertEqual(refreshed["refreshToken"], "refresh")
 
     async def test_database_values_cannot_be_replayed_as_session_tokens(self):
         engine = create_engine("sqlite:///:memory:")
@@ -202,7 +233,6 @@ class SessionTokensStorageTests(unittest.IsolatedAsyncioTestCase):
                     new_request,
                     payload=None,
                     access_token=new_access,
-                    refresh_token=new_refresh,
                     authorization="Bearer test",
                 )
                 self.assertTrue(context.authenticated)

@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from open_workshop_manager import standarts
+from open_workshop_manager.access import api_callback
 from open_workshop_manager.social import api_session
 from open_workshop_manager.sql_logic import sql_account as account
 from scripts.ensure_refresh_lookup_index import check_and_install
@@ -81,6 +82,20 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as session:
             row = (await session.execute(select(account.Session))).scalar_one()
         self.assertNotEqual(row.refresh_token, "old-refresh")
+
+    async def test_access_token_authenticates_without_refresh_cookie(self):
+        async with self.sessions.begin() as session:
+            await session.execute(update(account.Session).values(end_date_access=datetime.datetime.now() + datetime.timedelta(minutes=1)))
+        incoming = request(b"accessToken=old-access")
+        with (
+            patch.object(account, "AsyncSessionLocal", self.sessions),
+            patch.object(account, "should_touch_session", return_value=False),
+            patch.object(api_callback.tools, "check_token", unittest.mock.AsyncMock(return_value=True)),
+        ):
+            state = await account.check_access(incoming)
+            context = await api_callback.callback_context(incoming, payload=None, access_token="old-access", authorization="Bearer test")
+        self.assertTrue(state and state.authenticated)
+        self.assertTrue(context.authenticated)
 
     async def test_expired_or_revoked_refresh_is_rejected(self):
         for values in (

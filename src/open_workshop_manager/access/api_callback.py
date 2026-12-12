@@ -286,7 +286,6 @@ async def callback_context(
     request: Request,
     payload: AccessCallbackRequest | None = None,
     access_token: str | None = Cookie(None, alias="accessToken"),
-    refresh_token: str | None = Cookie(None, alias="refreshToken"),
     authorization: str = Header("", alias="Authorization"),
 ):
     """Returns a trusted static access context for internal services."""
@@ -298,7 +297,7 @@ async def callback_context(
 
     mods_ids = list(payload.mods_ids) if payload is not None else []
     modpacks_ids = list(payload.modpacks_ids) if payload is not None else []
-    if not (access_token and refresh_token) and not mods_ids and not modpacks_ids:
+    if not access_token and not mods_ids and not modpacks_ids:
         return AccessCallbackContext(authenticated=False, owner_id=-1)
 
     session_context = AccessCallbackContext(authenticated=False)
@@ -307,14 +306,13 @@ async def callback_context(
     async with account.AsyncSessionLocal() as session:
         session_row = None
         account_row = None
-        if access_token and refresh_token:
+        if access_token:
             now = datetime.datetime.now()
             result = await session.execute(
                 select(account.Session, account.Account)
                 .join(account.Account, account.Account.id == account.Session.owner_id)
                 .where(
                     account.Session.access_token == account.hash_session_token(access_token),
-                    account.Session.refresh_token == account.hash_session_token(refresh_token),
                     account.Session.broken.is_(None),
                     account.Session.end_date_access > now,
                     account.Session.end_date_refresh > now,

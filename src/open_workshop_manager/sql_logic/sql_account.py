@@ -501,9 +501,8 @@ def should_touch_session(
 
 async def check_access(request: Request) -> access_client.AccessState | bool:
     access_token = request.cookies.get("accessToken", "")
-    refresh_token = request.cookies.get("refreshToken", "")
 
-    if not access_token or not refresh_token:
+    if not access_token:
         return False
 
     now = datetime.datetime.now()
@@ -511,7 +510,6 @@ async def check_access(request: Request) -> access_client.AccessState | bool:
         result = await session.execute(
             select(Session).where(
                 Session.access_token == hash_session_token(access_token),
-                Session.refresh_token == hash_session_token(refresh_token),
                 Session.broken.is_(None),
                 Session.end_date_access > now,
                 Session.end_date_refresh > now,

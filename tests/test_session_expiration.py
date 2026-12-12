@@ -99,7 +99,6 @@ class SessionExpirationTests(unittest.IsolatedAsyncioTestCase):
                             request,
                             payload=None,
                             access_token="access",
-                            refresh_token="refresh",
                             authorization="Bearer test",
                         )
                     self.assertEqual(context.authenticated, expected)
