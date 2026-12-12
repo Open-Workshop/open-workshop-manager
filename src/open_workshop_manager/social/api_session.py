@@ -20,7 +20,7 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 from google_auth_oauthlib.flow import Flow
 from httpx import HTTPStatusError
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from yandexid import AsyncYandexID, AsyncYandexOAuth
 from yandexid.errors.yandexoauth import YandexOAuthError
 
@@ -174,6 +174,20 @@ def _random_username(prefix: str = "OW user ", length: int = 6) -> str:
 def _bounded_username(value: str | None, fallback: str) -> str:
     username = (value or "").strip() or fallback
     return username[:128]
+
+
+async def _provider_registration_blocked(
+    session, provider_column, provider_id: str | int, now: datetime.datetime
+) -> bool:
+    forget = account.blocked_account_creation.c.forget
+    # A missing expiry is not evidence that a historical block has expired.
+    result = await session.execute(
+        select(provider_column).where(
+            provider_column == provider_id,
+            or_(forget.is_(None), forget > now),
+        ).limit(1)
+    )
+    return result.first() is not None
 
 
 def _session_summary(row: account.Session) -> SessionRead | SessionRefreshRead:
@@ -544,12 +558,10 @@ async def _oauth_google_callback(
         )
 
         if existing_account_id is None:
-            blocked_exists = await session.execute(
-                select(account.blocked_account_creation.c.google_id).where(
-                    account.blocked_account_creation.c.google_id == provider_id
-                )
-            )
-            if blocked_exists.first():
+            if await _provider_registration_blocked(
+                session, account.blocked_account_creation.c.google_id, provider_id,
+                datetime.datetime.now(),
+            ):
                 raise standarts.GoneError(
                     detail="Этот аккаунт Google использовался в недавно удаленном аккаунте Open Workshop!",
                     instance=str(request.url),
@@ -657,12 +669,10 @@ async def _oauth_yandex_callback(
         )
 
         if existing_account_id is None:
-            blocked_exists = await session.execute(
-                select(account.blocked_account_creation.c.yandex_id).where(
-                    account.blocked_account_creation.c.yandex_id == provider_id
-                )
-            )
-            if blocked_exists.first():
+            if await _provider_registration_blocked(
+                session, account.blocked_account_creation.c.yandex_id, provider_id,
+                datetime.datetime.now(),
+            ):
                 raise standarts.GoneError(
                     detail="Этот аккаунт Yandex использовался в недавно удаленном аккаунте Open Workshop!",
                     instance=str(request.url),

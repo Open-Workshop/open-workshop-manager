@@ -12,6 +12,8 @@ from unittest.mock import ANY, AsyncMock, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, insert
+from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Delete, Insert, Update
 
 
@@ -261,6 +263,41 @@ class _DummyAiohttpSession:
         if "userinfo" in url:
             return self._userinfo_response
         return self._picture_response
+
+
+class OAuthBlockExpiryTests(unittest.TestCase):
+    def test_expired_blocks_do_not_prevent_registration_or_linking(self) -> None:
+        engine = create_engine("sqlite:///:memory:")
+        table = sql_account.blocked_account_creation
+        table.create(engine)
+        now = datetime.datetime(2026, 12, 12, 12)
+        try:
+            with Session(engine) as session:
+                session.execute(insert(table), [
+                    {"google_id": "expired", "yandex_id": 1, "forget": now - datetime.timedelta(seconds=1)},
+                    {"google_id": "boundary", "yandex_id": 2, "forget": now},
+                    {"google_id": "active", "yandex_id": 3, "forget": now + datetime.timedelta(seconds=1)},
+                    {"google_id": "missing-expiry", "yandex_id": 4, "forget": None},
+                    {"google_id": "mixed", "yandex_id": 5, "forget": now - datetime.timedelta(days=1)},
+                    {"google_id": "mixed", "yandex_id": 5, "forget": now + datetime.timedelta(days=1)},
+                ])
+                session.commit()
+
+                class Adapter:
+                    async def execute(self, statement):
+                        return session.execute(statement)
+
+                for column, ids in (
+                    (table.c.google_id, ["expired", "boundary", "active", "missing-expiry", "mixed", "absent"]),
+                    (table.c.yandex_id, [1, 2, 3, 4, 5, 6]),
+                ):
+                    with self.subTest(provider=column.name):
+                        outcomes = [asyncio.run(api_session._provider_registration_blocked(
+                            Adapter(), column, provider_id, now
+                        )) for provider_id in ids]
+                        self.assertEqual(outcomes, [False, False, True, True, True, False])
+        finally:
+            engine.dispose()
 
 
 class OAuthRefreshUploadTests(unittest.TestCase):
