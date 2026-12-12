@@ -100,6 +100,10 @@ class _MutableSession:
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         return False
 
+    @asynccontextmanager
+    async def begin_nested(self):
+        yield self
+
     async def scalar(self, stmt) -> object | None:
         if self.scalar_values:
             return self.scalar_values.pop(0)

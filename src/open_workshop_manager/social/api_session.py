@@ -28,6 +28,7 @@ from open_workshop_manager import outbound_http, settings as config, standarts, 
 from open_workshop_manager.api_models import SessionCreate, SessionRead, SessionRefreshRead
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.sql_logic import sql_account as account
+from open_workshop_manager.social.usernames import create_provider_account
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -587,17 +588,16 @@ async def _oauth_google_callback(
                 await session.commit()
                 user_id = int(row_connect_result.id)
             else:
-                new_account = account.Account(
+                new_account = await create_provider_account(
+                    session,
+                    fallback_username,
                     google_id=provider_id,
-                    username=fallback_username,
                     comments=0,
                     author_mods=0,
                     registration_date=datetime.datetime.now(),
                     rating=0,
                     votes_count=0,
                 )
-                session.add(new_account)
-                await session.flush()
                 user_id = int(new_account.id)
 
                 if picture_url:
@@ -698,17 +698,16 @@ async def _oauth_yandex_callback(
                 await session.commit()
                 user_id = int(row_connect_result.id)
             else:
-                new_account = account.Account(
+                new_account = await create_provider_account(
+                    session,
+                    login,
                     yandex_id=provider_id,
-                    username=login,
                     comments=0,
                     author_mods=0,
                     registration_date=datetime.datetime.now(),
                     rating=0,
                     votes_count=0,
                 )
-                session.add(new_account)
-                await session.flush()
                 user_id = int(new_account.id)
 
                 if not is_avatar_empty and default_avatar_id:

@@ -117,6 +117,9 @@ class Account(Base):  # Аккаунты юзеров
     vote_for_reputation: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+Index("uq_accounts_username", Account.username, unique=True)
+
+
 blocked_account_creation = Table(
     "blocked_account_creation",
     Base.metadata,

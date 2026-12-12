@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from open_workshop_manager import reputation, settings as config, standarts, tools
 from open_workshop_manager.api_helpers import (
@@ -31,6 +32,7 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.sql_logic import sql_account as account
+from open_workshop_manager.social.usernames import is_username_conflict
 
 router = APIRouter()
 
@@ -550,7 +552,17 @@ async def patch_profile(
                 )
             row.mute_until = mute_until
 
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError as error:
+            await session.rollback()
+            if not is_username_conflict(error):
+                raise
+            raise standarts.ConflictError(
+                detail="Username already exists.",
+                instance=str(request.url),
+                code="PROFILE_USERNAME_ALREADY_EXISTS",
+            ) from error
         return await _profile_general_payload(session, row, now)
 
 
