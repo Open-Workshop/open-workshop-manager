@@ -310,23 +310,31 @@ async def create_session(response: Response, request: Request, payload: SessionC
     response_description="Refreshed session metadata.",
 )
 async def refresh_session(response: Response, request: Request) -> SessionRefreshRead:
-    access_token = request.cookies.get("accessToken", "")
     refresh_token = request.cookies.get("refreshToken", "")
-    if not access_token or not refresh_token:
+    if not refresh_token:
         raise standarts.UnauthorizedError(instance=str(request.url))
 
     now = datetime.datetime.now()
     async with account.AsyncSessionLocal() as session:
         result = await session.execute(
-            select(account.Session).where(
-                account.Session.access_token == access_token,
+            select(account.Session.id).where(
                 account.Session.refresh_token == refresh_token,
                 account.Session.broken.is_(None),
                 account.Session.end_date_refresh > now,
-            )
+            ).limit(2)
         )
-        row = result.scalar_one_or_none()
-        if row is None or row.owner_id is None:
+        ids = result.scalars().all()
+        if len(ids) != 1:
+            raise standarts.UnauthorizedError(instance=str(request.url))
+        # A locking read on the primary key avoids competing refreshes
+        # deadlocking while both replace the indexed refresh token.
+        row = await session.get(account.Session, ids[0], with_for_update=True)
+        # Check again: another transaction may have rotated the token or held
+        # the row until after its expiry while we waited for the lock.
+        now = datetime.datetime.now()
+        if (row is None or row.owner_id is None or row.broken is not None
+                or row.refresh_token != refresh_token or row.end_date_refresh is None
+                or row.end_date_refresh <= now):
             raise standarts.UnauthorizedError(instance=str(request.url))
 
         account_row = await session.get(account.Account, row.owner_id)

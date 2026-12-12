@@ -43,7 +43,7 @@ class SessionExpirationTests(unittest.IsolatedAsyncioTestCase):
                 async def execute(self, statement):
                     return db.execute(statement)
 
-                async def get(self, model, key):
+                async def get(self, model, key, **_kwargs):
                     return db.get(model, key)
 
                 async def commit(self):

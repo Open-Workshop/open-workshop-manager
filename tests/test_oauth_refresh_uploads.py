@@ -359,12 +359,12 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             login_method="password",
             last_request_date=None,
             end_date_access=datetime.datetime(2026, 4, 27, 12, 40, 0),
-            end_date_refresh=datetime.datetime(2026, 6, 27, 12, 0, 0),
+            end_date_refresh=datetime.datetime.now() + datetime.timedelta(days=1),
         )
         account_row = SimpleNamespace(id=42)
         session = _MutableSession(
-            execute_first_values=[session_row],
-            get_map={sql_account.Account: account_row},
+            execute_first_values=[session_row.id],
+            get_map={sql_account.Account: account_row, sql_account.Session: session_row},
         )
 
         with patch.object(api_session.account, "AsyncSessionLocal", return_value=session), patch.object(

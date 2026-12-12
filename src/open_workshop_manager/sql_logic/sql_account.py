@@ -158,6 +158,12 @@ Index(
     Session.broken,
     mysql_length={"access_token": 72, "refresh_token": 72, "broken": 16},
 )
+Index(
+    "ix_sessions_refresh_broken",
+    Session.refresh_token,
+    Session.broken,
+    mysql_length={"refresh_token": 72, "broken": 16},
+)
 
 
 black_list = Table(
