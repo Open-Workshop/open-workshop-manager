@@ -184,6 +184,7 @@ Index(
     "ix_mods_and_authors_mod_user",
     mod_and_author.c.mod_id,
     mod_and_author.c.user_id,
+    unique=True,
 )
 
 modpack_and_author = Table(
@@ -203,6 +204,7 @@ Index(
     "ix_modpacks_and_authors_modpack_user",
     modpack_and_author.c.modpack_id,
     modpack_and_author.c.user_id,
+    unique=True,
 )
 
 

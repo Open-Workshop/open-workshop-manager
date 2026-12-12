@@ -1349,6 +1349,8 @@ async def put_modpack_author(request: Request, modpack_id: int, author_id: int, 
             _raise_modpack_not_found(request)
 
     async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Modpack, modpack_id, with_for_update=True) is None:
+            _raise_modpack_not_found(request)
         user = await session.get(account.Account, author_id)
         if user is None:
             raise standarts.NotFoundError(detail="User not found", instance=str(request.url))
@@ -1418,6 +1420,8 @@ async def delete_modpack_author(request: Request, modpack_id: int, author_id: in
             _raise_modpack_not_found(request)
 
     async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Modpack, modpack_id, with_for_update=True) is None:
+            _raise_modpack_not_found(request)
         user = await session.get(account.Account, author_id)
         if user is None:
             raise standarts.NotFoundError(detail="User not found", instance=str(request.url))

@@ -417,6 +417,8 @@ async def put_mod_author(request: Request, mod_id: int, author_id: int, payload:
     await _ensure_mod_exists(request, mod_id)
 
     async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
+            _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
         user = await session.get(account.Account, author_id)
         if user is None:
             raise standarts.NotFoundError(detail="User not found", instance=str(request.url))
@@ -474,6 +476,8 @@ async def delete_mod_author(request: Request, mod_id: int, author_id: int):
     await _ensure_mod_exists(request, mod_id)
 
     async with account.AsyncSessionLocal() as session:
+        if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
+            _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
         user = await session.get(account.Account, author_id)
         if user is None:
             raise standarts.NotFoundError(detail="User not found", instance=str(request.url))
