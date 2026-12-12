@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Check, then optionally add, the unique index required for account names.
+"""Check, then optionally prepare username nullability and uniqueness.
 
-Run without arguments for a read-only check. --apply creates the index only
-when names are unique under the database column's actual collation.
+Run without arguments for a read-only check. --apply permits NULL usernames
+for deleted accounts and creates the unique index when existing names permit it.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import re
 import sys
 from pathlib import Path
 
@@ -27,10 +28,18 @@ async def check_and_install(engine, *, apply: bool) -> int:
     async with engine.connect() as conn:
         result = await conn.execute(text("""
             SELECT COUNT(*) FROM (
-                SELECT username FROM accounts GROUP BY username HAVING COUNT(*) > 1
+                SELECT username FROM accounts WHERE username IS NOT NULL
+                GROUP BY username HAVING COUNT(*) > 1
             ) duplicate_names
         """))
         duplicates = int(result.scalar_one())
+        column = (await conn.execute(text("""
+            SELECT COLUMN_TYPE, IS_NULLABLE, CHARACTER_SET_NAME, COLLATION_NAME,
+                   COLUMN_DEFAULT, COLUMN_COMMENT, EXTRA
+            FROM information_schema.columns
+            WHERE table_schema = DATABASE() AND table_name = 'accounts'
+              AND column_name = 'username'
+        """))).mappings().one()
         result = await conn.execute(text("""
             SELECT INDEX_NAME, NON_UNIQUE, COUNT(*) AS columns_count,
                    SUM(COLUMN_NAME = 'username' AND SUB_PART IS NULL) AS full_username_columns
@@ -49,7 +58,10 @@ async def check_and_install(engine, *, apply: bool) -> int:
         exists = "uq_accounts_username" in full_unique_indexes
         reserved = any(row["INDEX_NAME"] == "uq_accounts_username" for row in indexes)
 
-    print(f"duplicate_username_groups={duplicates} unique_index_present={exists}")
+    nullable = column["IS_NULLABLE"] == "YES"
+    print(
+        f"duplicate_username_groups={duplicates} unique_index_present={exists} username_nullable={nullable}"
+    )
     if duplicates:
         print(
             "Resolve duplicate usernames before installing the index; no accounts were modified.",
@@ -62,16 +74,47 @@ async def check_and_install(engine, *, apply: bool) -> int:
             file=sys.stderr,
         )
         return 1
-    if exists:
-        return 0
-    if reserved:
+    if not exists and reserved:
         print(
             "An incompatible index named uq_accounts_username already exists.",
             file=sys.stderr,
         )
         return 1
+    if not nullable:
+        # Refuse unexpected schemas instead of silently changing a custom type,
+        # default, comment, or generated-column definition during MODIFY.
+        if (
+            column["COLUMN_TYPE"].lower() != "varchar(128)"
+            or column["COLUMN_DEFAULT"] is not None
+            or column["COLUMN_COMMENT"]
+            or column["EXTRA"]
+            or not re.fullmatch(r"[A-Za-z0-9_]+", column["CHARACTER_SET_NAME"] or "")
+            or not re.fullmatch(r"[A-Za-z0-9_]+", column["COLLATION_NAME"] or "")
+        ):
+            print(
+                "Unexpected accounts.username definition; inspect it before altering.",
+                file=sys.stderr,
+            )
+            return 1
+    if nullable and exists:
+        return 0
     if not apply:
-        print("Preview only. Use --apply to create the index.")
+        print(
+            "Preview only. Use --apply to permit NULL usernames and create the index."
+        )
+        return 0
+    if not nullable:
+        charset = column["CHARACTER_SET_NAME"]
+        collation = column["COLLATION_NAME"]
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    f"ALTER TABLE accounts MODIFY COLUMN username VARCHAR(128) "
+                    f"CHARACTER SET `{charset}` COLLATE `{collation}` NULL DEFAULT NULL"
+                )
+            )
+        print("Permitted NULL usernames; existing account names were not modified.")
+    if exists:
         return 0
     # MySQL checks uniqueness again atomically while building the index; if a
     # concurrent registration creates a duplicate, the DDL fails unchanged.
@@ -92,5 +135,9 @@ async def run(apply: bool) -> int:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="create the unique index")
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="permit NULL usernames and create the unique index",
+    )
     raise SystemExit(asyncio.run(run(parser.parse_args().apply)))

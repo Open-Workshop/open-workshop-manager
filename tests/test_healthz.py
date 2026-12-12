@@ -53,6 +53,7 @@ class HealthzTests(unittest.TestCase):
             patch.object(main.mod_events, "stop", AsyncMock(return_value=None)),
             patch.object(main, "_cleanup_stale_mods_loop", AsyncMock(return_value=None)),
             patch.object(main.provider_avatar, "run", AsyncMock(return_value=None)),
+            patch.object(main.game_deletion, "run", AsyncMock(return_value=None)),
             patch.object(main.config, "provider_avatar_max_bytes", return_value=1024),
             patch.object(main.config, "provider_avatar_retry_seconds", return_value=5),
             patch.object(main.config, "provider_avatar_timeout_seconds", return_value=10),

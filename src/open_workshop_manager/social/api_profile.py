@@ -715,15 +715,11 @@ async def delete_profile(request: Request, user_id: int) -> Response:
         )
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
+        row = await session.get(account.Account, user_id, with_for_update=True)
         if row is None:
             _raise_profile_not_found(request)
 
         avatar_url = str(getattr(row, "avatar_url", "") or "")
-        if avatar_url.startswith("local"):
-            ext = avatar_url.split(".")[-1]
-            if not await tools.storage_file_delete(type="avatar", path=f"{row.id}.{ext}"):
-                raise standarts.AvatarDeletionFailedError(instance=str(request.url))
 
         await session.execute(
             insert(account.blocked_account_creation).values(
@@ -742,12 +738,17 @@ async def delete_profile(request: Request, user_id: int) -> Response:
             "yandex_id",
             "google_id",
             "password_hash",
+            "username",
         ]:
             setattr(row, key, None)
-        # These fields are NOT NULL in the account model. Empty strings erase
-        # the profile data while keeping the retained account row valid.
-        for key in ("username", "about", "avatar_url", "grade"):
+        for key in ("about", "avatar_url", "grade"):
             setattr(row, key, "")
+        # Surface schema and uniqueness errors before removing the external file.
+        await session.flush()
+        if avatar_url.startswith("local"):
+            ext = avatar_url.split(".")[-1]
+            if not await tools.storage_file_delete(type="avatar", path=f"{row.id}.{ext}"):
+                raise standarts.AvatarDeletionFailedError(instance=str(request.url))
         await session.commit()
 
     return Response(status_code=204)

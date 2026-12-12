@@ -48,6 +48,9 @@ class AsyncSessionAdapter:
     async def commit(self):
         self.session.commit()
 
+    async def flush(self):
+        self.session.flush()
+
 
 class ModBatchQueryTests(unittest.TestCase):
     def setUp(self):
@@ -242,7 +245,7 @@ class ModBatchQueryTests(unittest.TestCase):
         row = self.session.get(account.Account, 7)
         self.assertIsNone(row.google_id)
         self.assertIsNone(row.password_hash)
-        self.assertEqual((row.username, row.about, row.avatar_url, row.grade), ("", "", "", ""))
+        self.assertEqual((row.username, row.about, row.avatar_url, row.grade), (None, "", "", ""))
         self.assertEqual(self.session.get(account.Session, 1).broken, "account deleted")
         blocked = self.session.execute(select(account.blocked_account_creation)).all()
         self.assertEqual(len(blocked), 1)

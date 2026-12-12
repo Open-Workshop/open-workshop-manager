@@ -57,7 +57,8 @@ class Account(Base):  # Аккаунты юзеров
     yandex_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     google_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
-    username: Mapped[str] = mapped_column(String(128))
+    # Deleted accounts retain their row, but no longer occupy a username.
+    username: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_username_reset: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
     about: Mapped[str] = mapped_column(String(512), default="")  # Ограничение 512 символов
