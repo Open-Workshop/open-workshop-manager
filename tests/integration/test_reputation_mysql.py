@@ -15,7 +15,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from sqlalchemy import inspect, select
+from sqlalchemy import insert, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -24,7 +24,7 @@ from open_workshop_manager.mods import api_mod
 from open_workshop_manager.modpacks import api_modpack
 from open_workshop_manager.social import api_profile
 from open_workshop_manager.sql_logic import sql_account as account, sql_catalog as catalog
-from scripts.recalculate_vote_ratings import reconcile_one, target_ids
+from scripts.recalculate_vote_ratings import candidate_ids, reconcile_one
 
 
 MYSQL_URL = os.environ.get("OW_REPUTATION_TEST_MYSQL_URL")
@@ -219,31 +219,49 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.to_thread(process.join, 3)
             results.close()
 
-    async def test_recalculation_previews_before_applying_and_skips_unvoted_targets(self):
+    async def test_recalculation_previews_and_includes_unvoted_targets(self):
         now = datetime.datetime.now()
         async with self.sessions.begin() as session:
             mod = await session.get(catalog.Mod, 7)
             mod.rating = 1
-            session.add(catalog.Mod(id=8, name="legacy", size=0, rating=83, condition=0,
+            session.add(catalog.Mod(id=8, name="unvoted", size=0, rating=83, condition=0,
                                     public=0, source="local", downloads=0, adult=False))
+            session.add(catalog.Modpack(id=18, name="unvoted pack", rating=67, condition=0,
+                                       public=0, source="local", downloads=0, adult=False))
+            unvoted_profile = await session.get(account.Account, 2)
+            unvoted_profile.rating, unvoted_profile.votes_count = 45, 1
             session.add(account.ReputationVote(voter_id=1, target_type="mod", target_id=7,
                                                value=1, created_at=now, updated_at=now))
             session.add(account.ReputationVote(voter_id=1, target_type="profile", target_id=3,
                                                value=1, created_at=now, updated_at=now))
-        self.assertEqual([value async for value in target_ids(self.sessions, "mod")], [7])
+        self.assertEqual([value async for value in candidate_ids(self.sessions, "mod")], [7, 8])
+        self.assertEqual([value async for value in candidate_ids(self.sessions, "modpack")], [18])
+        self.assertEqual([value async for value in candidate_ids(self.sessions, "profile")], [2, 3])
         self.assertEqual(await reconcile_one(self.sessions, "mod", 7, apply=False), ((1, None), (100, None)))
         async with self.sessions() as session:
             self.assertEqual((await session.get(catalog.Mod, 7)).rating, 1)
             self.assertEqual((await session.get(catalog.Mod, 8)).rating, 83)
         self.assertEqual(await reconcile_one(self.sessions, "mod", 7, apply=True), ((1, None), (100, None)))
+        self.assertEqual(await reconcile_one(self.sessions, "mod", 8, apply=True), ((83, None), (0, None)))
         async with self.sessions() as session:
             self.assertEqual((await session.get(catalog.Mod, 7)).rating, 100)
-            self.assertEqual((await session.get(catalog.Mod, 8)).rating, 83)
+            self.assertEqual((await session.get(catalog.Mod, 8)).rating, 0)
         self.assertEqual(await reconcile_one(self.sessions, "profile", 3, apply=False), ((0, 0), (100, 1)))
         self.assertEqual(await reconcile_one(self.sessions, "profile", 3, apply=True), ((0, 0), (100, 1)))
+        self.assertEqual(await reconcile_one(self.sessions, "profile", 2, apply=True), ((45, 1), (0, 0)))
         async with self.sessions() as session:
             profile = await session.get(account.Account, 3)
             self.assertEqual((profile.rating, profile.votes_count), (100, 1))
+
+    async def test_recalculation_pages_candidates_without_skipping_boundaries(self):
+        mismatched = {100, 1098, 1099, 1100, 1104}
+        async with self.sessions.begin() as session:
+            await session.execute(insert(catalog.Mod), [
+                dict(id=ident, name="mod", size=0, rating=50 if ident in mismatched else 0,
+                     condition=0, public=0, source="local", downloads=0, adult=False)
+                for ident in range(100, 1105)
+            ])
+        self.assertEqual([value async for value in candidate_ids(self.sessions, "mod")], sorted(mismatched))
 
 
 if __name__ == "__main__":
