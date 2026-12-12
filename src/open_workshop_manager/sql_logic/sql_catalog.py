@@ -17,6 +17,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from open_workshop_manager import settings as config
@@ -31,6 +32,21 @@ AsyncSessionLocal = async_sessionmaker(async_engine, expire_on_commit=False)
 
 class Base(DeclarativeBase):
     pass
+
+
+class ModEventOutbox(Base):
+    __tablename__ = "mod_event_outbox"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
+    )
+    event_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    mod_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload: Mapped[str] = mapped_column(
+        Text().with_variant(LONGTEXT, "mysql"), nullable=False
+    )
+    trace_context: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 # Связывающие БД

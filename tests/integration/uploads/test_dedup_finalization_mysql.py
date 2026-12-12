@@ -14,7 +14,7 @@ import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.engine import make_url
 from starlette.requests import Request
@@ -46,6 +46,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                         catalog.Mod.__table__,
                         catalog.UploadJob.__table__,
                         catalog.Resource.__table__,
+                        catalog.ModEventOutbox.__table__,
                     ],
                 )
             )
@@ -114,6 +115,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         async with self.sessions() as session:
+            await session.execute(delete(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))
             for model, key in (
                 (catalog.UploadJob, self.job_id),
                 (catalog.Mod, self.mod_id),
@@ -144,11 +146,10 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(ready.wait(), timeout=10)
             return 200, {"final_bytes": 321, "unpacked_bytes": 654}, True
 
-        publish = AsyncMock()
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
             patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
-            patch.object(api_uploads.mod_events, "publish_mod_event", publish),
+            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
         ):
             responses = await asyncio.wait_for(
                 asyncio.gather(
@@ -163,15 +164,16 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual([r.status_code for r in responses], [200, 200])
         self.assertEqual(await self.snapshot(), ("completed", 0, 1))
-        self.assertEqual(publish.await_count, 1)
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
+        self.assertEqual([event.event_type for event in events], ["added"])
 
     async def test_preflight_waits_for_in_progress_finalization(self) -> None:
         move = AsyncMock()
-        publish = AsyncMock()
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
             patch.object(api_uploads.tools, "storage_job_move", move),
-            patch.object(api_uploads.mod_events, "publish_mod_event", publish),
+            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
         ):
             async with self.sessions() as completing:
                 job = await completing.get(
@@ -196,7 +198,33 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 response = await asyncio.wait_for(retry, timeout=5)
         self.assertEqual(response.status_code, 200)
         move.assert_not_awaited()
-        publish.assert_not_awaited()
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
+        self.assertEqual(events, [])
+
+    async def test_finalization_event_uses_current_mod_visibility(self) -> None:
+        move_started, release = asyncio.Event(), asyncio.Event()
+
+        async def move(**_kwargs):
+            move_started.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return 200, {"final_bytes": 321, "unpacked_bytes": 654}, True
+
+        with (
+            patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
+            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
+        ):
+            task = asyncio.create_task(api_uploads._handle_archive_completion(self.request, self.payload, self.job_id))
+            await asyncio.wait_for(move_started.wait(), 5)
+            async with self.sessions.begin() as session:
+                await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(public=2))
+            release.set()
+            await asyncio.wait_for(task, 5)
+        async with self.sessions() as session:
+            event = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalar_one()
+        import json
+        self.assertEqual(json.loads(event.payload)["public"], 2)
 
     async def test_commit_failure_rolls_back_both_job_and_catalog(self) -> None:
         class FailCommitSession(AsyncSession):
@@ -206,7 +234,6 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         failing_sessions = async_sessionmaker(
             self.engine, class_=FailCommitSession, expire_on_commit=False
         )
-        publish = AsyncMock()
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", failing_sessions),
             patch.object(
@@ -220,14 +247,16 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ),
             ),
-            patch.object(api_uploads.mod_events, "publish_mod_event", publish),
+            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
         ):
             with self.assertRaisesRegex(RuntimeError, "simulated commit failure"):
                 await api_uploads._handle_archive_completion(
                     self.request, self.payload, self.job_id
                 )
         self.assertEqual(await self.snapshot(), ("created", 1, 0))
-        publish.assert_not_awaited()
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
+        self.assertEqual(events, [])
 
     async def test_parallel_image_callbacks_publish_one_resource(self) -> None:
         image_job = uuid.uuid4().hex

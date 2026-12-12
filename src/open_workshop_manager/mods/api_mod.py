@@ -1262,20 +1262,22 @@ async def put_mod_rating(
             mod=mod,
             value=int(payload.value),
         )
-        await session.commit()
-        await mod_events.publish_mod_event(
+        await mod_events.enqueue_mod_event(
+            session,
             mod_events.MOD_EVENT_RATED,
             mod_id,
             getattr(mod, "name", ""),
             getattr(mod, "description", None),
             getattr(mod, "public", 0),
             extra={
+                "condition": getattr(mod, "condition", None),
                 "voter_id": int(vote_access.owner_id),
                 "vote_value": int(payload.value),
                 "rating": summary.rating,
                 "votes_count": summary.votes_count,
             },
         )
+        await session.commit()
         return ModRatingRead(
             mod_id=mod_id,
             rating=summary.rating,
@@ -1436,7 +1438,7 @@ async def patch_mod(
         )
 
     async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.Mod, mod_id)
+        row = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if row is None:
             _raise_mod_not_found(request)
 
@@ -1506,8 +1508,10 @@ async def patch_mod(
                     await _update_game_mod_count(session, new_game_id, 1)
 
         row.date_edit = datetime.now()
-        await session.commit()
-        await mod_events.publish_mod_event(
+        # Acquire the mod's write lock before assigning the outbox sequence.
+        await session.flush()
+        await mod_events.enqueue_mod_event(
+            session,
             mod_events.MOD_EVENT_CHANGED,
             mod_id,
             row.name,
@@ -1515,6 +1519,7 @@ async def patch_mod(
             row.public,
             extra={"condition": row_condition},
         )
+        await session.commit()
         return ModRead.model_validate(_serialize_mod_base(row))
 
 
@@ -1560,6 +1565,14 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
                 code="STORAGE_DELETE_FAILED",
             )
 
+        # Storage operations may take time; read the current row under the
+        # write lock before deleting it and recording its final event.
+        mod = await session.get(
+            catalog.Mod, mod_id, with_for_update=True, populate_existing=True
+        )
+        if mod is None:
+            _raise_mod_not_found(request)
+
         await session.execute(
             delete(catalog.mods_dependencies).where(
                 (catalog.mods_dependencies.c.mod_id == mod_id)
@@ -1584,15 +1597,15 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
                 .where(catalog.Game.id == mod_game)
                 .values({catalog.Game.mods_count: func.coalesce(catalog.Game.mods_count, 0) - 1})
             )
+        await mod_events.enqueue_mod_event(
+            session,
+            mod_events.MOD_EVENT_DELETED,
+            mod_id,
+            getattr(mod, "name", ""),
+            getattr(mod, "description", None),
+            getattr(mod, "public", 0),
+        )
         await session.commit()
-
-    await mod_events.publish_mod_event(
-        mod_events.MOD_EVENT_DELETED,
-        mod_id,
-        getattr(mod, "name", ""),
-        getattr(mod, "description", None),
-        getattr(mod, "public", 0),
-    )
     return Response(status_code=204)
 
 
@@ -1600,7 +1613,7 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
     await tools.access_mods(request=request, mods_ids=[mod_id])
 
     async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if mod is None:
             _raise_mod_not_found(request)
 
@@ -1616,15 +1629,16 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
                 .where(catalog.Game.id == mod_game)
                 .values({catalog.Game.mods_downloads: func.coalesce(catalog.Game.mods_downloads, 0) + 1})
             )
+        await mod_events.enqueue_mod_event(
+            session,
+            mod_events.MOD_EVENT_DOWNLOADED,
+            mod_id,
+            getattr(mod, "name", ""),
+            getattr(mod, "description", None),
+            getattr(mod, "public", 0),
+            extra={"condition": getattr(mod, "condition", None)},
+        )
         await session.commit()
-
-    await mod_events.publish_mod_event(
-        mod_events.MOD_EVENT_DOWNLOADED,
-        mod_id,
-        getattr(mod, "name", ""),
-        getattr(mod, "description", None),
-        getattr(mod, "public", 0),
-    )
 
     filename = _sanitize_filename(getattr(mod, "name", "") or "", mod_id)
     return {

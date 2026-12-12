@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import multiprocessing
 import os
 import unittest
@@ -54,7 +55,7 @@ def _vote_in_process(url, voter_id, value, first_read, second_read, release, res
                 patch.object(account, "AsyncSessionLocal", sessions),
                 patch.object(api_mod.tools, "access_vote_for_reputation", side_effect=access),
                 patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
-                patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+                patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()),
                 patch.object(reputation, "_current_vote", side_effect=current_vote),
             ):
                 await asyncio.wait_for(api_mod.put_mod_rating(
@@ -100,7 +101,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             await conn.run_sync(catalog.Base.metadata.drop_all)
         await self.engine.dispose()
 
-    async def _concurrent_votes(self, target_type, first_voter, second_voter, first_value, second_value):
+    async def _concurrent_votes(self, target_type, first_voter, second_voter, first_value, second_value, *, real_events=False):
         first_read = asyncio.Event()
         second_read = asyncio.Event()
         release_first = asyncio.Event()
@@ -134,7 +135,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
             patch.object(api_mod.tools, "access_modpacks", AsyncMock(return_value=True)),
             patch.object(api_mod.tools, "access_profile", side_effect=access),
-            patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+            patch.object(api_mod.mod_events, "enqueue_mod_event", api_mod.mod_events.enqueue_mod_event if real_events else AsyncMock()),
             patch.object(reputation, "_current_vote", side_effect=current_vote),
         ):
             first = asyncio.create_task(call(first_voter, first_value))
@@ -178,13 +179,222 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(api_mod.tools, "access_vote_for_reputation", side_effect=vote_access),
                 patch.object(api_mod.tools, "access_mods", side_effect=callback),
                 patch.object(api_mod.tools, "access_modpacks", side_effect=callback),
-                patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+                patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()),
             ):
                 results = await asyncio.wait_for(asyncio.gather(vote(1, True), vote(2, False)), 5)
             self.assertEqual(len(callbacks), 2)
             self.assertEqual([result.rating for result in results], [100, 100])
         finally:
             await engine.dispose()
+
+    async def test_vote_is_durable_when_broker_is_unavailable(self):
+        request = SimpleNamespace(url="http://local.test/", voter_id=1)
+        rights = SimpleNamespace(owner_id=1, vote_for_reputation=SimpleNamespace(value=True))
+        with (
+            patch.object(account, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "access_vote_for_reputation", AsyncMock(return_value=rights)),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+            patch.object(api_mod.mod_events, "_jetstream", None),
+        ):
+            try:
+                result = await api_mod.put_mod_rating(request, 7, api_mod.RatingVoteUpsert(value=1))
+            except RuntimeError as error:
+                async with self.sessions() as session:
+                    votes = (await session.execute(select(account.ReputationVote))).scalars().all()
+                self.fail(f"request failed after committing {len(votes)} vote(s): {error}")
+        self.assertEqual(result.rating, 100)
+        async with self.sessions() as session:
+            votes = (await session.execute(select(account.ReputationVote))).scalars().all()
+            events = (await session.execute(select(catalog.ModEventOutbox))).scalars().all()
+        self.assertEqual(len(votes), 1)
+        self.assertEqual([(event.event_type, event.mod_id) for event in events], [("rated", 7)])
+
+    async def test_concurrent_vote_events_follow_the_commit_order(self):
+        with patch.object(api_mod.mod_events, "_enabled", return_value=True):
+            await self._concurrent_votes("mod", 1, 2, 1, -1, real_events=True)
+        async with self.sessions() as session:
+            rows = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
+        self.assertEqual([json.loads(row.payload)["rating"] for row in rows], [100, 50])
+
+    async def test_mod_change_download_and_delete_enqueue_in_same_transactions(self):
+        request = SimpleNamespace(url="http://local.test/")
+        rights = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=rights)),
+            patch.object(api_mod.tools, "delete_resources", AsyncMock(return_value=True)),
+            patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            await api_mod.patch_mod(request, 7, api_mod.ModPatch(name="Updated"))
+            await api_mod._register_download(request, 7)
+            await api_mod.delete_mod(request, 7)
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
+            mod = await session.get(catalog.Mod, 7)
+        self.assertIsNone(mod)
+        self.assertEqual([event.event_type for event in events], ["changed", "downloaded", "deleted"])
+        self.assertTrue(all(json.loads(event.payload)["title"] == "Updated" for event in events))
+
+    async def test_concurrent_mod_changes_enqueue_the_committed_visibility(self):
+        first_read, release = asyncio.Event(), asyncio.Event()
+        sessions = self.sessions
+        count = 0
+
+        class GateSession:
+            def __init__(self):
+                nonlocal count
+                count += 1
+                self.number, self.inner = count, sessions()
+
+            async def __aenter__(self):
+                await self.inner.__aenter__()
+                return self
+
+            async def __aexit__(self, *args):
+                return await self.inner.__aexit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            async def get(self, entity, ident, **kwargs):
+                row = await self.inner.get(entity, ident, **kwargs)
+                if self.number == 1 and entity is catalog.Mod:
+                    first_read.set()
+                    await asyncio.wait_for(release.wait(), 5)
+                return row
+
+        request = SimpleNamespace(url="http://local.test/")
+        with (
+            patch.object(catalog, "AsyncSessionLocal", GateSession),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            first = asyncio.create_task(api_mod.patch_mod(request, 7, api_mod.ModPatch(name="Renamed")))
+            await asyncio.wait_for(first_read.wait(), 5)
+            second = asyncio.create_task(api_mod.patch_mod(request, 7, api_mod.ModPatch(public=2)))
+            try:
+                await asyncio.wait_for(asyncio.shield(second), 0.5)
+            except TimeoutError:
+                pass
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), 5)
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
+            mod = await session.get(catalog.Mod, 7)
+        self.assertEqual(mod.public, 2)
+        self.assertEqual(json.loads(events[-1].payload)["public"], 2)
+
+    async def test_download_event_does_not_restore_stale_visibility(self):
+        first_read, release = asyncio.Event(), asyncio.Event()
+        sessions = self.sessions
+        count = 0
+
+        class GateSession:
+            def __init__(self):
+                nonlocal count
+                count += 1
+                self.number, self.inner = count, sessions()
+
+            async def __aenter__(self):
+                await self.inner.__aenter__()
+                return self
+
+            async def __aexit__(self, *args):
+                return await self.inner.__aexit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            async def get(self, entity, ident, **kwargs):
+                row = await self.inner.get(entity, ident, **kwargs)
+                if self.number == 1 and entity is catalog.Mod:
+                    first_read.set()
+                    await asyncio.wait_for(release.wait(), 5)
+                return row
+
+        request = SimpleNamespace(url="http://local.test/")
+        with (
+            patch.object(catalog, "AsyncSessionLocal", GateSession),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            download = asyncio.create_task(api_mod._register_download(request, 7))
+            await asyncio.wait_for(first_read.wait(), 5)
+            change = asyncio.create_task(api_mod.patch_mod(request, 7, api_mod.ModPatch(public=2)))
+            try:
+                await asyncio.wait_for(asyncio.shield(change), 0.5)
+            except TimeoutError:
+                pass
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.gather(download, change), 5)
+        async with self.sessions() as session:
+            events = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
+            mod = await session.get(catalog.Mod, 7)
+        self.assertEqual(mod.public, 2)
+        self.assertEqual(json.loads(events[-1].payload)["public"], 2)
+
+    async def test_delete_event_uses_current_mod_visibility(self):
+        resource_delete_started, release = asyncio.Event(), asyncio.Event()
+
+        async def delete_resources(**_kwargs):
+            resource_delete_started.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return True
+
+        request = SimpleNamespace(url="http://local.test/")
+        rights = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=rights)),
+            patch.object(api_mod.tools, "delete_resources", side_effect=delete_resources),
+            patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            deleting = asyncio.create_task(api_mod.delete_mod(request, 7))
+            await asyncio.wait_for(resource_delete_started.wait(), 5)
+            async with self.sessions.begin() as session:
+                mod = await session.get(catalog.Mod, 7)
+                mod.public = 2
+            release.set()
+            await asyncio.wait_for(deleting, 5)
+        async with self.sessions() as session:
+            event = (await session.execute(select(catalog.ModEventOutbox))).scalar_one()
+        self.assertEqual(json.loads(event.payload)["public"], 2)
+
+    async def test_download_event_preserves_draft_condition(self):
+        async with self.sessions.begin() as session:
+            mod = await session.get(catalog.Mod, 7)
+            mod.condition = 1
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            await api_mod._register_download(SimpleNamespace(url="http://local.test/"), 7)
+        async with self.sessions() as session:
+            event = (await session.execute(select(catalog.ModEventOutbox))).scalar_one()
+        self.assertEqual(json.loads(event.payload)["condition"], 1)
+
+    async def test_rating_event_preserves_draft_condition(self):
+        async with self.sessions.begin() as session:
+            mod = await session.get(catalog.Mod, 7)
+            mod.condition = 1
+        rights = SimpleNamespace(owner_id=1, vote_for_reputation=SimpleNamespace(value=True))
+        with (
+            patch.object(account, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "access_vote_for_reputation", AsyncMock(return_value=rights)),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "_enabled", return_value=True),
+        ):
+            await api_mod.put_mod_rating(SimpleNamespace(url="http://local.test/"), 7, api_mod.RatingVoteUpsert(value=1))
+        async with self.sessions() as session:
+            event = (await session.execute(select(catalog.ModEventOutbox))).scalar_one()
+        self.assertEqual(json.loads(event.payload)["condition"], 1)
 
     async def test_parallel_votes_match_persisted_aggregates(self):
         for kind, model, item_id in (("mod", catalog.Mod, 7), ("modpack", catalog.Modpack, 17),

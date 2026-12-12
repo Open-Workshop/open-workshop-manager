@@ -85,7 +85,7 @@ class ModBatchQueryTests(unittest.TestCase):
                 patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=access)),
                 patch.object(api_mod.tools, "delete_resources", AsyncMock(return_value=True)),
                 patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
-                patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+                patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()),
             ):
                 result = await api_mod.delete_mod(request, mod_id)
                 self.assertEqual(result.status_code, 204)

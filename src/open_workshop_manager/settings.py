@@ -144,12 +144,16 @@ def provider_avatar_timeout_seconds() -> int:
 def storage_callback_retry_seconds() -> int:
     return _required_positive_int("STORAGE_CALLBACK_RETRY_SECONDS")
 
+
+def nats_outbox_retry_seconds() -> int:
+    return _required_positive_int("NATS_OUTBOX_RETRY_SECONDS")
+
+
 NATS_URLS = _read_list("NATS_URLS", [])
 NATS_MOD_EVENTS_ENABLED = _read_bool(
     "NATS_MOD_EVENTS_ENABLED",
     bool(NATS_URLS),
 )
-NATS_MOD_EVENTS_REQUIRED = _read_bool("NATS_MOD_EVENTS_REQUIRED", False)
 NATS_MOD_EVENTS_STREAM = _read_str("NATS_MOD_EVENTS_STREAM", "MOD_EVENTS")
 NATS_MOD_EVENTS_SUBJECT_PREFIX = _read_str(
     "NATS_MOD_EVENTS_SUBJECT_PREFIX",

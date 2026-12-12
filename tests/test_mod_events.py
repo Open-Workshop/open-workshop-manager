@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
 import sys
 import unittest
@@ -11,7 +12,6 @@ from unittest.mock import patch
 from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -44,41 +44,63 @@ class ModEventsTests(unittest.TestCase):
 
     def test_download_event_has_its_own_stream_subject(self) -> None:
         self.assertIn("mods.downloaded", mod_events._stream_subjects())
-        payload = mod_events._build_payload(mod_events.MOD_EVENT_DOWNLOADED, 17, "Demo", None, 0)
+        payload = mod_events._build_payload(
+            mod_events.MOD_EVENT_DOWNLOADED, 17, "Demo", None, 0
+        )
         self.assertEqual(payload["event"], "mod.downloaded")
+
+    def test_outbox_retry_interval_must_be_explicit(self) -> None:
+        with patch.object(mod_events.config, "_LEGACY_CONFIG", None):
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "NATS_OUTBOX_RETRY_SECONDS"):
+                    mod_events.config.nats_outbox_retry_seconds()
+            for value in ("", "0", "-1", "invalid"):
+                with (
+                    self.subTest(value=value),
+                    patch.dict(os.environ, {"NATS_OUTBOX_RETRY_SECONDS": value}),
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "NATS_OUTBOX_RETRY_SECONDS"
+                    ):
+                        mod_events.config.nats_outbox_retry_seconds()
+            with patch.dict(os.environ, {"NATS_OUTBOX_RETRY_SECONDS": "3"}):
+                self.assertEqual(mod_events.config.nats_outbox_retry_seconds(), 3)
 
     def test_publish_mod_event_sends_required_payload_fields(self) -> None:
         fake_jetstream = _FakeJetStream()
         mod_events._jetstream = fake_jetstream
 
-        with patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_ENABLED",
-            True,
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_REQUIRED",
-            False,
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_STREAM",
-            "MOD_EVENTS",
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_SUBJECT_PREFIX",
-            "mods",
-        ), patch.object(
-            mod_events.config,
-            "NATS_PUBLISH_TIMEOUT_SECONDS",
-            3,
+        with (
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_ENABLED",
+                True,
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_STREAM",
+                "MOD_EVENTS",
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_SUBJECT_PREFIX",
+                "mods",
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_PUBLISH_TIMEOUT_SECONDS",
+                3,
+            ),
         ):
             asyncio.run(
-                mod_events.publish_mod_event(
+                mod_events._publish_encoded(
                     mod_events.MOD_EVENT_CHANGED,
                     17,
-                    "Demo Mod",
-                    "Full text",
-                    0,
+                    json.dumps(
+                        mod_events._build_payload(
+                            mod_events.MOD_EVENT_CHANGED, 17, "Demo Mod", "Full text", 0
+                        )
+                    ).encode(),
                 )
             )
 
@@ -100,40 +122,47 @@ class ModEventsTests(unittest.TestCase):
         fake_jetstream = _FakeJetStream()
         mod_events._jetstream = fake_jetstream
 
-        with patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_ENABLED",
-            True,
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_REQUIRED",
-            False,
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_STREAM",
-            "MOD_EVENTS",
-        ), patch.object(
-            mod_events.config,
-            "NATS_MOD_EVENTS_SUBJECT_PREFIX",
-            "mods",
-        ), patch.object(
-            mod_events.config,
-            "NATS_PUBLISH_TIMEOUT_SECONDS",
-            3,
+        with (
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_ENABLED",
+                True,
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_STREAM",
+                "MOD_EVENTS",
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_MOD_EVENTS_SUBJECT_PREFIX",
+                "mods",
+            ),
+            patch.object(
+                mod_events.config,
+                "NATS_PUBLISH_TIMEOUT_SECONDS",
+                3,
+            ),
         ):
             asyncio.run(
-                mod_events.publish_mod_event(
+                mod_events._publish_encoded(
                     mod_events.MOD_EVENT_RATED,
                     17,
-                    "Demo Mod",
-                    "Full text",
-                    0,
-                    extra={
-                        "voter_id": 99,
-                        "vote_value": -1,
-                        "rating": 40,
-                        "votes_count": 12,
-                    },
+                    json.dumps(
+                        mod_events._build_payload(
+                            mod_events.MOD_EVENT_RATED,
+                            17,
+                            "Demo Mod",
+                            "Full text",
+                            0,
+                            extra={
+                                "voter_id": 99,
+                                "vote_value": -1,
+                                "rating": 40,
+                                "votes_count": 12,
+                            },
+                        )
+                    ).encode(),
                 )
             )
 
@@ -155,11 +184,12 @@ class ModEventsTests(unittest.TestCase):
 
         with (
             patch.object(mod_events.config, "NATS_MOD_EVENTS_ENABLED", True),
-            patch.object(mod_events.config, "NATS_MOD_EVENTS_REQUIRED", True),
             patch.object(trace, "get_tracer", return_value=tracer),
             tracer.start_as_current_span("request") as request_span,
         ):
-            asyncio.run(mod_events.publish_mod_event(mod_events.MOD_EVENT_CHANGED, 17, "Demo", None, 0))
+            asyncio.run(
+                mod_events._publish_encoded(mod_events.MOD_EVENT_CHANGED, 17, b"{}")
+            )
 
         headers = fake_jetstream.calls[0]["headers"]
         extracted = TraceContextTextMapPropagator().extract(headers)

@@ -165,7 +165,7 @@ class AccessPoolTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_modpack.tools, "access_modpacks", side_effect=access_callback),
             patch.object(api_mod.reputation, "apply_mod_vote", AsyncMock(return_value=summary)),
             patch.object(api_modpack.reputation, "apply_modpack_vote", AsyncMock(return_value=summary)),
-            patch.object(api_mod.mod_events, "publish_mod_event", AsyncMock()),
+            patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()),
         ):
             results = await asyncio.wait_for(asyncio.gather(
                 api_mod.put_mod_rating(request, 7, api_mod.RatingVoteUpsert(value=1)),
@@ -207,7 +207,7 @@ class ReputationRouteTests(unittest.TestCase):
             patch.object(api_mod.tools, "access_vote_for_reputation", AsyncMock(return_value=vote_access)),
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
             patch.object(api_mod.account, "AsyncSessionLocal", return_value=session),
-            patch.object(api_mod.mod_events, "publish_mod_event", publish_event),
+            patch.object(api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
             response = self.client.put("/mods/7/rating", json={"value": 1})
 
@@ -221,8 +221,9 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertEqual(getattr(session.added[-1], "mod_delta", None), 1)
         self.assertEqual(getattr(session.added[-1], "reputation_delta", None), 0.1)
         publish_event.assert_awaited_once()
-        self.assertEqual(publish_event.await_args.args[0], api_mod.mod_events.MOD_EVENT_RATED)
-        self.assertEqual(publish_event.await_args.args[1], 7)
+        self.assertEqual(publish_event.await_args.args[0], session)
+        self.assertEqual(publish_event.await_args.args[1], api_mod.mod_events.MOD_EVENT_RATED)
+        self.assertEqual(publish_event.await_args.args[2], 7)
         self.assertEqual(publish_event.await_args.kwargs["extra"]["vote_value"], 1)
         self.assertEqual(publish_event.await_args.kwargs["extra"]["rating"], 100)
         self.assertEqual(publish_event.await_args.kwargs["extra"]["votes_count"], 1)
@@ -247,7 +248,7 @@ class ReputationRouteTests(unittest.TestCase):
             patch.object(api_mod.tools, "access_vote_for_reputation", AsyncMock(return_value=vote_access)),
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
             patch.object(api_mod.account, "AsyncSessionLocal", return_value=session),
-            patch.object(api_mod.mod_events, "publish_mod_event", publish_event),
+            patch.object(api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
             response = self.client.put("/mods/7/rating", json={"value": 1})
 

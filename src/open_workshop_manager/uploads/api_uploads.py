@@ -357,9 +357,6 @@ async def _handle_archive_completion(
                 instance=str(request.url),
             )
         _validate_mod_archive_mode(request, mod=mod, mode=mode)
-        mod_name = str(getattr(mod, "name", "") or "")
-        mod_description = getattr(mod, "description", None)
-        mod_public = int(getattr(mod, "public", 0) or 0)
         mod_source = str(getattr(mod, "source", "local") or "local")
         mod_source_id = stringify_source_id(getattr(mod, "source_id", None))
         mod_game = getattr(mod, "game", None)
@@ -425,6 +422,9 @@ async def _handle_archive_completion(
                 instance=str(request.url),
             )
         _validate_mod_archive_mode(request, mod=mod, mode=mode)
+        mod_name = str(getattr(mod, "name", "") or "")
+        mod_description = getattr(mod, "description", None)
+        mod_public = int(getattr(mod, "public", 0) or 0)
 
         if update_only:
             update_values: dict[str, object] = {
@@ -437,15 +437,16 @@ async def _handle_archive_completion(
                 update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
             )
             upload_row.status = "completed"
-            await session.commit()
-            _cache_committed_job_status(job_id, "completed")
-            await mod_events.publish_mod_event(
+            await mod_events.enqueue_mod_event(
+                session,
                 mod_events.MOD_EVENT_CHANGED,
                 mod_id,
                 mod_name,
                 mod_description,
                 mod_public,
             )
+            await session.commit()
+            _cache_committed_job_status(job_id, "completed")
             return Response(status_code=200)
 
         if mod_source != "local" and mod_source_id is not None:
@@ -527,16 +528,17 @@ async def _handle_archive_completion(
                 )
             )
         upload_row.status = "completed"
+        await mod_events.enqueue_mod_event(
+            session,
+            mod_events.MOD_EVENT_ADDED,
+            mod_id,
+            mod_name,
+            mod_description,
+            mod_public,
+        )
         await session.commit()
         _cache_committed_job_status(job_id, "completed")
 
-    await mod_events.publish_mod_event(
-        mod_events.MOD_EVENT_ADDED,
-        mod_id,
-        mod_name,
-        mod_description,
-        mod_public,
-    )
     return Response(status_code=200)
 
 

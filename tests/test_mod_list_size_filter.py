@@ -2005,7 +2005,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "access_mods",
                 access_mods,
             ),
-            patch.object(self.api_mod.mod_events, "publish_mod_event", publish_event),
+            patch.object(self.api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
             response = self.client.post(f"{self.main_url}/mods/7/download-url")
 
@@ -2024,7 +2024,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         access_mods.assert_awaited_once()
         publish_event.assert_awaited_once()
-        self.assertEqual(publish_event.await_args.args[0], "downloaded")
+        self.assertEqual(publish_event.await_args.args[:2], (session, "downloaded"))
 
     def test_editing_mod_publishes_changed_with_updated_visibility(self) -> None:
         session = _RecordingSession(get_value=_mod(), allow_writes=True)
@@ -2032,13 +2032,13 @@ class ModListSizeFilterTests(unittest.TestCase):
         with (
             patch.object(self.api_mod.catalog, "AsyncSessionLocal", return_value=session),
             patch.object(self.api_mod.tools, "access_mods", AsyncMock(return_value=True)),
-            patch.object(self.api_mod.mod_events, "publish_mod_event", publish_event),
+            patch.object(self.api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
             response = self.client.patch(f"{self.main_url}/mods/7", json={"name": "New name", "public": 2})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(session.commit_count, 1)
         publish_event.assert_awaited_once()
-        self.assertEqual(publish_event.await_args.args[:5], ("changed", 7, "New name", "Long", 2))
+        self.assertEqual(publish_event.await_args.args[:6], (session, "changed", 7, "New name", "Long", 2))
         self.assertEqual(publish_event.await_args.kwargs["extra"], {"condition": 0})
 
     def test_editing_unfinished_mod_reports_its_condition(self) -> None:
@@ -2047,7 +2047,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         with (
             patch.object(self.api_mod.catalog, "AsyncSessionLocal", return_value=session),
             patch.object(self.api_mod.tools, "access_mods", AsyncMock(return_value=True)),
-            patch.object(self.api_mod.mod_events, "publish_mod_event", publish_event),
+            patch.object(self.api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
             response = self.client.patch(f"{self.main_url}/mods/7", json={"name": "Draft"})
         self.assertEqual(response.status_code, 200)

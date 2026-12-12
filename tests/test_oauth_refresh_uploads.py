@@ -1311,7 +1311,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                             "mod_id": 7, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
                 with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
                      patch.object(api_uploads.tools, "storage_job_move", AsyncMock(side_effect=[first, (200, {"final_bytes": 321, "unpacked_bytes": 654}, True)])), \
-                     patch.object(api_uploads.mod_events, "publish_mod_event", AsyncMock()), \
+                     patch.object(api_uploads.mod_events, "enqueue_mod_event", AsyncMock()), \
                      patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                     self.assertEqual(response.status_code, 503)
@@ -1345,7 +1345,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                             "storage_layout": "dedup-v1", "bytes": 321, "unpacked_bytes": 654}
                 with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
                      patch.object(api_uploads.tools, "storage_job_move", AsyncMock(return_value=(200, result, True))), \
-                     patch.object(api_uploads.mod_events, "publish_mod_event", AsyncMock()) as publish, \
+                     patch.object(api_uploads.mod_events, "enqueue_mod_event", AsyncMock()) as publish, \
                      patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                 self.assertEqual(response.status_code, 503)
@@ -1567,7 +1567,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             AsyncMock(return_value=(200, {"final_bytes": 321, "unpacked_bytes": 654}, True)),
         ), patch.object(
             api_uploads.mod_events,
-            "publish_mod_event",
+            "enqueue_mod_event",
             AsyncMock(return_value=None),
         ), patch.object(
             api_uploads.catalog,
@@ -1650,7 +1650,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             storage_delete,
         ), patch.object(
             api_uploads.mod_events,
-            "publish_mod_event",
+            "enqueue_mod_event",
             AsyncMock(return_value=None),
         ), patch.object(
             api_uploads.catalog,
@@ -1701,7 +1701,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             AsyncMock(side_effect=AssertionError("move should not be called")),
         ), patch.object(
             api_uploads.mod_events,
-            "publish_mod_event",
+            "enqueue_mod_event",
             AsyncMock(return_value=None),
         ), patch.object(
             api_uploads.catalog,
@@ -1752,7 +1752,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             AsyncMock(side_effect=AssertionError("move should not be called")),
         ), patch.object(
             api_uploads.mod_events,
-            "publish_mod_event",
+            "enqueue_mod_event",
             AsyncMock(return_value=None),
         ), patch.object(
             api_uploads.catalog,
