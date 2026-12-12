@@ -2024,6 +2024,34 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         access_mods.assert_awaited_once()
         publish_event.assert_awaited_once()
+        self.assertEqual(publish_event.await_args.args[0], "downloaded")
+
+    def test_editing_mod_publishes_changed_with_updated_visibility(self) -> None:
+        session = _RecordingSession(get_value=_mod(), allow_writes=True)
+        publish_event = AsyncMock(return_value=None)
+        with (
+            patch.object(self.api_mod.catalog, "AsyncSessionLocal", return_value=session),
+            patch.object(self.api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(self.api_mod.mod_events, "publish_mod_event", publish_event),
+        ):
+            response = self.client.patch(f"{self.main_url}/mods/7", json={"name": "New name", "public": 2})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(session.commit_count, 1)
+        publish_event.assert_awaited_once()
+        self.assertEqual(publish_event.await_args.args[:5], ("changed", 7, "New name", "Long", 2))
+        self.assertEqual(publish_event.await_args.kwargs["extra"], {"condition": 0})
+
+    def test_editing_unfinished_mod_reports_its_condition(self) -> None:
+        session = _RecordingSession(get_value=_mod(condition=1), allow_writes=True)
+        publish_event = AsyncMock(return_value=None)
+        with (
+            patch.object(self.api_mod.catalog, "AsyncSessionLocal", return_value=session),
+            patch.object(self.api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(self.api_mod.mod_events, "publish_mod_event", publish_event),
+        ):
+            response = self.client.patch(f"{self.main_url}/mods/7", json={"name": "Draft"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(publish_event.await_args.kwargs["extra"], {"condition": 1})
 
     def test_games_list_returns_items_and_pagination(self) -> None:
         session = _RecordingSession(rows=[_game()], scalar_values=[1])

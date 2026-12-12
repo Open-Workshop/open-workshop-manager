@@ -164,6 +164,7 @@ Manager умеет публиковать события жизненного ц
 - `mods.changed`
 - `mods.deleted`
 - `mods.rated`
+- `mods.downloaded`
 
 Stream по умолчанию: `MOD_EVENTS`. Если stream отсутствует, manager создаёт
 его при старте с перечисленными subjects.
@@ -186,7 +187,9 @@ Payload каждого события:
 `1` - доступен по ссылке, `2` - непубличный. Для удаления используется тот же
 payload, но `event` будет `mod.deleted`. При голосовании за мод публикуется
 `mods.rated`, а в payload дополнительно приходят `vote_value`, `rating`,
-`votes_count` и `voter_id`.
+`votes_count` и `voter_id`. При изменении метаданных мод получает событие
+`mods.changed` с его текущим `condition`; выдача ссылки на скачивание создаёт
+отдельное событие `mods.downloaded`.
 
 Настройки:
 

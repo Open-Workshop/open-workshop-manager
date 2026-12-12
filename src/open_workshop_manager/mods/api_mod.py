@@ -1505,6 +1505,14 @@ async def patch_mod(
 
         row.date_edit = datetime.now()
         await session.commit()
+        await mod_events.publish_mod_event(
+            mod_events.MOD_EVENT_CHANGED,
+            mod_id,
+            row.name,
+            row.description,
+            row.public,
+            extra={"condition": row_condition},
+        )
         return ModRead.model_validate(_serialize_mod_base(row))
 
 
@@ -1609,7 +1617,7 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
         await session.commit()
 
     await mod_events.publish_mod_event(
-        mod_events.MOD_EVENT_CHANGED,
+        mod_events.MOD_EVENT_DOWNLOADED,
         mod_id,
         getattr(mod, "name", ""),
         getattr(mod, "description", None),

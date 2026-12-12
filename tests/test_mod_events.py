@@ -42,6 +42,11 @@ class ModEventsTests(unittest.TestCase):
     def tearDown(self) -> None:
         mod_events._jetstream = None
 
+    def test_download_event_has_its_own_stream_subject(self) -> None:
+        self.assertIn("mods.downloaded", mod_events._stream_subjects())
+        payload = mod_events._build_payload(mod_events.MOD_EVENT_DOWNLOADED, 17, "Demo", None, 0)
+        self.assertEqual(payload["event"], "mod.downloaded")
+
     def test_publish_mod_event_sends_required_payload_fields(self) -> None:
         fake_jetstream = _FakeJetStream()
         mod_events._jetstream = fake_jetstream

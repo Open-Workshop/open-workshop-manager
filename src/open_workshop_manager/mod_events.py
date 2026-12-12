@@ -16,11 +16,13 @@ MOD_EVENT_ADDED = "added"
 MOD_EVENT_CHANGED = "changed"
 MOD_EVENT_DELETED = "deleted"
 MOD_EVENT_RATED = "rated"
+MOD_EVENT_DOWNLOADED = "downloaded"
 MOD_EVENT_TYPES = {
     MOD_EVENT_ADDED,
     MOD_EVENT_CHANGED,
     MOD_EVENT_DELETED,
     MOD_EVENT_RATED,
+    MOD_EVENT_DOWNLOADED,
 }
 
 _nats_client: Any | None = None
