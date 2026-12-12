@@ -59,6 +59,9 @@ async def enqueue(user_id: int, source_url: str) -> bool:
     job_id = uuid.uuid4().hex
     import_id = str(uuid.uuid4())
     async with catalog.AsyncSessionLocal() as session:
+        user = await session.get(account.Account, user_id, with_for_update=True)
+        if user is None or not user.username:
+            return False
         session.add(_job(job_id, user_id))
         await session.flush()
         session.add(catalog.ProviderAvatarImport(
@@ -129,7 +132,12 @@ async def _rotate(item: _Import) -> None:
         if row is None or row.job_id != item.job_id:
             return
         old = await session.get(catalog.UploadJob, item.job_id, with_for_update=True)
-        if old is None or old.status != "created":
+        user = await session.get(account.Account, item.user_id, with_for_update=True)
+        if user is None or not user.username:
+            if old is not None and old.status == "created":
+                old.status = "failed"
+            await session.delete(row)
+        elif old is None or old.status != "created":
             await session.delete(row)
         else:
             old.status = "failed"
@@ -180,7 +188,7 @@ async def _process(item: _Import) -> None:
         return
     async with account.AsyncSessionLocal() as session:
         user = await session.get(account.Account, item.user_id)
-        if user is None or user.avatar_url:
+        if user is None or not user.username or user.avatar_url:
             await _finish(item, failed=True)
             return
     timeout = aiohttp.ClientTimeout(total=config.provider_avatar_timeout_seconds())

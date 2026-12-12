@@ -316,6 +316,8 @@ async def callback_context(
                     account.Session.broken.is_(None),
                     account.Session.end_date_access > now,
                     account.Session.end_date_refresh > now,
+                    account.Account.username.is_not(None),
+                    account.Account.username != "",
                 )
             )
             row = result.first()

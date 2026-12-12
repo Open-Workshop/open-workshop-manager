@@ -32,6 +32,7 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.sql_logic import sql_account as account
+from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager.social.usernames import is_username_conflict
 
 router = APIRouter()
@@ -48,6 +49,18 @@ def _raise_profile_not_found(request: Request) -> None:
         code="PROFILE_NOT_FOUND",
         instance=str(request.url),
     )
+
+
+async def _lock_active_profile(session, request: Request, user_id: int) -> account.Account:
+    row = await session.get(account.Account, user_id, with_for_update=True)
+    if row is None:
+        _raise_profile_not_found(request)
+    if not row.username:
+        raise standarts.ConflictError(
+            detail="Profile is being deleted or no longer exists.",
+            code="PROFILE_UNAVAILABLE", instance=str(request.url),
+        )
+    return row
 
 
 PROFILE_NOT_FOUND_RESPONSE = standarts.response_spec(
@@ -262,6 +275,8 @@ async def get_profile(
         row = await session.get(account.Account, user_id)
         if row is None:
             _raise_profile_not_found(request)
+        if not row.username and ("private" in include_set or "rights" in include_set):
+            _raise_profile_not_found(request)
 
         result = ProfileRead()
         now = datetime.datetime.now()
@@ -309,9 +324,7 @@ async def put_profile_rating(
         _raise_profile_right_denied(request, access_result.vote_for_reputation)
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id, with_for_update=True)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
 
         summary = await reputation.apply_profile_vote(
             session,
@@ -427,9 +440,7 @@ async def delete_avatar(request: Request, user_id: int) -> Response:
         )
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
 
         avatar_url = str(getattr(row, "avatar_url", "") or "")
         if avatar_url.startswith("local"):
@@ -473,9 +484,7 @@ async def patch_profile(
     now = datetime.datetime.now()
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
 
         if "username" in data and not access_result.edit.nickname.value:
             _raise_profile_right_denied(request, access_result.edit.nickname)
@@ -601,9 +610,7 @@ async def patch_profile_rights(
     )
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
 
         for key, value in data.items():
             setattr(row, key, value)
@@ -643,9 +650,7 @@ async def patch_profile_password(
     import bcrypt
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
         added_password = not bool(row.password_hash)
         row.password_hash = bcrypt.hashpw(payload.new_password.encode("utf-8"), bcrypt.gensalt(9)).decode("utf-8")
         row.last_password_reset = datetime.datetime.now()
@@ -679,9 +684,7 @@ async def delete_profile_password(request: Request, user_id: int) -> Response:
         _raise_profile_right_denied(request, access_result.edit.password)
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
-        if row is None:
-            _raise_profile_not_found(request)
+        row = await _lock_active_profile(session, request, user_id)
         had_password = bool(row.password_hash)
         row.password_hash = None
         row.last_password_reset = datetime.datetime.now()
@@ -700,8 +703,8 @@ async def delete_profile_password(request: Request, user_id: int) -> Response:
     "/profiles/{user_id}",
     tags=["Profile"],
     summary="Delete profile",
-    description="Deletes the profile and its attached avatar, if any.",
-    status_code=204,
+    description="Hides the profile and starts durable avatar cleanup; final deletion follows its completion.",
+    status_code=202,
 )
 async def delete_profile(request: Request, user_id: int) -> Response:
     access_result = await tools.access_profile(request=request, profile_id=user_id)
@@ -719,36 +722,36 @@ async def delete_profile(request: Request, user_id: int) -> Response:
         if row is None:
             _raise_profile_not_found(request)
 
+        existing = await session.get(account.ProfileDeletion, user_id)
+        if existing is not None:
+            return Response(status_code=202)
+        if row.username is None:
+            return Response(status_code=204)
         avatar_url = str(getattr(row, "avatar_url", "") or "")
-
-        await session.execute(
-            insert(account.blocked_account_creation).values(
-                yandex_id=row.yandex_id,
-                google_id=row.google_id,
-                forget=datetime.datetime.now() + datetime.timedelta(days=5),
-            )
+        avatar_path = None
+        if avatar_url.startswith("local"):
+            avatar_path = f"{row.id}.{avatar_url.split('.')[-1]}"
+        pending_upload = await session.scalar(
+            select(catalog.UploadJob.id).where(
+                catalog.UploadJob.kind == "profile_avatar",
+                catalog.UploadJob.owner_type == "profile",
+                catalog.UploadJob.owner_id == user_id,
+                catalog.UploadJob.status == "created",
+            ).limit(1)
         )
+        session.add(account.ProfileDeletion(
+            account_id=user_id, avatar_path=avatar_path,
+            cleanup_webp=pending_upload is not None, retry_at=None,
+        ))
         await session.execute(
             update(account.Session)
             .where(account.Session.owner_id == user_id)
             .values(broken="account deleted")
         )
 
-        for key in [
-            "yandex_id",
-            "google_id",
-            "password_hash",
-            "username",
-        ]:
-            setattr(row, key, None)
+        row.username = None
         for key in ("about", "avatar_url", "grade"):
             setattr(row, key, "")
-        # Surface schema and uniqueness errors before removing the external file.
-        await session.flush()
-        if avatar_url.startswith("local"):
-            ext = avatar_url.split(".")[-1]
-            if not await tools.storage_file_delete(type="avatar", path=f"{row.id}.{ext}"):
-                raise standarts.AvatarDeletionFailedError(instance=str(request.url))
         await session.commit()
 
-    return Response(status_code=204)
+    return Response(status_code=202)

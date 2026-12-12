@@ -18,9 +18,10 @@ from starlette.responses import Response
 
 from open_workshop_manager import standarts
 from open_workshop_manager.api_models import ProfilePatch
-from open_workshop_manager.social import api_profile, api_session
+from open_workshop_manager.social import api_profile, api_session, profile_deletion
 from open_workshop_manager.social.usernames import create_provider_account
 from open_workshop_manager.sql_logic import sql_account as account
+from open_workshop_manager.sql_logic import sql_catalog as catalog
 from scripts.ensure_unique_usernames import check_and_install
 
 MYSQL_URL = os.environ.get("OW_USERNAME_TEST_MYSQL_URL")
@@ -43,12 +44,16 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("test database must be empty")
             await conn.run_sync(account.Account.__table__.create)
             await conn.run_sync(account.Session.__table__.create)
+            await conn.run_sync(account.ProfileDeletion.__table__.create)
             await conn.run_sync(account.blocked_account_creation.create)
+            await conn.run_sync(catalog.UploadJob.__table__.create)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def asyncTearDown(self):
         async with self.engine.begin() as conn:
+            await conn.run_sync(catalog.UploadJob.__table__.drop)
             await conn.run_sync(account.blocked_account_creation.drop)
+            await conn.run_sync(account.ProfileDeletion.__table__.drop)
             await conn.run_sync(account.Session.__table__.drop)
             await conn.run_sync(account.Account.__table__.drop)
         await self.engine.dispose()
@@ -82,11 +87,19 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_profile.tools, "storage_file_delete", storage),
         ):
             self.assertEqual(
-                (await api_profile.delete_profile(request, 7)).status_code, 204
+                (await api_profile.delete_profile(request, 7)).status_code, 202
             )
             self.assertEqual(
-                (await api_profile.delete_profile(request, 8)).status_code, 204
+                (await api_profile.delete_profile(request, 8)).status_code, 202
             )
+            storage.assert_not_awaited()
+            with patch.object(
+                profile_deletion.settings,
+                "profile_deletion_retry_seconds",
+                return_value=5,
+            ):
+                self.assertTrue(await profile_deletion.process_one())
+                self.assertTrue(await profile_deletion.process_one())
         async with self.sessions() as session:
             names = (
                 (
@@ -156,7 +169,7 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as session:
             self.assertEqual((await session.get(account.Account, 8)).username, "Second")
 
-    async def test_storage_failure_rolls_back_deletion(self):
+    async def test_storage_failure_keeps_profile_hidden_and_retryable(self):
         async with self.sessions.begin() as session:
             session.add(
                 account.Account(
@@ -164,6 +177,7 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
                     username="Second",
                     registration_date=datetime.datetime.now(),
                     avatar_url="local.webp",
+                    google_id="provider",
                 )
             )
             session.add(account.Session(id=1, owner_id=8, broken=None))
@@ -177,13 +191,25 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 api_profile.tools, "storage_file_delete", AsyncMock(return_value=False)
             ),
+            patch.object(
+                profile_deletion.settings,
+                "profile_deletion_retry_seconds",
+                return_value=5,
+            ),
         ):
-            with self.assertRaises(standarts.AvatarDeletionFailedError):
-                await api_profile.delete_profile(request, 8)
+            self.assertEqual(
+                (await api_profile.delete_profile(request, 8)).status_code, 202
+            )
+            self.assertTrue(await profile_deletion.process_one())
         async with self.sessions() as session:
             row = await session.get(account.Account, 8)
-            self.assertEqual((row.username, row.avatar_url), ("Second", "local.webp"))
-            self.assertIsNone((await session.get(account.Session, 1)).broken)
+            self.assertEqual(
+                (row.username, row.avatar_url, row.google_id), (None, "", "provider")
+            )
+            self.assertEqual(
+                (await session.get(account.Session, 1)).broken, "account deleted"
+            )
+            self.assertIsNotNone(await session.get(account.ProfileDeletion, 8))
             self.assertEqual(
                 (await session.execute(select(account.blocked_account_creation))).all(),
                 [],
@@ -196,6 +222,11 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
                     "ALTER TABLE accounts MODIFY COLUMN username VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL"
                 )
             )
+        async with self.engine.connect() as conn:
+            with self.assertRaisesRegex(
+                RuntimeError, "accounts.username schema is not ready"
+            ):
+                await account.validate_username_schema(conn)
         self.assertEqual(await check_and_install(self.engine, apply=False), 0)
         async with self.engine.connect() as conn:
             column = (
@@ -208,6 +239,8 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tuple(column), ("NO", "utf8mb4_bin"))
         self.assertEqual(await check_and_install(self.engine, apply=True), 0)
         self.assertEqual(await check_and_install(self.engine, apply=True), 0)
+        async with self.engine.connect() as conn:
+            await account.validate_username_schema(conn)
         async with self.engine.begin() as conn:
             column = (
                 await conn.execute(
@@ -244,6 +277,11 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 text("ALTER TABLE accounts DROP INDEX uq_accounts_username")
             )
+        async with self.engine.connect() as conn:
+            with self.assertRaisesRegex(
+                RuntimeError, "accounts.username schema is not ready"
+            ):
+                await account.validate_username_schema(conn)
         async with self.sessions.begin() as session:
             session.add_all(
                 [
@@ -256,6 +294,8 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
                 ]
             )
         self.assertEqual(await check_and_install(self.engine, apply=True), 0)
+        async with self.engine.connect() as conn:
+            await account.validate_username_schema(conn)
 
     async def test_schema_upgrade_refuses_to_change_custom_column(self):
         async with self.engine.begin() as conn:

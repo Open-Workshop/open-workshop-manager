@@ -41,6 +41,7 @@ from open_workshop_manager.uploads import api_uploads as upload_api
 from open_workshop_manager.uploads import provider_avatar
 from open_workshop_manager.uploads.api_uploads import router as upload_router
 from open_workshop_manager.social.api_profile import router as profile_router
+from open_workshop_manager.social import profile_deletion
 from open_workshop_manager.social.api_session import router as session_router
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
@@ -58,6 +59,7 @@ UPLOAD_JOB_CLEANUP_STATUSES = {"failed", "completed"}
 _cleanup_task: asyncio.Task | None = None
 _provider_avatar_task: asyncio.Task | None = None
 _game_deletion_task: asyncio.Task | None = None
+_profile_deletion_task: asyncio.Task | None = None
 
 
 async def _cleanup_stale_mods_once() -> None:
@@ -368,7 +370,7 @@ app.add_middleware(CookieDefaultsMiddleware)
 
 @app.on_event("startup")
 async def _start_cleanup_task() -> None:
-    global _cleanup_task, _provider_avatar_task, _game_deletion_task
+    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task
     config.provider_avatar_max_bytes()
     config.provider_avatar_retry_seconds()
     config.provider_avatar_timeout_seconds()
@@ -377,6 +379,7 @@ async def _start_cleanup_task() -> None:
     config.storage_timeout_seconds()
     config.storage_delete_timeout_seconds()
     config.game_deletion_retry_seconds()
+    config.profile_deletion_retry_seconds()
     if not config.STORAGE_URL or not config.STORAGE_INTERNAL_URL or not config.storage_manage_token or not config.TRANSFER_JWT_SECRET:
         raise ValueError("STORAGE_URL, STORAGE_INTERNAL_URL, STORAGE_MANAGE_TOKEN and TRANSFER_JWT_SECRET are required")
     await outbound_http.start()
@@ -392,11 +395,19 @@ async def _start_cleanup_task() -> None:
         _cleanup_task = asyncio.create_task(_cleanup_stale_mods_loop())
         _provider_avatar_task = asyncio.create_task(provider_avatar.run())
         _game_deletion_task = asyncio.create_task(game_deletion.run())
+        _profile_deletion_task = asyncio.create_task(profile_deletion.run())
 
 
 @app.on_event("shutdown")
 async def _stop_cleanup_task() -> None:
-    global _cleanup_task, _provider_avatar_task, _game_deletion_task
+    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task
+    if _profile_deletion_task:
+        _profile_deletion_task.cancel()
+        try:
+            await _profile_deletion_task
+        except asyncio.CancelledError:
+            pass
+        _profile_deletion_task = None
     if _game_deletion_task:
         _game_deletion_task.cancel()
         try:

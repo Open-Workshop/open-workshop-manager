@@ -646,7 +646,7 @@ async def _handle_dedup_image_completion(
                 user = await asession.get(
                     account.Account, user_id, with_for_update=True
                 )
-                if user is None:
+                if user is None or not user.username:
                     return await fail_locked(session, row)
                 user.avatar_url = "local.webp"
                 await asession.commit()
@@ -960,6 +960,12 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
             mode=mode,
         )
         async with catalog.AsyncSessionLocal() as session:
+            owner = await session.get(account.Account, payload.owner_id, with_for_update=True)
+            if owner is None or not owner.username:
+                raise standarts.ConflictError(
+                    detail="Profile is being deleted or no longer exists.",
+                    code="PROFILE_UNAVAILABLE", instance=str(request.url),
+                )
             session.add(_upload_row(job))
             await session.commit()
         return _store_job(job)

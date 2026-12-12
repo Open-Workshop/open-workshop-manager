@@ -51,6 +51,9 @@ class AsyncSessionAdapter:
     async def flush(self):
         self.session.flush()
 
+    def add(self, row):
+        self.session.add(row)
+
 
 class ModBatchQueryTests(unittest.TestCase):
     def setUp(self):
@@ -222,7 +225,9 @@ class ModBatchQueryTests(unittest.TestCase):
     def test_profile_deletion_works_with_schema_created_from_models(self):
         account.Account.__table__.create(self.engine)
         account.Session.__table__.create(self.engine)
+        account.ProfileDeletion.__table__.create(self.engine)
         account.blocked_account_creation.create(self.engine)
+        catalog.UploadJob.__table__.create(self.engine)
         self.session.add(account.Account(
             id=7, username="owner", registration_date=datetime.datetime.now(),
             google_id="example-provider", about="about", avatar_url="", grade="member", password_hash="hash",
@@ -240,16 +245,15 @@ class ModBatchQueryTests(unittest.TestCase):
                 return await api_profile.delete_profile(request, 7)
 
         response = asyncio.run(delete_profile())
-        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.status_code, 202)
         self.session.expire_all()
         row = self.session.get(account.Account, 7)
-        self.assertIsNone(row.google_id)
-        self.assertIsNone(row.password_hash)
+        self.assertEqual(row.google_id, "example-provider")
+        self.assertEqual(row.password_hash, "hash")
         self.assertEqual((row.username, row.about, row.avatar_url, row.grade), (None, "", "", ""))
         self.assertEqual(self.session.get(account.Session, 1).broken, "account deleted")
-        blocked = self.session.execute(select(account.blocked_account_creation)).all()
-        self.assertEqual(len(blocked), 1)
-        self.assertEqual(blocked[0].google_id, "example-provider")
+        self.assertIsNotNone(self.session.get(account.ProfileDeletion, 7))
+        self.assertEqual(self.session.execute(select(account.blocked_account_creation)).all(), [])
 
     def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
         async def check():

@@ -781,7 +781,10 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         access_mods.assert_not_awaited()
 
     def test_profile_avatar_create_uses_avatar_file_kind(self) -> None:
-        session = _MutableSession(next_id=777)
+        session = _MutableSession(
+            next_id=777,
+            get_map={sql_account.Account: SimpleNamespace(id=7, username="active")},
+        )
         access_profile = AsyncMock(
             return_value=SimpleNamespace(
                 authenticated=True,
@@ -1231,7 +1234,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
 
     def test_password_addition_is_reported_but_password_change_is_not(self) -> None:
         for old_password, expect_event in [(None, True), ("existing-hash", False)]:
-            row = SimpleNamespace(id=7, password_hash=old_password, last_password_reset=None)
+            row = SimpleNamespace(id=7, username="active", password_hash=old_password, last_password_reset=None)
             session = _MutableSession(get_map={sql_account.Account: row})
             access = SimpleNamespace(authenticated=True, owner_id=7, edit=SimpleNamespace(password=SimpleNamespace(value=True)))
             with self.subTest(old_password=old_password), patch.object(api_profile.tools, "access_profile", AsyncMock(return_value=access)), patch.object(api_profile.account, "AsyncSessionLocal", return_value=session):
@@ -1389,7 +1392,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             mode="replace",
             resource_id=None,
         )
-        user = SimpleNamespace(id=7, avatar_url="")
+        user = SimpleNamespace(id=7, avatar_url="", username="active")
         catalog_session = _MutableSession(get_map={sql_catalog.UploadJob: row})
         account_session = _MutableSession(get_map={sql_account.Account: user})
         api_uploads.UPLOAD_JOBS[row.id] = UploadRead(

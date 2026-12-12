@@ -560,10 +560,10 @@ async def _oauth_google_callback(
                     select(account.Account).where(
                         account.Account.google_id.is_(None),
                         account.Account.id == access_result.get("owner_id", -1),
-                    )
+                    ).with_for_update()
                 )
 
-                if row_connect_result is None:
+                if row_connect_result is None or not row_connect_result.username:
                     raise standarts.ConflictError(
                         detail="К аккаунту пользователя уже подключен Google ID",
                         instance=str(request.url),
@@ -670,10 +670,10 @@ async def _oauth_yandex_callback(
                     select(account.Account).where(
                         account.Account.yandex_id.is_(None),
                         account.Account.id == access_result.get("owner_id", -1),
-                    )
+                    ).with_for_update()
                 )
 
-                if row_connect_result is None:
+                if row_connect_result is None or not row_connect_result.username:
                     raise standarts.ConflictError(
                         detail="К аккаунту пользователя уже подключен Yandex ID",
                         instance=str(request.url),

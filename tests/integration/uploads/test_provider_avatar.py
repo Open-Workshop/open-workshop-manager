@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import os
 import unittest
 import uuid
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.uploads import provider_avatar as subject
 from sqlalchemy import delete, select
 from sqlalchemy.engine import make_url
@@ -57,7 +59,7 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(subject.valid_provider_url(url), url)
 
     async def test_enqueue_stores_metadata_without_downloading(self):
-        session = _Session()
+        session = _Session(SimpleNamespace(username="active"))
         with patch.object(subject.catalog, "AsyncSessionLocal", return_value=session), \
              patch.object(subject.config, "provider_avatar_max_bytes", return_value=100), \
              patch.object(subject.outbound_http, "session_scope") as network:
@@ -75,7 +77,7 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
         exporter = InMemorySpanExporter()
         provider.add_span_processor(SimpleSpanProcessor(exporter))
         tracer = provider.get_tracer(__name__)
-        session = _Session()
+        session = _Session(SimpleNamespace(username="active"))
         with patch.object(subject.catalog, "AsyncSessionLocal", return_value=session), \
              patch.object(subject.config, "provider_avatar_max_bytes", return_value=100), \
              tracer.start_as_current_span("login"):
@@ -85,7 +87,7 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attributes["ow.storage.import.id"], pending.id)
         self.assertEqual(attributes["ow.storage.job.id"], str(uuid.UUID(pending.job_id)))
 
-        failed = _Session()
+        failed = _Session(SimpleNamespace(username="active"))
         failed.commit = AsyncMock(side_effect=RuntimeError("commit failed"))
         with patch.object(subject.catalog, "AsyncSessionLocal", return_value=failed), \
              patch.object(subject.config, "provider_avatar_max_bytes", return_value=100), \
@@ -100,7 +102,7 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
         row = SimpleNamespace(job_id=item.job_id, reset_pending=True)
         old = SimpleNamespace(status="created")
         session = _Session()
-        session.get = AsyncMock(side_effect=[row, old])
+        session.get = AsyncMock(side_effect=[row, old, SimpleNamespace(username="active")])
         provider = TracerProvider()
         self.addCleanup(provider.shutdown)
         exporter = InMemorySpanExporter()
@@ -167,7 +169,7 @@ class ProviderAvatarTests(unittest.IsolatedAsyncioTestCase):
             yield Storage() if name == "storage" else External()
 
         finish, rotate = AsyncMock(), AsyncMock()
-        with patch.object(subject.account, "AsyncSessionLocal", return_value=_Session(SimpleNamespace(avatar_url=""))), \
+        with patch.object(subject.account, "AsyncSessionLocal", return_value=_Session(SimpleNamespace(avatar_url="", username="active"))), \
              patch.object(subject.config, "STORAGE_URL", "https://public.example"), \
              patch.object(subject.config, "STORAGE_INTERNAL_URL", "http://private.example"), \
              patch.object(subject.outbound_http, "session_scope", scope), \
@@ -229,16 +231,20 @@ class ProviderAvatarMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.fail("a dedicated local MySQL database ending in _test is required")
         self.engine = create_async_engine(url)
         async with self.engine.begin() as conn:
+            await conn.run_sync(lambda sync: account.Base.metadata.create_all(sync, tables=[account.Account.__table__]))
             await conn.run_sync(lambda sync: catalog.Base.metadata.create_all(sync, tables=[catalog.UploadJob.__table__, catalog.ProviderAvatarImport.__table__]))
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions() as session:
             if (await session.execute(select(catalog.ProviderAvatarImport.id).limit(1))).first():
                 self.fail("provider-avatar test database must not contain existing imports")
         self.user_id = 1 + uuid.uuid4().int % 2_000_000_000
+        async with self.sessions.begin() as session:
+            session.add(account.Account(id=self.user_id, username=f"avatar-{self.user_id}", registration_date=datetime.datetime.now()))
         self.job_ids = set()
         self.patches = [patch.object(subject.catalog, "async_engine", self.engine),
                         patch.object(subject.catalog, "AsyncSessionLocal", self.sessions),
                         patch.object(subject.config, "provider_avatar_max_bytes", return_value=100),
+                        patch.object(subject.config, "transfer_jwt_ttl_seconds", return_value=300),
                         patch.object(subject.config, "provider_avatar_retry_seconds", return_value=2)]
         for item in self.patches: item.start()
 
@@ -249,6 +255,7 @@ class ProviderAvatarMySQLTests(unittest.IsolatedAsyncioTestCase):
             await session.execute(delete(catalog.ProviderAvatarImport).where(catalog.ProviderAvatarImport.user_id == self.user_id))
             if self.job_ids:
                 await session.execute(delete(catalog.UploadJob).where(catalog.UploadJob.id.in_(self.job_ids)))
+            await session.execute(delete(account.Account).where(account.Account.id == self.user_id))
             await session.commit()
         for item in reversed(self.patches): item.stop()
         await self.engine.dispose()

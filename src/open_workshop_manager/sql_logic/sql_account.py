@@ -20,6 +20,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.dialects.mysql import DOUBLE
@@ -123,6 +124,22 @@ class Account(Base):  # Аккаунты юзеров
 
 
 Index("uq_accounts_username", Account.username, unique=True)
+
+
+class ProfileDeletion(Base):
+    """Durable cleanup for a hidden account whose avatar is being removed."""
+
+    __tablename__ = "profile_deletions"
+
+    account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("accounts.id"), primary_key=True
+    )
+    avatar_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    cleanup_webp: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    retry_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+Index("ix_profile_deletions_retry", ProfileDeletion.retry_at, ProfileDeletion.account_id)
 
 
 blocked_account_creation = Table(
@@ -378,6 +395,10 @@ async def gen_session(
     login_method: str = "unknown",
 ) -> SessionTokens:
     ddate = datetime.datetime.now()
+    # Serialize login against the initial hiding of an account.
+    owner = await session.get(Account, user_id, with_for_update=True)
+    if owner is None or not owner.username:
+        raise standarts.UnauthorizedError(detail="Account is unavailable.")
     result = await session.execute(
         select(Session).where(
             Session.owner_id == user_id,
@@ -521,7 +542,7 @@ async def check_access(request: Request) -> access_client.AccessState | bool:
             return False
 
         account_row = await session.get(Account, session_row.owner_id)
-        if account_row is None:
+        if account_row is None or not account_row.username:
             return False
 
         if should_touch_session(session_row.last_request_date, now):
@@ -560,7 +581,33 @@ async def retire_legacy_session_tokens(connection) -> None:
     )
 
 
+async def validate_username_schema(connection) -> None:
+    if connection.dialect.name != "mysql":
+        return
+    nullable = (await connection.execute(text("""
+        SELECT IS_NULLABLE FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = 'accounts'
+          AND column_name = 'username'
+    """))).scalar_one_or_none()
+    index_ok = (await connection.execute(text("""
+        SELECT COUNT(*) FROM (
+            SELECT INDEX_NAME FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND table_name = 'accounts'
+              AND INDEX_NAME = 'uq_accounts_username' AND NON_UNIQUE = 0
+            GROUP BY INDEX_NAME
+            HAVING COUNT(*) = 1
+               AND SUM(COLUMN_NAME = 'username' AND SUB_PART IS NULL) = 1
+        ) valid_username_index
+    """))).scalar_one()
+    if nullable != "YES" or index_ok != 1:
+        raise RuntimeError(
+            "accounts.username schema is not ready; run "
+            "scripts/ensure_unique_usernames.py and apply the required changes"
+        )
+
+
 async def init_models() -> None:
     async with async_engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await validate_username_schema(connection)
         await retire_legacy_session_tokens(connection)
