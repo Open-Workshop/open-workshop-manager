@@ -307,7 +307,7 @@ async def put_profile_rating(
         _raise_profile_right_denied(request, access_result.vote_for_reputation)
 
     async with account.AsyncSessionLocal() as session:
-        row = await session.get(account.Account, user_id)
+        row = await session.get(account.Account, user_id, with_for_update=True)
         if row is None:
             _raise_profile_not_found(request)
 

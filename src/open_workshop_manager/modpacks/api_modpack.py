@@ -1033,7 +1033,7 @@ async def put_modpack_rating(
     await tools.access_modpacks(request=request, modpack_ids=[modpack_id], catalog=True)
 
     async with account.AsyncSessionLocal() as session:
-        modpack = await session.get(catalog.Modpack, modpack_id)
+        modpack = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if modpack is None:
             _raise_modpack_not_found(request)
 

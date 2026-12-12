@@ -1250,7 +1250,9 @@ async def put_mod_rating(
     await tools.access_mods(request=request, mods_ids=[mod_id], catalog=True)
 
     async with account.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
+        # Lock before the transaction's first consistent read. Under MySQL's
+        # REPEATABLE READ the vote query must see the preceding vote's commit.
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if mod is None:
             _raise_mod_not_found(request)
 

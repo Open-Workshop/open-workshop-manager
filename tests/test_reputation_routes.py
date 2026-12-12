@@ -100,7 +100,7 @@ class _RatingSession:
             return _DummyResult(self.execute_results.pop(0))
         return _DummyResult([])
 
-    async def get(self, entity, ident) -> object | None:
+    async def get(self, entity, ident, **_kwargs) -> object | None:
         target = self.get_map.get(entity)
         if isinstance(target, dict):
             return target.get(int(ident))
@@ -140,7 +140,7 @@ class AccessPoolTests(unittest.IsolatedAsyncioTestCase):
                     semaphore.release()
                 return False
 
-            async def get(self, model, item_id):
+            async def get(self, model, item_id, **_kwargs):
                 if not self.acquired:
                     await semaphore.acquire()
                     self.acquired = True
