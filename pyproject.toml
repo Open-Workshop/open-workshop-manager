@@ -12,7 +12,7 @@ dependencies = [
     "fastapi",
     "pydantic>=2.0",
     "python-multipart",
-    "SQLAlchemy",
+    "SQLAlchemy>=2.0,<2.1",
     "google-auth-oauthlib",
     "yandexid-new",
     "bcrypt",

@@ -53,7 +53,9 @@ googleapis-common-protos==1.76.0
 granian==2.8.9
     # via -r requirements.txt
 greenlet==3.5.6
-    # via -r requirements.txt
+    # via
+    #   -r requirements.txt
+    #   sqlalchemy
 grpcio==1.85.4
     # via opentelemetry-exporter-otlp-proto-grpc
 h11==0.16.0
@@ -186,7 +188,7 @@ requests==2.34.2
     #   requests-oauthlib
 requests-oauthlib==2.0.0
     # via google-auth-oauthlib
-sqlalchemy==2.1.9
+sqlalchemy==2.0.59
     # via -r requirements.txt
 starlette==1.10.0
     # via fastapi
