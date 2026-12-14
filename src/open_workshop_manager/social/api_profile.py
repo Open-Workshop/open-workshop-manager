@@ -9,7 +9,7 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from open_workshop_manager import reputation, settings as config, standarts, tools
+from open_workshop_manager import permissions, reputation, settings as config, standarts, tools
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
     ensure_non_empty_patch,
@@ -19,6 +19,7 @@ from open_workshop_manager.api_models import (
     ProfileGeneralRead,
     ProfilePatch,
     ProfilePasswordPatch,
+    ProfilePermissionPatch,
     ProfilePrivateRead,
     ProfileSearchListResponse,
     ProfileSearchRead,
@@ -113,40 +114,16 @@ def _profile_private_payload(row: account.Account) -> ProfilePrivateRead:
     )
 
 
-def _profile_rights_payload(row: account.Account) -> ProfileRightsRead:
+async def _profile_rights_payload(session, row: account.Account) -> ProfileRightsRead:
+    role = await permissions.get_rights_set(session, row)
+    rules = permissions.parse_rules(role.permissions)
+    rules.update(permissions.parse_rules(row.permissions_override))
     return ProfileRightsRead(
         admin=bool(getattr(row, "admin", False)),
-        write_comments=bool(getattr(row, "write_comments", False)),
-        set_reactions=bool(getattr(row, "set_reactions", False)),
-        create_reactions=bool(getattr(row, "create_reactions", False)),
-        publish_games=bool(getattr(row, "publish_games", False)),
-        change_self_games=bool(getattr(row, "change_self_games", False)),
-        change_games=bool(getattr(row, "change_games", False)),
-        change_authorship_games=bool(getattr(row, "change_authorship_games", False)),
-        delete_games=bool(getattr(row, "delete_games", False)),
-        publish_mods=bool(getattr(row, "publish_mods", False)),
-        change_authorship_mods=bool(getattr(row, "change_authorship_mods", False)),
-        change_self_mods=bool(getattr(row, "change_self_mods", False)),
-        change_mods=bool(getattr(row, "change_mods", False)),
-        delete_self_mods=bool(getattr(row, "delete_self_mods", False)),
-        delete_mods=bool(getattr(row, "delete_mods", False)),
-        publish_modpacks=bool(getattr(row, "publish_modpacks", False)),
-        change_authorship_modpacks=bool(getattr(row, "change_authorship_modpacks", False)),
-        change_self_modpacks=bool(getattr(row, "change_self_modpacks", False)),
-        change_modpacks=bool(getattr(row, "change_modpacks", False)),
-        delete_self_modpacks=bool(getattr(row, "delete_self_modpacks", False)),
-        delete_modpacks=bool(getattr(row, "delete_modpacks", False)),
-        mute_users=bool(getattr(row, "mute_users", False)),
-        create_forums=bool(getattr(row, "create_forums", False)),
-        change_authorship_forums=bool(getattr(row, "change_authorship_forums", False)),
-        change_self_forums=bool(getattr(row, "change_self_forums", False)),
-        change_forums=bool(getattr(row, "change_forums", False)),
-        delete_self_forums=bool(getattr(row, "delete_self_forums", False)),
-        delete_forums=bool(getattr(row, "delete_forums", False)),
-        change_username=bool(getattr(row, "change_username", False)),
-        change_about=bool(getattr(row, "change_about", False)),
-        change_avatar=bool(getattr(row, "change_avatar", False)),
-        vote_for_reputation=bool(getattr(row, "vote_for_reputation", False)),
+        rights_set_id=row.rights_set_id,
+        effective_rights_set_id=role.id,
+        permissions_override=row.permissions_override or "",
+        permissions=permissions.serialize_rules(rules),
     )
 
 
@@ -293,7 +270,7 @@ async def get_profile(
             if "private" in include_set:
                 result.private = _profile_private_payload(row)
             if "rights" in include_set:
-                result.rights = _profile_rights_payload(row)
+                result.rights = await _profile_rights_payload(session, row)
 
         return result
 
@@ -607,20 +584,54 @@ async def patch_profile_rights(
 
     data = payload.model_dump(exclude_unset=True)
     ensure_non_empty_patch(data)
-    ensure_fields_not_none(
-        request,
-        data,
-        data.keys(),
-        detail="Profile rights fields cannot be null.",
-    )
+    ensure_fields_not_none(request, data, ("admin",), detail="Admin cannot be null.")
 
     async with account.AsyncSessionLocal() as session:
         row = await _lock_active_profile(session, request, user_id)
 
+        if "rights_set_id" in data and data["rights_set_id"] is not None:
+            if await session.get(account.RightsSet, data["rights_set_id"]) is None:
+                raise standarts.NotFoundError(detail="Rights set not found.", instance=str(request.url))
+        if "permissions_override" in data:
+            try:
+                data["permissions_override"] = await permissions.validate_rules(session, data["permissions_override"])
+            except ValueError as exc:
+                raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
         for key, value in data.items():
             setattr(row, key, value)
+        result = await _profile_rights_payload(session, row)
         await session.commit()
-        return _profile_rights_payload(row)
+        return result
+
+
+@router.put(
+    "/profiles/{user_id}/rights/permissions/{code}",
+    tags=["Profile"],
+    summary="Set an individual permission override",
+    description="Set a permission to true or false, or use null to inherit it from the account's rights set.",
+    response_model=ProfileRightsRead,
+)
+async def put_profile_permission(request: Request, user_id: int, code: str, payload: ProfilePermissionPatch) -> ProfileRightsRead:
+    access_result = await tools.access_profile(request=request, profile_id=user_id)
+    if not access_result.authenticated:
+        raise standarts.UnauthorizedError(instance=str(request.url))
+    if not access_result.edit.rights.value:
+        raise standarts.ForbiddenError(detail=access_result.edit.rights.reason, instance=str(request.url))
+    async with account.AsyncSessionLocal() as session:
+        row = await _lock_active_profile(session, request, user_id)
+        try:
+            await permissions.validate_rules(session, f"{code}=0")
+        except ValueError as exc:
+            raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
+        rules = permissions.parse_rules(row.permissions_override)
+        if payload.value is None:
+            rules.pop(code, None)
+        else:
+            rules[code] = payload.value
+        row.permissions_override = permissions.serialize_rules(rules)
+        result = await _profile_rights_payload(session, row)
+        await session.commit()
+        return result
 
 
 @router.patch(

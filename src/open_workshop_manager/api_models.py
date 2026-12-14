@@ -458,6 +458,18 @@ class ModAuthorUpsert(ApiModel):
     owner: bool = False
 
 
+class GameModeratorUpsert(ApiModel):
+    rights_set_id: int | None = Field(default=None, gt=0)
+    permissions_override: str | None = None
+
+
+class GameModeratorRead(ReadModel):
+    game_id: int
+    user_id: int
+    rights_set_id: int
+    permissions_override: str | None = None
+
+
 class ModDependencyRead(ReadModel):
     mod_id: int
     optional: bool = False
@@ -641,37 +653,10 @@ class UploadCreate(ApiModel):
 
 class ProfileRightsRead(ReadModel):
     admin: bool
-    write_comments: bool
-    set_reactions: bool
-    create_reactions: bool
-    publish_games: bool
-    change_self_games: bool
-    change_games: bool
-    change_authorship_games: bool
-    delete_games: bool
-    publish_mods: bool
-    change_authorship_mods: bool
-    change_self_mods: bool
-    change_mods: bool
-    delete_self_mods: bool
-    delete_mods: bool
-    publish_modpacks: bool
-    change_authorship_modpacks: bool
-    change_self_modpacks: bool
-    change_modpacks: bool
-    delete_self_modpacks: bool
-    delete_modpacks: bool
-    mute_users: bool
-    create_forums: bool
-    change_authorship_forums: bool
-    change_self_forums: bool
-    change_forums: bool
-    delete_self_forums: bool
-    delete_forums: bool
-    change_username: bool
-    change_about: bool
-    change_avatar: bool
-    vote_for_reputation: bool
+    rights_set_id: int | None
+    effective_rights_set_id: int
+    permissions_override: str
+    permissions: str
 
 
 class ProfilePrivateRead(ReadModel):
@@ -743,37 +728,12 @@ class ProfilePasswordPatch(ApiModel):
 
 class ProfileRightsPatch(ApiModel):
     admin: bool | None = None
-    write_comments: bool | None = None
-    set_reactions: bool | None = None
-    create_reactions: bool | None = None
-    publish_games: bool | None = None
-    change_self_games: bool | None = None
-    change_games: bool | None = None
-    change_authorship_games: bool | None = None
-    delete_games: bool | None = None
-    publish_mods: bool | None = None
-    change_authorship_mods: bool | None = None
-    change_self_mods: bool | None = None
-    change_mods: bool | None = None
-    delete_self_mods: bool | None = None
-    delete_mods: bool | None = None
-    publish_modpacks: bool | None = None
-    change_authorship_modpacks: bool | None = None
-    change_self_modpacks: bool | None = None
-    change_modpacks: bool | None = None
-    delete_self_modpacks: bool | None = None
-    delete_modpacks: bool | None = None
-    mute_users: bool | None = None
-    create_forums: bool | None = None
-    change_authorship_forums: bool | None = None
-    change_self_forums: bool | None = None
-    change_forums: bool | None = None
-    delete_self_forums: bool | None = None
-    delete_forums: bool | None = None
-    change_username: bool | None = None
-    change_about: bool | None = None
-    change_avatar: bool | None = None
-    vote_for_reputation: bool | None = None
+    rights_set_id: int | None = Field(default=None, gt=0)
+    permissions_override: str | None = None
+
+
+class ProfilePermissionPatch(ApiModel):
+    value: bool | None
 
 
 class SessionCreate(ApiModel):

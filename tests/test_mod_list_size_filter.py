@@ -1878,7 +1878,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             scalar_values=[None],
             allow_writes=True,
         )
-        access_mods = AsyncMock(return_value=True)
+        access_mods = AsyncMock(return_value=types.SimpleNamespace(authenticated=True, owner_id=1, edit=types.SimpleNamespace(authors=types.SimpleNamespace(value=True))))
 
         with (
             patch.object(
@@ -1891,7 +1891,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "AsyncSessionLocal",
                 return_value=account_session,
             ),
-            patch.object(self.api_association.tools, "access_mods", access_mods),
+            patch.object(self.api_association.tools, "access_mod_action", access_mods),
         ):
             response = self.client.put(
                 f"{self.main_url}/mods/7/authors/123",
@@ -1917,7 +1917,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             scalar_values=[None],
             allow_writes=True,
         )
-        access_mods = AsyncMock(return_value=True)
+        access_mods = AsyncMock(return_value=types.SimpleNamespace(authenticated=True, owner_id=1, edit=types.SimpleNamespace(authors=types.SimpleNamespace(value=True))))
 
         with (
             patch.object(
@@ -1930,7 +1930,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "AsyncSessionLocal",
                 return_value=account_session,
             ),
-            patch.object(self.api_association.tools, "access_mods", access_mods),
+            patch.object(self.api_association.tools, "access_mod_action", access_mods),
         ):
             response = self.client.put(
                 f"{self.main_url}/mods/7/authors/123",
@@ -1961,7 +1961,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             scalar_values=[True],
             allow_writes=True,
         )
-        access_mods = AsyncMock(return_value=True)
+        access_mods = AsyncMock(return_value=types.SimpleNamespace(authenticated=True, owner_id=1, edit=types.SimpleNamespace(authors=types.SimpleNamespace(value=True))))
 
         with (
             patch.object(
@@ -1974,7 +1974,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "AsyncSessionLocal",
                 return_value=account_session,
             ),
-            patch.object(self.api_association.tools, "access_mods", access_mods),
+            patch.object(self.api_association.tools, "access_mod_action", access_mods),
         ):
             response = self.client.delete(f"{self.main_url}/mods/7/authors/123")
 
@@ -1988,6 +1988,14 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertTrue(
             any(isinstance(stmt, Update) for stmt in account_session.execute_statements)
         )
+
+    def test_editing_mod_does_not_authorize_changing_authors(self) -> None:
+        denied = types.SimpleNamespace(authenticated=True, owner_id=1, edit=types.SimpleNamespace(
+            authors=types.SimpleNamespace(value=False, reason="forbidden", reason_code="forbidden")
+        ))
+        with patch.object(self.api_association.tools, "access_mod_action", AsyncMock(return_value=denied)):
+            response = self.client.put(f"{self.main_url}/mods/7/authors/123", json={"owner": False})
+        self.assertEqual(response.status_code, 403)
 
     def test_mod_download_url_registers_download_and_returns_storage_url(self) -> None:
         session = _RecordingSession(

@@ -24,6 +24,7 @@ from open_workshop_manager.association.api_association_getter import (
 from open_workshop_manager.access.api_callback import (
     router as access_callback_router,
 )
+from open_workshop_manager.access.api_rights import router as rights_router
 from open_workshop_manager.app.api_catalog_statistics import (
     router as catalog_statistics_router,
 )
@@ -446,6 +447,7 @@ app.include_router(upload_router)
 app.include_router(association_control_router)
 app.include_router(catalog_statistics_router)
 app.include_router(access_callback_router)
+app.include_router(rights_router)
 app.include_router(profile_router)
 app.include_router(session_router)
 

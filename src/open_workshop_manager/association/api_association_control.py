@@ -2,15 +2,86 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, update
 
-from open_workshop_manager import standarts, tools
-from open_workshop_manager.api_models import ModAuthorUpsert, ModDependencyUpsert
+from open_workshop_manager import permissions, standarts, tools
+from open_workshop_manager.api_helpers import make_list_response
+from open_workshop_manager.api_models import GameModeratorRead, GameModeratorUpsert, ListResponse, ModAuthorUpsert, ModDependencyUpsert
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
+
+
+@router.get("/games/{game_id}/mod-moderators", tags=["Game", "Moderation"],
+            summary="List game mod moderators",
+            description="Lists accounts with an explicitly assigned mod moderation role for this game. Requires an administrator.",
+            response_model=ListResponse[GameModeratorRead])
+async def list_game_mod_moderators(request: Request, game_id: int, page: int = Query(0, ge=0), page_size: int = Query(50, ge=1, le=100)):
+    await tools.access_admin(request)
+    async with catalog.AsyncSessionLocal() as session:
+        if await session.get(catalog.Game, game_id) is None:
+            raise standarts.NotFoundError(detail="Game not found.", instance=str(request.url))
+        total = await session.scalar(select(func.count()).select_from(account.game_mod_moderators).where(
+            account.game_mod_moderators.c.game_id == game_id
+        ))
+        rows = (await session.execute(select(account.game_mod_moderators).where(
+            account.game_mod_moderators.c.game_id == game_id
+        ).order_by(account.game_mod_moderators.c.user_id).offset(page * page_size).limit(page_size))).mappings().all()
+        return make_list_response([dict(row) for row in rows], page=page, page_size=page_size, total=total or 0)
+
+
+@router.put("/games/{game_id}/mod-moderators/{user_id}", tags=["Game", "Moderation"],
+            summary="Assign game mod moderator",
+            description="Assigns a revocable mod moderation role for one game. Requires an administrator.", status_code=204)
+async def put_game_mod_moderator(request: Request, game_id: int, user_id: int, payload: GameModeratorUpsert):
+    await tools.access_admin(request)
+    async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+
+        await require_active_game(session, game_id, request)
+        user = await session.get(account.Account, user_id)
+        if user is None or not user.username:
+            raise standarts.NotFoundError(detail="User not found.", instance=str(request.url))
+        role = (await permissions.configured_rights_set(session, "game_moderator") if payload.rights_set_id is None
+                else await session.get(account.RightsSet, payload.rights_set_id))
+        if role is None:
+            raise standarts.NotFoundError(detail="Rights set not found.", instance=str(request.url))
+        try:
+            override = await permissions.validate_rules(session, payload.permissions_override)
+            if any(not (code.startswith("mod:") and code.endswith(":game")) for code in permissions.parse_rules(override)):
+                raise ValueError("Game moderation overrides must use mod permissions scoped to game")
+        except ValueError as exc:
+            raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
+        existing = await session.scalar(select(account.game_mod_moderators.c.user_id).where(
+            account.game_mod_moderators.c.game_id == game_id, account.game_mod_moderators.c.user_id == user_id
+        ))
+        values = {"rights_set_id": role.id, "permissions_override": override or None}
+        if existing is None:
+            await session.execute(insert(account.game_mod_moderators).values(game_id=game_id, user_id=user_id, **values))
+        else:
+            await session.execute(update(account.game_mod_moderators).where(
+                account.game_mod_moderators.c.game_id == game_id, account.game_mod_moderators.c.user_id == user_id
+            ).values(**values))
+        await session.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/games/{game_id}/mod-moderators/{user_id}", tags=["Game", "Moderation"],
+               summary="Revoke game mod moderator",
+               description="Revokes an account's explicit mod moderation role for one game. Requires an administrator.", status_code=204)
+async def delete_game_mod_moderator(request: Request, game_id: int, user_id: int):
+    await tools.access_admin(request)
+    async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+
+        await require_active_game(session, game_id, request)
+        await session.execute(delete(account.game_mod_moderators).where(
+            account.game_mod_moderators.c.game_id == game_id, account.game_mod_moderators.c.user_id == user_id
+        ))
+        await session.commit()
+    return Response(status_code=204)
 
 
 @router.put(
@@ -480,7 +551,8 @@ async def delete_mod_tag(request: Request, mod_id: int, tag_id: int):
     status_code=204,
 )
 async def put_mod_author(request: Request, mod_id: int, author_id: int, payload: ModAuthorUpsert):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
+    access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=payload.owner)
+    tools.require_access_right(request, access, access.edit.authors)
     await _ensure_mod_exists(request, mod_id)
 
     async with account.AsyncSessionLocal() as session:
@@ -539,7 +611,8 @@ async def put_mod_author(request: Request, mod_id: int, author_id: int, payload:
     status_code=204,
 )
 async def delete_mod_author(request: Request, mod_id: int, author_id: int):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
+    access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=False)
+    tools.require_access_right(request, access, access.edit.authors)
     await _ensure_mod_exists(request, mod_id)
 
     async with account.AsyncSessionLocal() as session:

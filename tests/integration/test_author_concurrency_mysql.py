@@ -84,7 +84,7 @@ class AuthorConcurrencyMySQLTests(ConcurrentVoteMySQLTests):
                 return await super().get(entity, ident, **kwargs)
 
         sessions = async_sessionmaker(self.engine, class_=BarrierSession, expire_on_commit=False)
-        access = SimpleNamespace(authenticated=True, edit=SimpleNamespace(authors=SimpleNamespace(value=True)))
+        access = SimpleNamespace(authenticated=True, owner_id=1, edit=SimpleNamespace(authors=SimpleNamespace(value=True)))
         request = SimpleNamespace(url="http://local.test/")
         payload = api_association_control.ModAuthorUpsert(owner=transfer)
 
@@ -96,7 +96,7 @@ class AuthorConcurrencyMySQLTests(ConcurrentVoteMySQLTests):
         with (
             patch.object(account, "AsyncSessionLocal", sessions),
             patch.object(catalog, "AsyncSessionLocal", sessions),
-            patch.object(api_association_control.tools, "access_mods", AsyncMock()),
+            patch.object(api_association_control.tools, "access_mod_action", AsyncMock(return_value=access)),
             patch.object(api_association_control, "_ensure_mod_exists", AsyncMock()),
             patch.object(api_modpack.tools, "access_modpack_action", AsyncMock(return_value=access)),
         ):

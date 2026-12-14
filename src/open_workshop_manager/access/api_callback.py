@@ -5,10 +5,11 @@ from typing import Any
 
 from fastapi import APIRouter, Cookie, Header, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
-from open_workshop_manager import standarts, tools
+from open_workshop_manager import permissions, standarts, tools
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -30,6 +31,7 @@ class AccessModEntry(BaseModel):
     condition: int = 0
     owner: bool = False
     member: bool = False
+    game_permissions: str = ""
 
 
 class AccessModpackEntry(BaseModel):
@@ -61,43 +63,8 @@ class AccessCallbackContext(BaseModel):
     login_method: str | None = None
 
     admin: bool = False
-    write_comments: bool = False
-    set_reactions: bool = False
-    create_reactions: bool = False
     mute_until: datetime.datetime | None = None
-    mute_users: bool = False
-
-    publish_games: bool = False
-    change_self_games: bool = False
-    change_games: bool = False
-    change_authorship_games: bool = False
-    delete_games: bool = False
-
-    publish_mods: bool = False
-    change_authorship_mods: bool = False
-    change_self_mods: bool = False
-    change_mods: bool = False
-    delete_self_mods: bool = False
-    delete_mods: bool = False
-
-    publish_modpacks: bool = False
-    change_authorship_modpacks: bool = False
-    change_self_modpacks: bool = False
-    change_modpacks: bool = False
-    delete_self_modpacks: bool = False
-    delete_modpacks: bool = False
-
-    create_forums: bool = False
-    change_authorship_forums: bool = False
-    change_self_forums: bool = False
-    change_forums: bool = False
-    delete_self_forums: bool = False
-    delete_forums: bool = False
-
-    change_username: bool = False
-    change_about: bool = False
-    change_avatar: bool = False
-    vote_for_reputation: bool = False
+    permissions: str = ""
 
     last_username_reset: datetime.datetime | None = None
     last_password_reset: datetime.datetime | None = None
@@ -124,6 +91,7 @@ def _context_from_account(
     *,
     authenticated: bool,
     login_method: str | None = None,
+    permissions_value: str = "",
 ) -> AccessCallbackContext:
     if row is None:
         return AccessCallbackContext(
@@ -147,38 +115,8 @@ def _context_from_account(
         owner_id=row.id,
         login_method=login_method,
         admin=bool(row.admin),
-        write_comments=bool(row.write_comments),
-        set_reactions=bool(row.set_reactions),
-        create_reactions=bool(row.create_reactions),
         mute_until=row.mute_until,
-        mute_users=bool(row.mute_users),
-        publish_games=bool(row.publish_games),
-        change_self_games=bool(row.change_self_games),
-        change_games=bool(row.change_games),
-        change_authorship_games=bool(row.change_authorship_games),
-        delete_games=bool(row.delete_games),
-        publish_mods=bool(row.publish_mods),
-        change_authorship_mods=bool(row.change_authorship_mods),
-        change_self_mods=bool(row.change_self_mods),
-        change_mods=bool(row.change_mods),
-        delete_self_mods=bool(row.delete_self_mods),
-        delete_mods=bool(row.delete_mods),
-        publish_modpacks=bool(row.publish_modpacks),
-        change_authorship_modpacks=bool(row.change_authorship_modpacks),
-        change_self_modpacks=bool(row.change_self_modpacks),
-        change_modpacks=bool(row.change_modpacks),
-        delete_self_modpacks=bool(row.delete_self_modpacks),
-        delete_modpacks=bool(row.delete_modpacks),
-        create_forums=bool(row.create_forums),
-        change_authorship_forums=bool(row.change_authorship_forums),
-        change_self_forums=bool(row.change_self_forums),
-        change_forums=bool(row.change_forums),
-        delete_self_forums=bool(row.delete_self_forums),
-        delete_forums=bool(row.delete_forums),
-        change_username=bool(row.change_username),
-        change_about=bool(row.change_about),
-        change_avatar=bool(row.change_avatar),
-        vote_for_reputation=bool(row.vote_for_reputation),
+        permissions=permissions_value,
         last_username_reset=row.last_username_reset,
         last_password_reset=row.last_password_reset,
         password_change_available_at=password_change_available_at,
@@ -223,8 +161,12 @@ async def _load_mods(
         catalog.Mod.condition,
     )
     if owner_id > 0:
+        moderation_set = aliased(account.RightsSet)
         stmt = (
-            select(*columns, account.mod_and_author.c.owner)
+            select(*columns, account.mod_and_author.c.owner,
+                   account.game_mod_moderators.c.user_id.label("moderator_user_id"),
+                   account.game_mod_moderators.c.permissions_override.label("game_override"),
+                   moderation_set.permissions.label("game_base"))
             .select_from(catalog.Mod)
             .outerjoin(
                 account.mod_and_author,
@@ -233,6 +175,12 @@ async def _load_mods(
                     account.mod_and_author.c.user_id == owner_id,
                 ),
             )
+            .outerjoin(
+                account.game_mod_moderators,
+                and_(account.game_mod_moderators.c.game_id == catalog.Mod.game,
+                     account.game_mod_moderators.c.user_id == owner_id),
+            )
+            .outerjoin(moderation_set, moderation_set.id == account.game_mod_moderators.c.rights_set_id)
             .where(catalog.Mod.id.in_(unique_ids))
         )
     else:
@@ -247,6 +195,11 @@ async def _load_mods(
         if row is None:
             continue
         relation = getattr(row, "owner", None)
+        game_permissions = ""
+        if getattr(row, "moderator_user_id", None) is not None:
+            if row.game_base is None:
+                raise RuntimeError("The game moderation rights set is missing")
+            game_permissions = permissions.combine_rules(row.game_base, row.game_override)
         output.append(
             AccessModEntry(
                 mod_id=mod_id,
@@ -254,6 +207,7 @@ async def _load_mods(
                 condition=int(getattr(row, "condition", 0) or 0),
                 owner=bool(relation is True),
                 member=bool(relation is False),
+                game_permissions=game_permissions,
             )
         )
     return output
@@ -348,9 +302,13 @@ async def callback_context(
         account_row = None
         if access_token:
             now = datetime.datetime.now()
+            default_set_id = select(account.RightsSet.id).where(
+                account.RightsSet.default_marker == "default"
+            ).scalar_subquery()
             result = await session.execute(
-                select(account.Session, account.Account)
+                select(account.Session, account.Account, account.RightsSet)
                 .join(account.Account, account.Account.id == account.Session.owner_id)
+                .outerjoin(account.RightsSet, account.RightsSet.id == func.coalesce(account.Account.rights_set_id, default_set_id))
                 .where(
                     account.Session.access_token == account.hash_session_token(access_token),
                     account.Session.broken.is_(None),
@@ -362,12 +320,15 @@ async def callback_context(
             )
             row = result.first()
             if row is not None:
-                session_row, account_row = row
+                session_row, account_row, rights_set = row
+                if rights_set is None:
+                    raise RuntimeError("The configured rights set is missing")
                 session_owner_id = account_row.id
                 session_context = _context_from_account(
                     account_row,
                     authenticated=True,
                     login_method=session_row.login_method,
+                    permissions_value=permissions.combine_permissions(rights_set, account_row.permissions_override),
                 )
                 now = datetime.datetime.now()
                 if account.should_touch_session(session_row.last_request_date, now):

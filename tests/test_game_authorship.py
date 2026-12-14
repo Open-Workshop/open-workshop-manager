@@ -22,11 +22,12 @@ class GameAuthorshipTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
         async with self.engine.begin() as conn:
-            await conn.run_sync(lambda c: account.Base.metadata.create_all(c, tables=[account.Account.__table__, account.game_and_author]))
-            await conn.run_sync(lambda c: catalog.Base.metadata.create_all(c, tables=[catalog.Game.__table__]))
+            await conn.run_sync(lambda c: account.Base.metadata.create_all(c, tables=[account.RightsSet.__table__, account.Account.__table__, account.game_and_author, account.game_mod_moderators, account.mod_and_author]))
+            await conn.run_sync(lambda c: catalog.Base.metadata.create_all(c, tables=[catalog.Game.__table__, catalog.Mod.__table__]))
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions.begin() as session:
             session.add_all([
+                account.RightsSet(id=10, name="game_moderator", default_marker="game_moderator", permissions="mod:admin:game=1"),
                 account.Account(id=1, username="owner", registration_date=datetime.datetime.now()),
                 account.Account(id=2, username="author", registration_date=datetime.datetime.now()),
             ])
@@ -45,6 +46,18 @@ class GameAuthorshipTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as session:
             owner = await api_callback._load_games(session, 1, [game.id])
             self.assertTrue(owner[0].owner)
+            moderator = (await session.execute(select(account.game_mod_moderators).where(
+                account.game_mod_moderators.c.game_id == game.id, account.game_mod_moderators.c.user_id == 1
+            ))).one()
+            self.assertEqual(moderator.rights_set_id, 10)
+
+        # Revoking moderation does not revoke ownership and does not recreate
+        # the moderation assignment merely because the account is the owner.
+        with patch.object(catalog, "AsyncSessionLocal", self.sessions), patch.object(associations.tools, "access_admin", AsyncMock()):
+            await associations.delete_game_mod_moderator(self.request, game.id, 1)
+        async with self.sessions() as session:
+            self.assertIsNone((await session.execute(select(account.game_mod_moderators))).first())
+            self.assertTrue((await api_callback._load_games(session, 1, [game.id]))[0].owner)
 
         with patch.object(catalog, "AsyncSessionLocal", self.sessions), patch.object(associations.tools, "access_game_action", AsyncMock(return_value=self.access)):
             await associations.put_game_author(self.request, game.id, 2, associations.ModAuthorUpsert(owner=False))
@@ -66,3 +79,21 @@ class GameAuthorshipTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(catalog, "AsyncSessionLocal", self.sessions), patch.object(associations.tools, "access_game_action", AsyncMock(return_value=self.access)):
             with self.assertRaises(associations.standarts.ForbiddenError):
                 await associations.put_game_author(self.request, 1, 2, associations.ModAuthorUpsert(owner=True))
+
+    async def test_game_moderation_is_limited_to_assigned_game(self):
+        async with self.sessions.begin() as session:
+            session.add_all([
+                catalog.Game(id=1, name="One", type="game", mods_count=0, mods_downloads=0, source="local"),
+                catalog.Game(id=2, name="Two", type="game", mods_count=0, mods_downloads=0, source="local"),
+                catalog.Mod(id=11, name="Mod one", game=1, size=1, condition=0, public=2, source="local", downloads=0, adult=False),
+                catalog.Mod(id=12, name="Mod two", game=2, size=1, condition=0, public=2, source="local", downloads=0, adult=False),
+            ])
+            await session.execute(account.game_mod_moderators.insert().values(game_id=1, user_id=1, rights_set_id=10))
+        async with self.sessions() as session:
+            rows = {row.mod_id: row for row in await api_callback._load_mods(session, 1, [11, 12])}
+            self.assertEqual(rows[11].game_permissions, "mod:admin:game=1")
+            self.assertEqual(rows[12].game_permissions, "")
+        with patch.object(catalog, "AsyncSessionLocal", self.sessions), patch.object(associations.tools, "access_admin", AsyncMock()):
+            await associations.delete_game_mod_moderator(self.request, 1, 1)
+        async with self.sessions() as session:
+            self.assertEqual((await api_callback._load_mods(session, 1, [11]))[0].game_permissions, "")

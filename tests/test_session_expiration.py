@@ -18,9 +18,11 @@ class SessionExpirationTests(unittest.IsolatedAsyncioTestCase):
     async def test_expired_tokens_are_not_accepted_by_manager_and_callback(self):
         now = datetime.datetime.now()
         engine = create_engine("sqlite:///:memory:")
+        account.RightsSet.__table__.create(engine)
         account.Account.__table__.create(engine)
         account.Session.__table__.create(engine)
         with SyncSession(engine, expire_on_commit=False) as db:
+            db.add(account.RightsSet(name="standard", default_marker="default", permissions=""))
             db.add(account.Account(id=1, username="test", registration_date=now))
             db.add(
                 account.Session(

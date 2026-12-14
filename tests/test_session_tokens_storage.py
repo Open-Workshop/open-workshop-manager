@@ -124,9 +124,11 @@ class CookieScopeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_database_values_cannot_be_replayed_as_session_tokens(self):
         engine = create_engine("sqlite:///:memory:")
+        account.RightsSet.__table__.create(engine)
         account.Account.__table__.create(engine)
         account.Session.__table__.create(engine)
         with SyncSession(engine, expire_on_commit=False) as db:
+            db.add(account.RightsSet(name="standard", default_marker="default", permissions=""))
             db.add(
                 account.Account(
                     id=1, username="test", registration_date=datetime.datetime.now()

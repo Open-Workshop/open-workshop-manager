@@ -46,42 +46,8 @@ class AccessState(AccessModel):
     login_method: str | None = None
 
     admin: bool = False
-    write_comments: bool = False
-    set_reactions: bool = False
-    create_reactions: bool = False
     mute_until: datetime.datetime | None = None
-    mute_users: bool = False
-
-    publish_games: bool = False
-    change_self_games: bool = False
-    change_games: bool = False
-    change_authorship_games: bool = False
-    delete_games: bool = False
-    publish_mods: bool = False
-    change_authorship_mods: bool = False
-    change_self_mods: bool = False
-    change_mods: bool = False
-    delete_self_mods: bool = False
-    delete_mods: bool = False
-
-    publish_modpacks: bool = False
-    change_authorship_modpacks: bool = False
-    change_self_modpacks: bool = False
-    change_modpacks: bool = False
-    delete_self_modpacks: bool = False
-    delete_modpacks: bool = False
-
-    create_forums: bool = False
-    change_authorship_forums: bool = False
-    change_self_forums: bool = False
-    change_forums: bool = False
-    delete_self_forums: bool = False
-    delete_forums: bool = False
-
-    change_username: bool = False
-    change_about: bool = False
-    change_avatar: bool = False
-    vote_for_reputation: bool = False
+    permissions: str = ""
 
     last_username_reset: datetime.datetime | None = None
     last_password_reset: datetime.datetime | None = None

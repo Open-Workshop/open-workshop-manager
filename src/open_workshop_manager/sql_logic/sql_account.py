@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     String,
     Table,
+    Text,
     insert,
     and_,
     func,
@@ -51,6 +52,22 @@ class Base(DeclarativeBase):
 STANDART_STR_TIME = "%d.%m.%Y/%H:%M:%S"
 
 
+class RightsSet(Base):
+    __tablename__ = "rights_sets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    # NULL for ordinary sets; markers identify configured built-in sets.
+    default_marker: Mapped[str | None] = mapped_column(String(16), nullable=True, unique=True)
+    permissions: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class PermissionDefinition(Base):
+    __tablename__ = "permission_definitions"
+
+    code: Mapped[str] = mapped_column(String(128), primary_key=True)
+
+
 class Account(Base):  # Аккаунты юзеров
     __tablename__ = "accounts"
 
@@ -85,48 +102,12 @@ class Account(Base):  # Аккаунты юзеров
         Boolean, default=False
     )  # только админ может менять грейды у всех юзеров, а так же назначать новых админов и назначать права юзерам, дает доступ ко всем правам
 
-    write_comments: Mapped[bool] = mapped_column(Boolean, default=True)  # писать и редактировать
-    set_reactions: Mapped[bool] = mapped_column(Boolean, default=True)
-
-    create_reactions: Mapped[bool] = mapped_column(Boolean, default=False)
+    rights_set_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("rights_sets.id"), nullable=True)
+    permissions_override: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     mute_until: Mapped[datetime.datetime | None] = mapped_column(
         DateTime, nullable=True
     )  # временное ограничение на все права социальными действиями на сервисе, активен если время тут больше текущего
-    mute_users: Mapped[bool] = mapped_column(Boolean, default=False)  # право на мут пользователей
-
-    publish_games: Mapped[bool] = mapped_column(Boolean, default=False)
-    change_self_games: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_games: Mapped[bool] = mapped_column(Boolean, default=False)
-    change_authorship_games: Mapped[bool] = mapped_column(Boolean, default=False)
-    delete_games: Mapped[bool] = mapped_column(Boolean, default=False)
-
-    publish_mods: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_authorship_mods: Mapped[bool] = mapped_column(Boolean, default=False)
-    change_self_mods: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_mods: Mapped[bool] = mapped_column(Boolean, default=False)
-    delete_self_mods: Mapped[bool] = mapped_column(Boolean, default=True)
-    delete_mods: Mapped[bool] = mapped_column(Boolean, default=False)
-
-    publish_modpacks: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_authorship_modpacks: Mapped[bool] = mapped_column(Boolean, default=False)
-    change_self_modpacks: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_modpacks: Mapped[bool] = mapped_column(Boolean, default=False)
-    delete_self_modpacks: Mapped[bool] = mapped_column(Boolean, default=True)
-    delete_modpacks: Mapped[bool] = mapped_column(Boolean, default=False)
-
-    create_forums: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_authorship_forums: Mapped[bool] = mapped_column(Boolean, default=False)
-    change_self_forums: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_forums: Mapped[bool] = mapped_column(Boolean, default=False)
-    delete_self_forums: Mapped[bool] = mapped_column(Boolean, default=True)
-    delete_forums: Mapped[bool] = mapped_column(Boolean, default=False)
-
-    change_username: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_about: Mapped[bool] = mapped_column(Boolean, default=True)
-    change_avatar: Mapped[bool] = mapped_column(Boolean, default=True)
-
-    vote_for_reputation: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 Index("uq_accounts_username", Account.username, unique=True)
@@ -211,6 +192,17 @@ game_and_author = Table(
 )
 Index("ix_games_and_authors_user_game", game_and_author.c.user_id, game_and_author.c.game_id)
 Index("ix_games_and_authors_game_user", game_and_author.c.game_id, game_and_author.c.user_id, unique=True)
+
+game_mod_moderators = Table(
+    "game_mod_moderators",
+    Base.metadata,
+    Column("game_id", Integer, nullable=False),
+    Column("user_id", Integer, ForeignKey("accounts.id"), nullable=False),
+    Column("rights_set_id", Integer, ForeignKey("rights_sets.id"), nullable=False),
+    Column("permissions_override", Text, nullable=True),
+)
+Index("ix_game_mod_moderators_game_user", game_mod_moderators.c.game_id, game_mod_moderators.c.user_id, unique=True)
+Index("ix_game_mod_moderators_user_game", game_mod_moderators.c.user_id, game_mod_moderators.c.game_id)
 
 mod_and_author = Table(
     "mods_and_authors",
@@ -483,38 +475,7 @@ def _access_context_from_rows(
         owner_id=account_row.id,
         login_method=session_row.login_method,
         admin=bool(account_row.admin),
-        write_comments=bool(account_row.write_comments),
-        set_reactions=bool(account_row.set_reactions),
-        create_reactions=bool(account_row.create_reactions),
         mute_until=account_row.mute_until,
-        mute_users=bool(account_row.mute_users),
-        publish_games=bool(account_row.publish_games),
-        change_self_games=bool(account_row.change_self_games),
-        change_games=bool(account_row.change_games),
-        change_authorship_games=bool(account_row.change_authorship_games),
-        delete_games=bool(account_row.delete_games),
-        publish_mods=bool(account_row.publish_mods),
-        change_authorship_mods=bool(account_row.change_authorship_mods),
-        change_self_mods=bool(account_row.change_self_mods),
-        change_mods=bool(account_row.change_mods),
-        delete_self_mods=bool(account_row.delete_self_mods),
-        delete_mods=bool(account_row.delete_mods),
-        publish_modpacks=bool(account_row.publish_modpacks),
-        change_authorship_modpacks=bool(account_row.change_authorship_modpacks),
-        change_self_modpacks=bool(account_row.change_self_modpacks),
-        change_modpacks=bool(account_row.change_modpacks),
-        delete_self_modpacks=bool(account_row.delete_self_modpacks),
-        delete_modpacks=bool(account_row.delete_modpacks),
-        create_forums=bool(account_row.create_forums),
-        change_authorship_forums=bool(account_row.change_authorship_forums),
-        change_self_forums=bool(account_row.change_self_forums),
-        change_forums=bool(account_row.change_forums),
-        delete_self_forums=bool(account_row.delete_self_forums),
-        delete_forums=bool(account_row.delete_forums),
-        change_username=bool(account_row.change_username),
-        change_about=bool(account_row.change_about),
-        change_avatar=bool(account_row.change_avatar),
-        vote_for_reputation=bool(account_row.vote_for_reputation),
         last_username_reset=account_row.last_username_reset,
         last_password_reset=account_row.last_password_reset,
         password_change_available_at=password_change_available_at,
@@ -628,7 +589,10 @@ async def validate_username_schema(connection) -> None:
 
 
 async def init_models() -> None:
+    from open_workshop_manager.permissions import validate_configured_sets
+
     async with async_engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await validate_configured_sets(connection)
         await validate_username_schema(connection)
         await retire_legacy_session_tokens(connection)

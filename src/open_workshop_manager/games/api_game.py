@@ -9,7 +9,7 @@ from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
-from open_workshop_manager import standarts, tools
+from open_workshop_manager import permissions, standarts, tools
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
     ensure_non_empty_patch,
@@ -467,6 +467,10 @@ async def create_game(
         await session.flush()
         await session.execute(account.game_and_author.insert().values(
             game_id=game.id, user_id=access_result.owner_id, owner=True
+        ))
+        moderator_set = await permissions.configured_rights_set(session, "game_moderator")
+        await session.execute(account.game_mod_moderators.insert().values(
+            game_id=game.id, user_id=access_result.owner_id, rights_set_id=moderator_set.id
         ))
         await session.commit()
         response.headers["Location"] = f"/games/{game.id}"
