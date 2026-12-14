@@ -52,6 +52,11 @@ class AccessState(AccessModel):
     mute_until: datetime.datetime | None = None
     mute_users: bool = False
 
+    publish_games: bool = False
+    change_self_games: bool = False
+    change_games: bool = False
+    change_authorship_games: bool = False
+    delete_games: bool = False
     publish_mods: bool = False
     change_authorship_mods: bool = False
     change_self_mods: bool = False
@@ -149,6 +154,7 @@ class GameEditResponse(AccessModel):
     screenshots: BaseRight
     tags: BaseRight
     genres: BaseRight
+    authors: BaseRight
 
 
 class GameResponse(AccessState):

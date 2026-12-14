@@ -2487,6 +2487,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             include_enum("/games", "get"),
             {
+                "authors",
                 "short_description",
                 "description",
                 "dates",
@@ -2499,6 +2500,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             include_enum("/games/{game_id}", "get"),
             {
+                "authors",
                 "short_description",
                 "description",
                 "dates",

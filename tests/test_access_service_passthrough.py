@@ -387,6 +387,11 @@ class AccessServicePassThroughTests(unittest.TestCase):
                     "reason": "ok",
                     "reason_code": "allowed",
                 },
+                "authors": {
+                    "value": False,
+                    "reason": "no authors",
+                    "reason_code": "forbidden",
+                },
             },
             "delete": {
                 "value": False,
@@ -426,9 +431,9 @@ class AccessServicePassThroughTests(unittest.TestCase):
         with (
             patch.object(
                 access_client,
-                "resolve_game_add",
+                "resolve_tags",
                 AsyncMock(return_value=access_payload),
-            ) as resolve_game_add,
+            ) as resolve_tags,
             patch.object(
                 tools.account,
                 "check_access",
@@ -437,7 +442,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
         ):
             self.assertTrue(asyncio.run(tools.access_admin(request)))
 
-        resolve_game_add.assert_awaited_once_with(request=request)
+        resolve_tags.assert_awaited_once_with(request=request)
 
     def test_access_mods_uses_catalog_right_for_catalog_mode(self) -> None:
         request = types.SimpleNamespace(cookies={})

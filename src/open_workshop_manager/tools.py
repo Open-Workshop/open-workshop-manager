@@ -230,7 +230,8 @@ async def access_admin(request: Request) -> bool:
         standarts.UnauthorizedError: If the session is invalid.
         standarts.ForbiddenError: If the access service denies the legacy admin-only right.
     """
-    access_result = await access_game_add(request=request)
+    # Creating games can be delegated; the global tag registry remains admin-only.
+    access_result = await access_tags(request=request)
     require_access_right(request, access_result, access_result.add)
     return True
 

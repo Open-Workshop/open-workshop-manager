@@ -59,6 +59,7 @@ class GameRead(ReadModel):
     genres: list["GenreRead"] | None = None
     tags: list["TagRead"] | None = None
     resources: list["ResourceRead"] | None = None
+    authors: dict[int, dict[str, bool]] | None = None
 
     @field_validator("source_id", mode="before")
     @classmethod
@@ -643,6 +644,11 @@ class ProfileRightsRead(ReadModel):
     write_comments: bool
     set_reactions: bool
     create_reactions: bool
+    publish_games: bool
+    change_self_games: bool
+    change_games: bool
+    change_authorship_games: bool
+    delete_games: bool
     publish_mods: bool
     change_authorship_mods: bool
     change_self_mods: bool
@@ -740,6 +746,11 @@ class ProfileRightsPatch(ApiModel):
     write_comments: bool | None = None
     set_reactions: bool | None = None
     create_reactions: bool | None = None
+    publish_games: bool | None = None
+    change_self_games: bool | None = None
+    change_games: bool | None = None
+    change_authorship_games: bool | None = None
+    delete_games: bool | None = None
     publish_mods: bool | None = None
     change_authorship_mods: bool | None = None
     change_self_mods: bool | None = None

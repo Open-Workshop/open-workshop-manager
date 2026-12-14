@@ -15,6 +15,13 @@ from open_workshop_manager.sql_logic import sql_catalog as catalog
 router = APIRouter()
 
 
+class AccessGameEntry(BaseModel):
+    game_id: int
+    condition: int = 0
+    owner: bool = False
+    member: bool = False
+
+
 class AccessModEntry(BaseModel):
     model_config = ConfigDict(from_attributes=True, extra="ignore")
 
@@ -41,6 +48,7 @@ class AccessModpackEntry(BaseModel):
 class AccessCallbackRequest(BaseModel):
     model_config = ConfigDict(from_attributes=True, extra="ignore")
 
+    games_ids: list[int] = Field(default_factory=list)
     mods_ids: list[int] = Field(default_factory=list)
     modpacks_ids: list[int] = Field(default_factory=list)
 
@@ -58,6 +66,12 @@ class AccessCallbackContext(BaseModel):
     create_reactions: bool = False
     mute_until: datetime.datetime | None = None
     mute_users: bool = False
+
+    publish_games: bool = False
+    change_self_games: bool = False
+    change_games: bool = False
+    change_authorship_games: bool = False
+    delete_games: bool = False
 
     publish_mods: bool = False
     change_authorship_mods: bool = False
@@ -90,6 +104,7 @@ class AccessCallbackContext(BaseModel):
     password_change_available_at: datetime.datetime | None = None
     username_change_available_at: datetime.datetime | None = None
 
+    games: list[AccessGameEntry] | None = None
     mods: list[AccessModEntry] | None = None
     modpacks: list[AccessModpackEntry] | None = None
 
@@ -137,6 +152,11 @@ def _context_from_account(
         create_reactions=bool(row.create_reactions),
         mute_until=row.mute_until,
         mute_users=bool(row.mute_users),
+        publish_games=bool(row.publish_games),
+        change_self_games=bool(row.change_self_games),
+        change_games=bool(row.change_games),
+        change_authorship_games=bool(row.change_authorship_games),
+        delete_games=bool(row.delete_games),
         publish_mods=bool(row.publish_mods),
         change_authorship_mods=bool(row.change_authorship_mods),
         change_self_mods=bool(row.change_self_mods),
@@ -164,6 +184,25 @@ def _context_from_account(
         password_change_available_at=password_change_available_at,
         username_change_available_at=username_change_available_at,
     )
+
+
+async def _load_games(session: AsyncSession, owner_id: int, game_ids: list[int]) -> list[AccessGameEntry]:
+    ids = list(dict.fromkeys(int(game_id) for game_id in game_ids if int(game_id) > 0))
+    if not ids:
+        return []
+    stmt = (
+        select(catalog.Game.id, catalog.Game.condition, account.game_and_author.c.owner)
+        .select_from(catalog.Game)
+        .outerjoin(
+            account.game_and_author,
+            and_(account.game_and_author.c.game_id == catalog.Game.id,
+                 account.game_and_author.c.user_id == owner_id),
+        )
+        .where(catalog.Game.id.in_(ids))
+    )
+    rows = (await session.execute(stmt)).all()
+    return [AccessGameEntry(game_id=row.id, condition=row.condition or 0,
+                            owner=row.owner is True, member=row.owner is False) for row in rows]
 
 
 async def _load_mods(
@@ -295,9 +334,10 @@ async def callback_context(
     ):
         raise standarts.ForbiddenError(instance=str(request.url))
 
+    games_ids = list(payload.games_ids) if payload is not None else []
     mods_ids = list(payload.mods_ids) if payload is not None else []
     modpacks_ids = list(payload.modpacks_ids) if payload is not None else []
-    if not access_token and not mods_ids and not modpacks_ids:
+    if not access_token and not games_ids and not mods_ids and not modpacks_ids:
         return AccessCallbackContext(authenticated=False, owner_id=-1)
 
     session_context = AccessCallbackContext(authenticated=False)
@@ -337,6 +377,7 @@ async def callback_context(
         if account_row is None and session_owner_id < 0:
             session_context = AccessCallbackContext(authenticated=False, owner_id=-1)
 
+        session_context.games = await _load_games(session, session_owner_id, games_ids) if games_ids else None
         session_context.mods = (
             await _load_mods(session, session_owner_id, mods_ids) if mods_ids else None
         )

@@ -13,6 +13,73 @@ from open_workshop_manager.sql_logic import sql_catalog as catalog
 router = APIRouter()
 
 
+@router.put(
+    "/games/{game_id}/authors/{author_id}",
+    tags=["Association", "Game", "Author"],
+    summary="Set game author or transfer ownership",
+    description="Add an author or transfer ownership. The game owner or an account with authorship management permission can perform this operation.",
+    status_code=204,
+)
+async def put_game_author(request: Request, game_id: int, author_id: int, payload: ModAuthorUpsert):
+    access = await tools.access_game_action(request=request, game_id=game_id)
+    tools.require_access_right(request, access, access.edit.authors)
+    async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+
+        await require_active_game(session, game_id, request)
+        if await session.get(account.Account, author_id) is None:
+            raise standarts.NotFoundError(detail="User not found", instance=str(request.url))
+        relation = await session.scalar(select(account.game_and_author.c.owner).where(
+            account.game_and_author.c.game_id == game_id,
+            account.game_and_author.c.user_id == author_id,
+        ))
+        if relation is True and not payload.owner:
+            raise standarts.ConflictError(detail="Transfer ownership before removing the owner role.", code="GAME_OWNER_REQUIRED", instance=str(request.url))
+        if payload.owner:
+            await session.execute(update(account.game_and_author).where(
+                account.game_and_author.c.game_id == game_id,
+                account.game_and_author.c.user_id != author_id,
+            ).values(owner=False))
+        if relation is None:
+            await session.execute(insert(account.game_and_author).values(game_id=game_id, user_id=author_id, owner=payload.owner))
+        else:
+            await session.execute(update(account.game_and_author).where(
+                account.game_and_author.c.game_id == game_id,
+                account.game_and_author.c.user_id == author_id,
+            ).values(owner=payload.owner))
+        await session.commit()
+    return Response(status_code=204)
+
+
+@router.delete(
+    "/games/{game_id}/authors/{author_id}",
+    tags=["Association", "Game", "Author"],
+    summary="Remove game author",
+    description="Remove an author. Transfer ownership first if this account is the game owner.",
+    status_code=204,
+)
+async def delete_game_author(request: Request, game_id: int, author_id: int):
+    access = await tools.access_game_action(request=request, game_id=game_id)
+    tools.require_access_right(request, access, access.edit.authors)
+    async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+
+        await require_active_game(session, game_id, request)
+        relation = await session.scalar(select(account.game_and_author.c.owner).where(
+            account.game_and_author.c.game_id == game_id,
+            account.game_and_author.c.user_id == author_id,
+        ))
+        if relation is True:
+            raise standarts.ConflictError(detail="Transfer ownership before removing the owner.", code="GAME_OWNER_REQUIRED", instance=str(request.url))
+        if relation is not None:
+            await session.execute(delete(account.game_and_author).where(
+                account.game_and_author.c.game_id == game_id,
+                account.game_and_author.c.user_id == author_id,
+            ))
+            await session.commit()
+    return Response(status_code=204)
+
+
 def _raise_not_found(request: Request, code: str, detail: str) -> None:
     raise standarts.StandardAPIError(
         status_code=404,

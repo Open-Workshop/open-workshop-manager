@@ -95,6 +95,12 @@ class Account(Base):  # Аккаунты юзеров
     )  # временное ограничение на все права социальными действиями на сервисе, активен если время тут больше текущего
     mute_users: Mapped[bool] = mapped_column(Boolean, default=False)  # право на мут пользователей
 
+    publish_games: Mapped[bool] = mapped_column(Boolean, default=False)
+    change_self_games: Mapped[bool] = mapped_column(Boolean, default=True)
+    change_games: Mapped[bool] = mapped_column(Boolean, default=False)
+    change_authorship_games: Mapped[bool] = mapped_column(Boolean, default=False)
+    delete_games: Mapped[bool] = mapped_column(Boolean, default=False)
+
     publish_mods: Mapped[bool] = mapped_column(Boolean, default=True)
     change_authorship_mods: Mapped[bool] = mapped_column(Boolean, default=False)
     change_self_mods: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -195,6 +201,16 @@ black_list = Table(
     Column("blocked_id", Integer, ForeignKey("accounts.id")),
     Column("when", DateTime),
 )
+
+game_and_author = Table(
+    "games_and_authors",
+    Base.metadata,
+    Column("game_id", Integer, nullable=False),
+    Column("user_id", Integer, ForeignKey("accounts.id"), nullable=False),
+    Column("owner", Boolean, nullable=False),
+)
+Index("ix_games_and_authors_user_game", game_and_author.c.user_id, game_and_author.c.game_id)
+Index("ix_games_and_authors_game_user", game_and_author.c.game_id, game_and_author.c.user_id, unique=True)
 
 mod_and_author = Table(
     "mods_and_authors",
@@ -472,6 +488,11 @@ def _access_context_from_rows(
         create_reactions=bool(account_row.create_reactions),
         mute_until=account_row.mute_until,
         mute_users=bool(account_row.mute_users),
+        publish_games=bool(account_row.publish_games),
+        change_self_games=bool(account_row.change_self_games),
+        change_games=bool(account_row.change_games),
+        change_authorship_games=bool(account_row.change_authorship_games),
+        delete_games=bool(account_row.delete_games),
         publish_mods=bool(account_row.publish_mods),
         change_authorship_mods=bool(account_row.change_authorship_mods),
         change_self_mods=bool(account_row.change_self_mods),

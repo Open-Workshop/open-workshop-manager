@@ -33,6 +33,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "aiosqlite",
     "black",
     "flake8",
     "isort",

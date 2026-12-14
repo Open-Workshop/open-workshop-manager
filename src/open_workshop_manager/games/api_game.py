@@ -27,10 +27,11 @@ from open_workshop_manager.api_models import (
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.tag_serialization import serialize_tag
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+from open_workshop_manager.sql_logic import sql_account as account
 
 router = APIRouter()
 
-GameIncludeField = Literal["short_description", "description", "dates", "statistics", "genres", "tags", "resources"]
+GameIncludeField = Literal["short_description", "description", "dates", "statistics", "genres", "tags", "resources", "authors"]
 
 GAME_BAD_REQUEST_RESPONSE = standarts.response_spec(
     standarts.build_problem(
@@ -62,6 +63,11 @@ GAME_CONFLICT_RESPONSE = standarts.response_spec(
     "Game source already exists.",
 )
 
+GAME_FORBIDDEN_RESPONSE = standarts.response_spec(
+    standarts.build_problem(403, title="Forbidden", detail="The account cannot perform this action on the game.", code="FORBIDDEN"),
+    "The account lacks the required game permission.",
+)
+
 GAME_INCLUDE_FIELDS = {
     "short_description",
     "description",
@@ -70,6 +76,7 @@ GAME_INCLUDE_FIELDS = {
     "genres",
     "tags",
     "resources",
+    "authors",
 }
 
 
@@ -149,6 +156,15 @@ async def _load_game_includes_batch(session, rows, include: set[str]):
     ids = list(data)
     if not ids:
         return data
+    if "authors" in include:
+        for game_id in ids:
+            data[game_id]["authors"] = []
+        results = (await session.execute(
+            select(account.game_and_author.c.game_id, account.game_and_author.c.user_id, account.game_and_author.c.owner)
+            .where(account.game_and_author.c.game_id.in_(ids))
+        )).all()
+        for game_id, user_id, owner in results:
+            data[int(game_id)]["authors"].append((user_id, owner))
     if "genres" in include:
         for game_id in ids:
             data[game_id]["genres"] = []
@@ -204,6 +220,13 @@ async def _serialize_game_with_includes(
         payload.pop("description", None)
     if "dates" not in include:
         payload.pop("created_at", None)
+
+    if "authors" in include:
+        authors = preloaded["authors"] if preloaded is not None else (await session.execute(
+            select(account.game_and_author.c.user_id, account.game_and_author.c.owner)
+            .where(account.game_and_author.c.game_id == row.id)
+        )).all()
+        payload["authors"] = {int(user_id): {"owner": bool(owner)} for user_id, owner in authors}
 
     if "genres" in include:
         genres = preloaded["genres"] if preloaded is not None else (
@@ -372,7 +395,8 @@ async def list_games(
         "- `statistics`\n"
         "- `genres`\n"
         "- `tags` (including grouped tags)\n"
-        "- `resources`"
+        "- `resources`\n"
+        "- `authors`"
     ),
     status_code=200,
     response_model=GameRead,
@@ -410,12 +434,12 @@ async def get_game(
     "/games",
     tags=["Game"],
     summary="Create game",
-    description="Creates a new game record. Admin privileges are required.",
+    description="Creates a game and assigns its creator as owner.",
     status_code=201,
     response_model=GameRead,
     response_model_exclude_none=True,
     response_description="Created game resource.",
-    responses={403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC},
+    responses={403: GAME_FORBIDDEN_RESPONSE},
 )
 async def create_game(
     response: Response,
@@ -424,6 +448,8 @@ async def create_game(
 ) -> GameRead:
     access_result = await tools.access_game_add(request=request)
     tools.require_access_right(request, access_result, access_result.add)
+    if not access_result.authenticated or access_result.owner_id <= 0:
+        raise standarts.ForbiddenError(instance=str(request.url))
 
     async with catalog.AsyncSessionLocal() as session:
         game = catalog.Game(
@@ -439,6 +465,9 @@ async def create_game(
         )
         session.add(game)
         await session.flush()
+        await session.execute(account.game_and_author.insert().values(
+            game_id=game.id, user_id=access_result.owner_id, owner=True
+        ))
         await session.commit()
         response.headers["Location"] = f"/games/{game.id}"
         return GameRead.model_validate(_serialize_game_base(game))
@@ -451,14 +480,14 @@ async def create_game(
     description=(
         "Updates a game record.\n\n"
         "The `source` and `source_id` pair must remain unique across games. "
-        "Admin privileges are required."
+        "The relevant game editing permission is required."
     ),
     status_code=200,
     response_model=GameRead,
     response_model_exclude_none=True,
     response_description="Updated game resource.",
     responses={
-        403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
+        403: GAME_FORBIDDEN_RESPONSE,
         404: GAME_NOT_FOUND_RESPONSE,
         409: GAME_CONFLICT_RESPONSE,
     },
@@ -545,7 +574,7 @@ async def patch_game(
     description="Starts deletion of an empty game. Its condition remains 1 until resource cleanup succeeds.",
     status_code=202,
     responses={
-        403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
+        403: GAME_FORBIDDEN_RESPONSE,
         404: GAME_NOT_FOUND_RESPONSE,
         409: standarts.response_spec(
             standarts.build_problem(

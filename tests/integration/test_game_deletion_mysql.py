@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from open_workshop_manager.games import api_game, deletion
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+from open_workshop_manager.sql_logic import sql_account as account
 from scripts.ensure_game_deletion_state import check_and_install
 
 MYSQL_URL = os.environ.get("OW_SESSION_TEST_MYSQL_URL")
@@ -28,6 +29,7 @@ class GameDeletionTests(unittest.IsolatedAsyncioTestCase):
             if await conn.run_sync(lambda c: inspect(c).get_table_names()):
                 self.fail("test database must be empty")
             await conn.run_sync(catalog.Base.metadata.create_all)
+            await conn.run_sync(account.Base.metadata.create_all)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions.begin() as session:
             session.add(catalog.Game(id=1, name="Game", type="game", mods_count=0, mods_downloads=0, source="local"))
@@ -39,6 +41,7 @@ class GameDeletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         async with self.engine.begin() as conn:
+            await conn.run_sync(account.Base.metadata.drop_all)
             await conn.run_sync(catalog.Base.metadata.drop_all)
         await self.engine.dispose()
 
