@@ -152,9 +152,10 @@ def read_command():
     if len(words) != 4:
         raise ValueError('invalid deployment command')
     action, service, runid, commit = words
+    commit_pattern = r'[0-9a-f]{64}' if service == 'botfilter' else r'[0-9a-f]{40}'
     if (action not in {'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service not in ALLOWED[role]
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
-            or not re.fullmatch(r'[0-9a-f]{40}', commit)):
+            or not re.fullmatch(commit_pattern, commit)):
         raise ValueError('invalid deployment parameters')
     return role, action, service, runid, commit
 
@@ -227,6 +228,10 @@ def stage(role, service, runid, commit):
             run(installer, '-m', 'pip', '--python', str(venv), 'install',
                 '--no-index', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),
                 '-r', str(directory / 'requirements.lock'))
+            imports = {'manager': 'import aiohttp, aiomysql, granian, pydantic_core',
+                       'access': 'import granian, httpx, pydantic_core',
+                       'website': 'import MySQLdb, aiohttp, flask'}
+            run(str(venv / 'bin/python'), '-c', imports[service])
             shutil.rmtree(directory / 'wheels')
         (directory / 'STAGED').write_text(commit + '\n')
         print(f'staged {service} {commit} ({role})', flush=True)

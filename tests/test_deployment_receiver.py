@@ -21,9 +21,11 @@ def test_only_known_components_and_immutable_identifiers_are_accepted(monkeypatc
     monkeypatch.setattr(receiver.sys, 'argv', ['receive.py', 'base'])
     monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage manager 123-1 ' + 'a' * 40)
     assert receiver.read_command()[1:4] == ('stage', 'manager', '123-1')
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage botfilter 123-1 ' + 'b' * 64)
+    assert receiver.read_command()[1:4] == ('stage', 'botfilter', '123-1')
     for command in ('stage storage 123-1 ' + 'a' * 40,
                     'stage manager ../123 ' + 'a' * 40,
-                    'stage manager 123-1 main', 'sh -c id'):
+                    'stage manager 123-1 main', 'stage botfilter 123-1 ' + 'a' * 40, 'sh -c id'):
         monkeypatch.setenv('SSH_ORIGINAL_COMMAND', command)
         with pytest.raises(ValueError):
             receiver.read_command()

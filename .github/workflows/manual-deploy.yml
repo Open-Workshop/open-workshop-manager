@@ -54,6 +54,7 @@ jobs:
           persist-credentials: false
           path: control
       - name: Check out the selected service's main branch
+        if: inputs.component != 'botfilter'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.component == 'botfilter' && 'Open-Workshop/botfilter' || format('Open-Workshop/open-workshop-{0}', inputs.component) }}
@@ -61,6 +62,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
+      - name: Clone the SHA-256 Botfilter repository
+        if: inputs.component == 'botfilter'
+        run: git clone --single-branch --branch main https://github.com/Open-Workshop/botfilter.git source
       - name: Record revision
         id: revision
         working-directory: source

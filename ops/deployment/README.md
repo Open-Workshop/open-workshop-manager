@@ -9,8 +9,8 @@ Actions tab. Select `main`, the service, and one of these modes:
   then delete the staged release without restarting anything.
 - `deploy`: stage, activate, health-check, and roll back on a failed health check.
 
-Access is staged and activated on both Base and Storage. Storage deploys its
-Loader and Distributor together. Scrapers are not part of this workflow. The
+Access and Botfilter are staged and activated on both Base and Storage. Storage
+deploys its Loader and Distributor together. Scrapers are not part of this workflow. The
 workflow refuses non-`main` runs, actors without maintain/admin permission,
 and deployments whose source `main` moved after the build. The `production`
 environment must remain restricted to `main`; its SSH secrets must never be
@@ -35,3 +35,12 @@ pip-enabled venv matching the server's Python version and must be retained.
 cleanup preserves the current and immediately previous release. Deployment
 failures, including a failed rollback on the second Access host, must be
 investigated from the workflow log before retrying.
+
+Botfilter is built against the Nginx version and source checksum in
+`nginx-source.env`. Each host refuses a different installed Nginx version and
+tests the candidate module and managed assets with `nginx -t` before activation.
+The production TOML, GeoIP databases and signing keys stay on the servers.
+Managed policy, templates and script are updated from the Botfilter repository;
+if one of those files has been changed directly on a server, staging stops so
+the change is not overwritten. Activation tests Nginx again, reloads it and
+restores the previous files if the check fails.
