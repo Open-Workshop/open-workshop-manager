@@ -281,6 +281,38 @@ def test_botfilter_rollback_refuses_to_overwrite_a_later_manual_change(tmp_path,
     assert target.read_text() == 'manually changed'
 
 
+def test_botfilter_activation_and_rollback_preserve_managed_assets(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    monkeypatch.setattr(receiver, 'STATE', tmp_path / 'state')
+    managed = tmp_path / 'state' / 'botfilter-managed.json'
+    monkeypatch.setattr(receiver, 'BOTFILTER_MANAGED', managed)
+    release = tmp_path / 'releases' / 'botfilter' / '123-1'
+    (release / 'bin').mkdir(parents=True)
+    (release / 'files').mkdir()
+    targets = {}
+    for name in ('module', 'challenge.html', 'challenge.js', 'denied.html', 'policy.lua'):
+        target = tmp_path / ('target-' + name)
+        target.write_text('old-' + name)
+        candidate = release / ('bin/module.so' if name == 'module' else f'files/{name}')
+        candidate.write_text('new-' + name)
+        targets[name] = target
+    old = receiver.botfilter_fingerprints(targets)
+    managed.parent.mkdir()
+    managed.write_text(json.dumps(old))
+    (release / 'baseline.json').write_text(json.dumps(old))
+    monkeypatch.setattr(receiver, 'botfilter_targets', lambda: targets)
+    monkeypatch.setattr(receiver, 'atomic_copy', lambda source, target: target.write_bytes(source.read_bytes()))
+    restarts = []
+    monkeypatch.setattr(receiver, 'restart_nginx', lambda: restarts.append(True))
+    commit = 'a' * 64
+    receiver.activate_botfilter('storage', '123-1', commit, release)
+    assert receiver.botfilter_fingerprints(targets) != old
+    receiver.rollback('storage', 'botfilter', '123-1', commit)
+    assert receiver.botfilter_fingerprints(targets) == old
+    assert json.loads(managed.read_text()) == old
+    assert len(restarts) == 2
+
+
 def test_botfilter_restart_loads_new_module_after_config_check(monkeypatch):
     commands = []
     monkeypatch.setattr(receiver, 'run', lambda *args: commands.append(args))
