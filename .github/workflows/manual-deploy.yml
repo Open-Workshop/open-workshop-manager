@@ -99,11 +99,15 @@ jobs:
           python -m pip install --upgrade pip wheel
           python -m pip wheel --wheel-dir payload-base/wheels -r source/requirements.lock
           python -m pip install --no-index --find-links payload-base/wheels -r source/requirements.lock
-          python -m pip install pytest pytest-asyncio aiosqlite
+          python -m pip install pytest pytest-asyncio pytest-timeout aiosqlite
           cd source
           if [ -f ow_config_sample.py ]; then cp ow_config_sample.py ow_config.py; fi
           export GAME_DELETION_RETRY_SECONDS=5
-          PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
+          if [ "$COMPONENT" = manager ]; then
+            PYTHONPATH="$PWD/src:$PWD" python -c 'import aiomysql, pytest; raise SystemExit(pytest.main(["-q", "--timeout=90", "tests"]))'
+          else
+            PYTHONPATH="$PWD/src:$PWD" python -m pytest -q --timeout=90 tests
+          fi
           if [ "$COMPONENT" = website ]; then node --test tests/js/*.test.js; fi
       - name: Set up Python 3.14 for Storage Access
         if: inputs.component == 'access'
@@ -129,6 +133,10 @@ jobs:
       - name: Check and build Storage
         if: inputs.component == 'storage'
         working-directory: source
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y p7zip-full
@@ -138,6 +146,7 @@ jobs:
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo test --locked --all-features
           cargo check --locked --all-targets
+          rm -rf target/debug
           cargo build --release --locked --features dedup-storage --bin loader --bin distributor
       - name: Package immutable releases
         env:

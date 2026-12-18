@@ -14,6 +14,7 @@ import urllib.request
 
 ROOT = pathlib.Path('/opt/ow-ci')
 STATE = pathlib.Path('/var/lib/ow-ci')
+RETENTION_FILE = pathlib.Path('/etc/ow-ci/retention-hours')
 SERVICES = {
     'manager': ('open-workshop-manager', '/var/www/open-workshop-manager', 7776),
     'website': ('open-workshop-website', '/var/www/open-workshop-website', 6660),
@@ -87,6 +88,10 @@ def stage(role, service, runid, commit):
                 if not binary.is_file():
                     raise ValueError(f'missing {name}')
                 binary.chmod(0o755)
+                result = subprocess.run(['ldd', str(binary)], text=True,
+                                        capture_output=True, check=True)
+                if 'not found' in result.stdout:
+                    raise RuntimeError(f'{name} has missing runtime libraries')
         else:
             if role == 'base':
                 interpreter = '/opt/ow-python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12'
@@ -101,6 +106,7 @@ def stage(role, service, runid, commit):
             run(installer, '-m', 'pip', '--python', str(venv), 'install',
                 '--no-index', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),
                 '-r', str(directory / 'requirements.lock'))
+            shutil.rmtree(directory / 'wheels')
         (directory / 'STAGED').write_text(commit + '\n')
         print(f'staged {service} {commit} ({role})', flush=True)
     except BaseException:
@@ -134,6 +140,30 @@ def save_state(service, runid, values):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.write_text(json.dumps(values))
     path.chmod(0o600)
+
+
+def prune_old_releases(service, runid, previous):
+    hours = int(RETENTION_FILE.read_text().strip())
+    if hours <= 0:
+        raise ValueError('release retention must be positive')
+    root = ROOT / 'releases' / service
+    entries = sorted((p for p in root.iterdir() if p.is_dir() and not p.is_symlink()
+                      and re.fullmatch(r'[0-9]+-[0-9]+', p.name)),
+                     key=lambda p: p.stat().st_mtime, reverse=True)
+    def strings(value):
+        if isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, str):
+            yield value
+
+    references = tuple(strings(previous))
+    for candidate in entries[2:]:
+        if (candidate.name == runid or any(str(candidate) in ref for ref in references)
+                or time.time() - candidate.stat().st_mtime < hours * 3600):
+            continue
+        shutil.rmtree(candidate)
+        (STATE / f'{service}-{candidate.name}.json').unlink(missing_ok=True)
 
 
 def rollback(role, service, runid, commit):
@@ -197,8 +227,9 @@ def activate(role, service, runid, commit):
         if service == 'manager' and git(repo, 'diff', '--name-only', old_commit, commit,
                                          '--', 'migration_scripts', 'db', capture=True).strip():
             raise RuntimeError('database migration files changed; review and apply the migration first')
-        save_state(service, runid, {'role': role, 'commit': commit,
-                                    'old_commit': old_commit, 'old_venv': old_venv})
+        previous = {'role': role, 'commit': commit, 'old_commit': old_commit,
+                    'old_venv': old_venv}
+        save_state(service, runid, previous)
         try:
             run('systemctl', 'stop', unit)
             git(repo, 'merge', '--ff-only', commit)
@@ -224,7 +255,8 @@ def activate(role, service, runid, commit):
         for unit in units:
             dropin = pathlib.Path('/etc/systemd/system') / f'{unit}.service.d' / 'zzzzzzzzzz-ow-ci.conf'
             previous[unit] = dropin.read_text() if dropin.exists() else None
-        save_state(service, runid, {'role': role, 'commit': commit, 'dropins': previous})
+        previous = {'role': role, 'commit': commit, 'dropins': previous}
+        save_state(service, runid, previous)
         try:
             for unit, contents in units.items():
                 dropin = pathlib.Path('/etc/systemd/system') / f'{unit}.service.d' / 'zzzzzzzzzz-ow-ci.conf'
@@ -239,6 +271,11 @@ def activate(role, service, runid, commit):
         except BaseException:
             rollback(role, service, runid, commit)
             raise
+    (release / 'source.bundle').unlink(missing_ok=True)
+    try:
+        prune_old_releases(service, runid, previous)
+    except Exception as error:
+        print(f'warning: could not prune old CI releases: {error}', file=sys.stderr)
     print(f'activated {service} {commit} ({role})', flush=True)
 
 
