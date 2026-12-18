@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.mode == 'check' && format('ow-check-{0}', github.run_id) || 'open-workshop-production-release' }}
+  group: ${{ (inputs.mode == 'check' || inputs.mode == 'probe') && format('ow-nonmutating-{0}', github.run_id) || 'open-workshop-production-release' }}
   cancel-in-progress: false
 
 jobs:
@@ -246,71 +246,158 @@ jobs:
   stage_storage:
     needs: [authorize, build]
     if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: storage
-      phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit || 'none' }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-storage-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-release-${{ inputs.component }}
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: storage
+          phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   stage_base:
     needs: [authorize, build, stage_storage]
-    if: always() && inputs.mode != 'check' && inputs.component != 'storage' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: base
-      phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit || 'none' }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && inputs.component != 'storage' && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-base-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-release-${{ inputs.component }}
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: base
+          phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   activate_storage:
     needs: [build, stage_storage, stage_base]
     if: always() && inputs.mode == 'deploy' && needs.stage_storage.result == 'success' && (inputs.component == 'storage' || needs.stage_base.result == 'success')
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: storage
-      phase: activate
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-storage-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: storage
+          phase: activate
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   activate_base:
     needs: [build, stage_base, activate_storage]
     if: always() && inputs.mode == 'deploy' && needs.stage_base.result == 'success' && (inputs.component == 'manager' || inputs.component == 'website' || needs.activate_storage.result == 'success')
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: base
-      phase: activate
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-base-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: base
+          phase: activate
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   cleanup_storage:
     needs: [build, stage_storage, stage_base, activate_storage, activate_base]
     if: always() && inputs.mode == 'deploy' && needs.stage_storage.result == 'success' && ((inputs.component != 'storage' && needs.stage_base.result != 'success') || needs.activate_storage.result != 'success' || (inputs.component != 'storage' && needs.activate_storage.result == 'success' && needs.activate_base.result != 'success'))
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: storage
-      phase: ${{ needs.activate_storage.result == 'success' && 'rollback' || 'discard' }}
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-storage-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: storage
+          phase: ${{ needs.activate_storage.result == 'success' && 'rollback' || 'discard' }}
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   cleanup_base:
     needs: [build, stage_base, activate_base]
     if: always() && inputs.mode == 'deploy' && needs.stage_base.result == 'success' && needs.activate_base.result != 'success'
-    uses: ./.github/workflows/deploy-host.yml
-    with:
-      component: ${{ inputs.component }}
-      role: base
-      phase: discard
-      mode: ${{ inputs.mode }}
-      commit: ${{ needs.build.outputs.commit }}
-      migrations_prepared: ${{ inputs.migrations_prepared }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-base-{0}', inputs.component) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: ./control/ops/deployment/host-action
+        with:
+          component: ${{ inputs.component }}
+          role: base
+          phase: discard
+          mode: ${{ inputs.mode }}
+          commit: ${{ needs.build.outputs.commit || 'none' }}
+          migrations_prepared: ${{ inputs.migrations_prepared }}
+        env:
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
+
