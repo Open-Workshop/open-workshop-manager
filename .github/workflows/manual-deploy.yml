@@ -7,7 +7,7 @@ on:
         description: Service to build and deploy
         required: true
         type: choice
-        options: [manager, access, website, storage]
+        options: [manager, access, website, storage, botfilter]
       mode:
         description: Check, probe SSH, stage without activation, or deploy
         required: true
@@ -48,10 +48,15 @@ jobs:
     outputs:
       commit: ${{ steps.revision.outputs.commit }}
     steps:
+      - name: Check out release configuration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
       - name: Check out the selected service's main branch
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: Open-Workshop/open-workshop-${{ inputs.component }}
+          repository: ${{ inputs.component == 'botfilter' && 'Open-Workshop/botfilter' || format('Open-Workshop/open-workshop-{0}', inputs.component) }}
           ref: main
           fetch-depth: 0
           persist-credentials: false
@@ -91,7 +96,7 @@ jobs:
             echo 'OW_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4222'
           } >> "$GITHUB_ENV"
       - name: Build wheels and test Python service
-        if: inputs.component != 'storage'
+        if: inputs.component != 'storage' && inputs.component != 'botfilter'
         env:
           COMPONENT: ${{ inputs.component }}
         run: |
@@ -127,7 +132,7 @@ jobs:
           cd source
           PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
       - name: Set up Rust
-        if: inputs.component == 'storage'
+        if: inputs.component == 'storage' || inputs.component == 'botfilter'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
@@ -149,6 +154,37 @@ jobs:
           cargo check --locked --all-targets
           rm -rf target/debug
           cargo build --release --locked --features dedup-storage --bin loader --bin distributor
+      - name: Check and build Botfilter against production Nginx
+        if: inputs.component == 'botfilter'
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+        run: |
+          set -euo pipefail
+          source control/ops/deployment/nginx-source.env
+          sudo apt-get update && sudo apt-get install -y build-essential libclang-dev libpcre2-dev libssl-dev zlib1g-dev
+          curl --fail --location --retry 3 "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz" -o nginx.tar.gz
+          echo "$NGINX_SHA256  nginx.tar.gz" | sha256sum -c -
+          mkdir nginx-source
+          tar -xzf nginx.tar.gz --strip-components=1 -C nginx-source
+          export NGINX_SOURCE_DIR="$PWD/nginx-source" NGINX_BUILD_DIR="$PWD/nginx-source/objs"
+          (cd nginx-source && ./configure --with-compat --with-threads --with-file-aio --with-http_ssl_module --with-http_v2_module --with-http_v3_module --with-http_realip_module --with-stream --with-stream_realip_module --with-stream_ssl_module && make -j2)
+          cd source
+          npm ci --prefix web
+          npm run build --prefix web
+          git diff --exit-code -- assets/challenge.js
+          cargo fmt --all -- --check
+          cargo test --locked --all-targets
+          cargo test --locked --test altcha_browser -- --ignored
+          python -m unittest discover -s tests -p test_funnel_report.py
+          cargo build --locked --example test_ticket_points
+          cargo build --release --locked --features nginx-module
+          export BOTFILTER_NGINX="$NGINX_BUILD_DIR/nginx" BOTFILTER_MODULE="$PWD/target/release/libbotfilter.so" BOTFILTER_TEST_HELPER="$PWD/target/debug/examples/test_ticket_points"
+          BOTFILTER_TEST_MASTER=1 python tests/nginx_smoke.py
+          python tests/nginx_observe.py
+          python tests/nginx_cross_server.py
+          python tests/nginx_funnel.py
       - name: Package immutable releases
         env:
           COMPONENT: ${{ inputs.component }}
@@ -159,7 +195,17 @@ jobs:
             role="$1"; dir="payload-$role"
             mkdir -p "$dir"
             printf '{"component":"%s","commit":"%s","role":"%s"}\n' "$COMPONENT" "$COMMIT" "$role" > "$dir/manifest.json"
-            if [ "$COMPONENT" = storage ]; then
+            if [ "$COMPONENT" = botfilter ]; then
+              source control/ops/deployment/nginx-source.env
+              printf '{"component":"%s","commit":"%s","role":"%s","nginx_version":"%s"}\n' "$COMPONENT" "$COMMIT" "$role" "$NGINX_VERSION" > "$dir/manifest.json"
+              mkdir -p "$dir/bin" "$dir/files"
+              cp source/target/release/libbotfilter.so "$dir/bin/module.so"
+              cp source/templates/challenge.html "$dir/files/challenge.html"
+              cp source/templates/denied.html "$dir/files/denied.html"
+              cp source/assets/challenge.js "$dir/files/challenge.js"
+              cp source/examples/policy.lua "$dir/files/policy.lua"
+              tar -C "$dir" -czf "release-$role.tgz" manifest.json bin files
+            elif [ "$COMPONENT" = storage ]; then
               mkdir -p "$dir/bin"
               cp source/target/release/{loader,distributor} "$dir/bin/"
               tar -C "$dir" -czf "release-$role.tgz" manifest.json bin
@@ -178,6 +224,7 @@ jobs:
           case "$COMPONENT" in
             manager|website) package base ;;
             access) package base; package storage ;;
+            botfilter) package base; package storage ;;
             storage) package storage ;;
           esac
       - name: Save tested release
@@ -235,34 +282,35 @@ jobs:
           trap cleanup_staging EXIT
           case "$COMPONENT" in
             manager|website) ssh_base probe ;;
-            access) ssh_base probe; ssh_storage probe ;;
+            access|botfilter) ssh_base probe; ssh_storage probe ;;
             storage) ssh_storage probe ;;
           esac
           if [ "$MODE" = probe ]; then exit 0; fi
-          current=$(git ls-remote "https://github.com/Open-Workshop/open-workshop-$COMPONENT.git" refs/heads/main | cut -f1)
+          repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
+          current=$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)
           test "$current" = "$COMMIT" || { echo 'main moved after the build; rerun the release' >&2; exit 1; }
           control=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
           test "$control" = "$GITHUB_SHA" || { echo 'deployment workflow changed; rerun the release' >&2; exit 1; }
           case "$COMPONENT" in
             manager|website) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; base_staged=true ;;
-            access) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; base_staged=true; ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz; storage_staged=true ;;
+            access|botfilter) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; base_staged=true; ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz; storage_staged=true ;;
             storage) ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz; storage_staged=true ;;
           esac
           if [ "$MODE" = stage ]; then
             case "$COMPONENT" in
               manager|website) ssh_base "discard $COMPONENT $runid $COMMIT"; base_staged=false ;;
-              access) ssh_base "discard $COMPONENT $runid $COMMIT"; base_staged=false; ssh_storage "discard $COMPONENT $runid $COMMIT"; storage_staged=false ;;
+              access|botfilter) ssh_base "discard $COMPONENT $runid $COMMIT"; base_staged=false; ssh_storage "discard $COMPONENT $runid $COMMIT"; storage_staged=false ;;
               storage) ssh_storage "discard $COMPONENT $runid $COMMIT"; storage_staged=false ;;
             esac
             exit 0
           fi
-          current=$(git ls-remote "https://github.com/Open-Workshop/open-workshop-$COMPONENT.git" refs/heads/main | cut -f1)
+          current=$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)
           test "$current" = "$COMMIT" || { echo 'main moved during delivery; rerun the release' >&2; exit 1; }
           action=activate
           if [ "$COMPONENT" = manager ] && [ "$MIGRATIONS_PREPARED" = true ]; then action=activate-reviewed; fi
           case "$COMPONENT" in
             manager|website) ssh_base "$action $COMPONENT $runid $COMMIT"; base_staged=false ;;
-            access)
+            access|botfilter)
               ssh_storage "activate $COMPONENT $runid $COMMIT"
               storage_staged=false
               if ! ssh_base "activate $COMPONENT $runid $COMMIT"; then

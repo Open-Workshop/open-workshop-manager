@@ -124,3 +124,27 @@ def test_failed_health_check_restores_checkout_and_venv(tmp_path, monkeypatch):
     assert state['venv'] == '/old/venv'
     assert state['health_checks'] == 2
     assert not (tmp_path / 'state' / 'manager-123-1.json').exists()
+
+
+def test_botfilter_rollback_restores_each_managed_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    release = tmp_path / 'releases' / 'botfilter' / '123-1'
+    backup = release / 'previous'
+    backup.mkdir(parents=True)
+    targets = {}
+    old_hashes, new_hashes = {}, {}
+    for name in ('module', 'challenge.html', 'challenge.js', 'denied.html', 'policy.lua'):
+        target = tmp_path / ('target-' + name)
+        target.write_text('new-' + name)
+        (backup / name).write_text('old-' + name)
+        targets[name] = target
+        old_hashes[name] = receiver.file_hash(backup / name)
+        new_hashes[name] = receiver.file_hash(target)
+    monkeypatch.setattr(receiver, 'botfilter_targets', lambda: targets)
+    monkeypatch.setattr(receiver, 'atomic_copy', lambda source, target: target.write_bytes(source.read_bytes()))
+    monkeypatch.setattr(receiver, 'reload_nginx', lambda: None)
+    recorded = []
+    monkeypatch.setattr(receiver, 'write_botfilter_fingerprints', recorded.append)
+    receiver.rollback_botfilter('123-1', {'old_hashes': old_hashes, 'new_hashes': new_hashes})
+    assert receiver.botfilter_fingerprints(targets) == old_hashes
+    assert recorded == [old_hashes]

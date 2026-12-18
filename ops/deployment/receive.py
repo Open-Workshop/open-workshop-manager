@@ -2,13 +2,17 @@
 """Apply prebuilt Open Workshop releases delivered through a restricted SSH key."""
 
 import json
+import hashlib
 import os
 import pathlib
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 
@@ -21,7 +25,111 @@ SERVICES = {
     'access': ('open-workshop-access', '/var/www/open-workshop-access', 7778),
     'storage': ('open-workshop-storage', None, None),
 }
-ALLOWED = {'base': {'manager', 'website', 'access'}, 'storage': {'access', 'storage'}}
+ALLOWED = {'base': {'manager', 'website', 'access', 'botfilter'},
+           'storage': {'access', 'storage', 'botfilter'}}
+BOTFILTER_TARGETS = pathlib.Path('/etc/ow-ci/botfilter-assets.json')
+BOTFILTER_MANAGED = STATE / 'botfilter-managed.json'
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def botfilter_targets():
+    targets = json.loads(BOTFILTER_TARGETS.read_text())
+    if set(targets) != {'module', 'challenge.html', 'challenge.js', 'denied.html', 'policy.lua'}:
+        raise ValueError('invalid Botfilter target configuration')
+    paths = {name: pathlib.Path(value) for name, value in targets.items()}
+    if paths['module'] != pathlib.Path('/usr/lib/nginx/modules/ngx_http_botfilter_enforce_module.so'):
+        raise ValueError('invalid Botfilter module target')
+    if any(path.parent != pathlib.Path('/etc/botfilter') for name, path in paths.items() if name != 'module'):
+        raise ValueError('invalid Botfilter asset target')
+    if len(set(paths.values())) != len(paths):
+        raise ValueError('Botfilter target paths must be distinct')
+    if any(not path.is_file() or path.is_symlink() for path in paths.values()):
+        raise ValueError('Botfilter target must be an existing regular file')
+    return paths
+
+
+def botfilter_fingerprints(paths):
+    return {name: file_hash(path) for name, path in paths.items()}
+
+
+def verify_botfilter_candidate(release, version, paths):
+    actual = subprocess.run(['/usr/sbin/nginx', '-v'], capture_output=True, text=True, check=True).stderr.strip()
+    if actual != f'nginx version: nginx/{version}':
+        raise RuntimeError(f'Nginx version mismatch: {actual}')
+    module = release / 'bin/module.so'
+    if not module.is_file():
+        raise ValueError('missing Botfilter module')
+    dependencies = subprocess.run(['ldd', str(module)], text=True, capture_output=True, check=True)
+    if 'not found' in dependencies.stdout:
+        raise RuntimeError('Botfilter module has missing runtime libraries')
+    settings = pathlib.Path('/etc/botfilter/botfilter-enforce.toml').read_text()
+    for key, name in (('challenge_template', 'challenge.html'), ('browser_script', 'challenge.js'),
+                      ('denied_template', 'denied.html'), ('policy_file', 'policy.lua')):
+        match = re.search(rf'^\s*{key}\s*=\s*"([^"]+)"\s*$', settings, re.MULTILINE)
+        if not match or (pathlib.Path('/etc/botfilter') / match.group(1)).resolve() != paths[name]:
+            raise RuntimeError(f'Botfilter {key} no longer matches managed target')
+        if not (release / 'files' / name).is_file():
+            raise ValueError(f'missing Botfilter asset {name}')
+    config = pathlib.Path('/etc/nginx/nginx.conf').read_text()
+    old_module = f'load_module {paths["module"]};'
+    old_config = 'botfilter_config /etc/botfilter/botfilter-enforce.toml;'
+    if config.count(old_module) != 1 or config.count(old_config) != 1:
+        raise RuntimeError('Nginx Botfilter configuration changed')
+    with tempfile.TemporaryDirectory(prefix='ow-ci-botfilter-', dir='/run') as temp:
+        tmp = pathlib.Path(temp)
+        for path in pathlib.Path('/etc/botfilter').iterdir():
+            if path.name != 'botfilter-enforce.toml':
+                (tmp / path.name).symlink_to(path)
+        for name, destination in paths.items():
+            if name == 'module':
+                continue
+            link = tmp / destination.name
+            link.unlink(missing_ok=True)
+            link.symlink_to(release / 'files' / name)
+        (tmp / 'botfilter-enforce.toml').write_text(settings)
+        config = config.replace(old_module, f'load_module {module};', 1)
+        config = config.replace(old_config, f'botfilter_config {tmp}/botfilter-enforce.toml;', 1)
+        fd, name = tempfile.mkstemp(prefix='.ow-ci-', suffix='.conf', dir='/etc/nginx')
+        candidate = pathlib.Path(name)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                stream.write(config)
+            run('/usr/sbin/nginx', '-t', '-c', str(candidate), '-p', '/etc/nginx')
+        finally:
+            candidate.unlink(missing_ok=True)
+
+
+def atomic_copy(source, destination):
+    original = destination.stat()
+    fd, filename = tempfile.mkstemp(prefix='.ow-ci-', dir=destination.parent)
+    temporary = pathlib.Path(filename)
+    try:
+        with os.fdopen(fd, 'wb') as output, source.open('rb') as input_file:
+            shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, stat.S_IMODE(original.st_mode))
+        os.chown(temporary, original.st_uid, original.st_gid)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def reload_nginx():
+    run('/usr/sbin/nginx', '-t')
+    run('systemctl', 'reload', 'nginx')
+    run('systemctl', 'is-active', '--quiet', 'nginx')
+    with socket.create_connection(('127.0.0.1', 80), timeout=5) as conn:
+        conn.sendall(b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n')
+        if not conn.recv(128).startswith(b'HTTP/'):
+            raise RuntimeError('Nginx did not return an HTTP response')
 
 
 def run(*args, **kw):
@@ -80,9 +188,22 @@ def stage(role, service, runid, commit):
             package.extractall(directory)
         archive.unlink()
         manifest = json.loads((directory / 'manifest.json').read_text())
-        if manifest != {'component': service, 'commit': commit, 'role': role}:
+        expected = {'component': service, 'commit': commit, 'role': role}
+        if service == 'botfilter':
+            version = manifest.get('nginx_version', '')
+            if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+                raise ValueError('invalid Nginx version')
+            expected['nginx_version'] = version
+        if manifest != expected:
             raise ValueError('artifact metadata mismatch')
-        if service == 'storage':
+        if service == 'botfilter':
+            paths = botfilter_targets()
+            baseline = json.loads(BOTFILTER_MANAGED.read_text())
+            if botfilter_fingerprints(paths) != baseline:
+                raise RuntimeError('Botfilter production files changed outside CI')
+            verify_botfilter_candidate(directory, version, paths)
+            (directory / 'baseline.json').write_text(json.dumps(baseline))
+        elif service == 'storage':
             for name in ('loader', 'distributor'):
                 binary = directory / 'bin' / name
                 if not binary.is_file():
@@ -146,6 +267,54 @@ def save_state(service, runid, values):
     path.chmod(0o600)
 
 
+def write_botfilter_fingerprints(values):
+    BOTFILTER_MANAGED.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = BOTFILTER_MANAGED.with_name('botfilter-managed.json.new')
+    temporary.write_text(json.dumps(values, sort_keys=True))
+    temporary.chmod(0o600)
+    os.replace(temporary, BOTFILTER_MANAGED)
+
+
+def activate_botfilter(role, runid, commit, release):
+    paths = botfilter_targets()
+    baseline = json.loads((release / 'baseline.json').read_text())
+    if botfilter_fingerprints(paths) != baseline or json.loads(BOTFILTER_MANAGED.read_text()) != baseline:
+        raise RuntimeError('Botfilter files changed after staging')
+    backup = release / 'previous'
+    backup.mkdir(mode=0o700)
+    for name, target in paths.items():
+        shutil.copy2(target, backup / name)
+    new = {name: file_hash(release / ('bin/module.so' if name == 'module' else f'files/{name}'))
+           for name in paths}
+    values = {'role': role, 'commit': commit, 'old_hashes': baseline, 'new_hashes': new}
+    save_state('botfilter', runid, values)
+    try:
+        for name, target in paths.items():
+            atomic_copy(release / ('bin/module.so' if name == 'module' else f'files/{name}'), target)
+        reload_nginx()
+        write_botfilter_fingerprints(new)
+    except BaseException:
+        rollback(role, 'botfilter', runid, commit)
+        raise
+    return values
+
+
+def rollback_botfilter(runid, values):
+    release = ROOT / 'releases' / 'botfilter' / runid
+    paths = botfilter_targets()
+    for name, target in paths.items():
+        if file_hash(target) not in {values['old_hashes'][name], values['new_hashes'][name]}:
+            raise RuntimeError(f'Botfilter {name} changed after deployment; refusing rollback')
+    for name, target in paths.items():
+        backup = release / 'previous' / name
+        if file_hash(backup) != values['old_hashes'][name]:
+            raise RuntimeError(f'Botfilter {name} backup is damaged')
+    for name, target in paths.items():
+        atomic_copy(release / 'previous' / name, target)
+    reload_nginx()
+    write_botfilter_fingerprints(values['old_hashes'])
+
+
 def prune_old_releases(service, runid, previous):
     hours = int(RETENTION_FILE.read_text().strip())
     if hours <= 0:
@@ -175,7 +344,9 @@ def rollback(role, service, runid, commit):
     values = json.loads(path.read_text())
     if values['commit'] != commit or values['role'] != role:
         raise ValueError('rollback identifier mismatch')
-    if role == 'base':
+    if service == 'botfilter':
+        rollback_botfilter(runid, values)
+    elif role == 'base':
         unit, repo, port = SERVICES[service]
         current_commit = git(repo, 'rev-parse', 'HEAD', capture=True).strip()
         if current_commit not in {commit, values['old_commit']}:
@@ -214,7 +385,9 @@ def activate(role, service, runid, commit, migration_reviewed=False):
     statepath = STATE / f'{service}-{runid}.json'
     if statepath.exists():
         raise ValueError('release already activated')
-    if role == 'base':
+    if service == 'botfilter':
+        previous = activate_botfilter(role, runid, commit, release)
+    elif role == 'base':
         unit, repo, port = SERVICES[service]
         repo_path = pathlib.Path(repo)
         if git(repo, 'symbolic-ref', '--short', 'HEAD', capture=True).strip() != 'main':
