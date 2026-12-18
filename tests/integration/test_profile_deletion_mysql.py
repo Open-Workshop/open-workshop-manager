@@ -38,6 +38,7 @@ class ProfileDeletionMySQLTests(unittest.IsolatedAsyncioTestCase):
             if await conn.run_sync(lambda c: inspect(c).get_table_names()):
                 self.fail("test database must be empty")
             for table in (
+                account.RightsSet.__table__,
                 account.Account.__table__,
                 account.Session.__table__,
                 account.ProfileDeletion.__table__,
@@ -83,6 +84,7 @@ class ProfileDeletionMySQLTests(unittest.IsolatedAsyncioTestCase):
                 account.ProfileDeletion.__table__,
                 account.Session.__table__,
                 account.Account.__table__,
+                account.RightsSet.__table__,
             ):
                 await conn.run_sync(table.drop)
         await self.engine.dispose()

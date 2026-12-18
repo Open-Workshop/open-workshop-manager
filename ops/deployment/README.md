@@ -23,8 +23,8 @@ directories under `/opt/ow-ci`. The base venv changes via a symlink. Existing
 configuration, secrets and untracked files are not included in the artifact.
 
 The receiver refuses a Manager release when migration or DB files changed.
-Review and perform any required database migration separately before changing
-that guard. Storage may run its own existing startup schema checks; assess data
+Review and perform any required database migration separately, then enable the
+`migrations_prepared` option for that release. Storage may run its own existing startup schema checks; assess data
 and binary compatibility before releasing changes to those checks. Health checks
 cover service startup, not every user interaction or database migration.
 

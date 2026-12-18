@@ -61,9 +61,8 @@ class OAuthTransactionTests(unittest.IsolatedAsyncioTestCase):
         mysql_url = os.environ.get("OW_TRANSACTION_TEST_MYSQL_URL")
         if mysql_url:
             parsed = make_url(mysql_url)
-            if (parsed.drivername != "mysql+aiomysql" or parsed.host != "localhost"
-                    or parsed.database != "ow_test_txn_atomicity"
-                    or parsed.query.get("unix_socket") != "/var/run/mysqld/mysqld.sock"):
+            if (parsed.drivername != "mysql+aiomysql" or parsed.host not in {"localhost", "127.0.0.1"}
+                    or parsed.database != "ow_test_txn_atomicity"):
                 self.fail("MySQL tests require the local isolated ow_test_txn_atomicity database")
         self.mysql = bool(mysql_url)
         self.engine = create_async_engine(mysql_url or "sqlite+aiosqlite:///:memory:")

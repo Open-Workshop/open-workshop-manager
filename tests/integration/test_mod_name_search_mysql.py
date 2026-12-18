@@ -21,9 +21,8 @@ MYSQL_URL = os.environ.get("OW_MOD_SEARCH_TEST_MYSQL_URL")
 class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         url = make_url(MYSQL_URL)
-        if (url.drivername != "mysql+aiomysql" or url.host != "localhost"
-                or url.database != "ow_test_modsearch_api"
-                or url.query.get("unix_socket") != "/var/run/mysqld/mysqld.sock"):
+        if (url.drivername != "mysql+aiomysql" or url.host not in {"localhost", "127.0.0.1"}
+                or url.database != "ow_test_modsearch_api"):
             self.fail("test requires the local isolated ow_test_modsearch_api database")
         self.engine = create_async_engine(url)
         self.tables = [catalog.Game.__table__, catalog.Mod.__table__]

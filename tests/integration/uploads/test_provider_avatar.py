@@ -231,7 +231,7 @@ class ProviderAvatarMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.fail("a dedicated local MySQL database ending in _test is required")
         self.engine = create_async_engine(url)
         async with self.engine.begin() as conn:
-            await conn.run_sync(lambda sync: account.Base.metadata.create_all(sync, tables=[account.Account.__table__]))
+            await conn.run_sync(lambda sync: account.Base.metadata.create_all(sync, tables=[account.RightsSet.__table__, account.Account.__table__]))
             await conn.run_sync(lambda sync: catalog.Base.metadata.create_all(sync, tables=[catalog.UploadJob.__table__, catalog.ProviderAvatarImport.__table__]))
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         async with self.sessions() as session:

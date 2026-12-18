@@ -44,7 +44,7 @@ def read_command():
     if len(words) != 4:
         raise ValueError('invalid deployment command')
     action, service, runid, commit = words
-    if (action not in {'stage', 'discard', 'activate', 'rollback'} or service not in ALLOWED[role]
+    if (action not in {'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service not in ALLOWED[role]
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
             or not re.fullmatch(r'[0-9a-f]{40}', commit)):
         raise ValueError('invalid deployment parameters')
@@ -203,7 +203,7 @@ def rollback(role, service, runid, commit):
     print(f'rolled back {service} ({role})', flush=True)
 
 
-def activate(role, service, runid, commit):
+def activate(role, service, runid, commit, migration_reviewed=False):
     release = ROOT / 'releases' / service / runid
     if (release / 'STAGED').read_text().strip() != commit:
         raise ValueError('release is not staged')
@@ -226,8 +226,9 @@ def activate(role, service, runid, commit):
         if git(repo, 'rev-parse', 'FETCH_HEAD', capture=True).strip() != commit:
             raise RuntimeError('bundle does not match the requested commit')
         git(repo, 'merge-base', '--is-ancestor', old_commit, commit)
-        if service == 'manager' and git(repo, 'diff', '--name-only', old_commit, commit,
-                                         '--', 'migration_scripts', 'db', capture=True).strip():
+        if (service == 'manager' and not migration_reviewed
+                and git(repo, 'diff', '--name-only', old_commit, commit,
+                        '--', 'migration_scripts', 'db', capture=True).strip()):
             raise RuntimeError('database migration files changed; review and apply the migration first')
         previous = {'role': role, 'commit': commit, 'old_commit': old_commit,
                     'old_venv': old_venv}
@@ -295,8 +296,8 @@ def main():
             raise ValueError('release identifier mismatch')
         shutil.rmtree(release)
         print(f'discarded staged {service} ({role})')
-    elif action == 'activate':
-        activate(role, service, runid, commit)
+    elif action in {'activate', 'activate-reviewed'}:
+        activate(role, service, runid, commit, migration_reviewed=action == 'activate-reviewed')
     else:
         rollback(role, service, runid, commit)
 

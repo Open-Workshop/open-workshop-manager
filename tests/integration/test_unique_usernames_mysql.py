@@ -42,6 +42,7 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
             existing = await conn.run_sync(lambda sync: inspect(sync).get_table_names())
             if existing:
                 self.fail("test database must be empty")
+            await conn.run_sync(account.RightsSet.__table__.create)
             await conn.run_sync(account.Account.__table__.create)
             await conn.run_sync(account.Session.__table__.create)
             await conn.run_sync(account.ProfileDeletion.__table__.create)
@@ -56,6 +57,7 @@ class OAuthUsernameMySQLTests(unittest.IsolatedAsyncioTestCase):
             await conn.run_sync(account.ProfileDeletion.__table__.drop)
             await conn.run_sync(account.Session.__table__.drop)
             await conn.run_sync(account.Account.__table__.drop)
+            await conn.run_sync(account.RightsSet.__table__.drop)
         await self.engine.dispose()
 
     async def test_delete_multiple_accounts_with_unique_index(self):

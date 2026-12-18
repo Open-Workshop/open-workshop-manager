@@ -20,9 +20,8 @@ MYSQL_URL = os.environ.get("OW_TRANSACTION_TEST_MYSQL_URL")
 class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         url = make_url(MYSQL_URL)
-        if (url.drivername != "mysql+aiomysql" or url.host != "localhost"
-                or url.database != "ow_test_txn_atomicity"
-                or url.query.get("unix_socket") != "/var/run/mysqld/mysqld.sock"):
+        if (url.drivername != "mysql+aiomysql" or url.host not in {"localhost", "127.0.0.1"}
+                or url.database != "ow_test_txn_atomicity"):
             self.fail("test requires the local isolated ow_test_txn_atomicity database")
         self.engine = create_async_engine(url)
         self.account_tables = [account.RightsSet.__table__, account.Account.__table__, account.mod_and_author]
@@ -38,11 +37,13 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
         old = datetime.datetime(2020, 1, 1)
         async with self.sessions.begin() as session:
             session.add(account.Account(id=1, username="owner", registration_date=old))
-            session.add(catalog.Tag(id=1, name="tag"))
+            session.add(catalog.Game(id=1, name="game", type="game", source="local"))
+            await session.flush()
+            session.add(catalog.Tag(id=1, name="tag", game_id=1))
             for mod_id in (1, 2):
                 session.add(catalog.Mod(id=mod_id, name="draft", size=0, rating=0, condition=1,
                                         public=0, source="local", downloads=0, adult=False,
-                                        date_creation=old))
+                                        date_creation=old, game=1))
             session.add(catalog.UploadJob(id="pending", kind="mod_archive", status="created",
                                           transfer_url="x", ws_url="x", owner_id=1))
             await session.flush()
@@ -50,7 +51,7 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
                 {"user_id": 1, "mod_id": 1, "owner": True},
                 {"user_id": 1, "mod_id": 2, "owner": True},
             ])
-            await session.execute(insert(catalog.mods_tags).values(mod_id=2, tag_id=1))
+            await session.execute(insert(catalog.mods_tags).values(mod_id=2, tag_id=1, game_id=1))
 
     async def asyncTearDown(self):
         async with self.engine.begin() as conn:

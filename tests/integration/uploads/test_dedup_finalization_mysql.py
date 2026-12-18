@@ -52,7 +52,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.run_sync(
                 lambda sync: account.Base.metadata.create_all(
-                    sync, tables=[account.Account.__table__]
+                    sync, tables=[account.RightsSet.__table__, account.Account.__table__]
                 )
             )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)

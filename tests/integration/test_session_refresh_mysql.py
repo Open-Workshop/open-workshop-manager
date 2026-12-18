@@ -50,6 +50,7 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
             existing = await conn.run_sync(lambda sync: inspect(sync).get_table_names())
             if existing:
                 self.fail("test database must be empty")
+            await conn.run_sync(account.RightsSet.__table__.create)
             await conn.run_sync(account.Account.__table__.create)
             await conn.run_sync(account.Session.__table__.create)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -70,6 +71,7 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
         async with self.engine.begin() as conn:
             await conn.run_sync(account.Session.__table__.drop)
             await conn.run_sync(account.Account.__table__.drop)
+            await conn.run_sync(account.RightsSet.__table__.drop)
         await self.engine.dispose()
 
     async def test_refresh_works_when_browser_dropped_access_cookie(self):
