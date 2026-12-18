@@ -352,6 +352,43 @@ class ModBatchQueryTests(unittest.TestCase):
         asyncio.run(check())
         self.assertEqual(self.session.execute(select(catalog.Mod.id)).scalars().all(), [1])
         self.assertTrue(self.session.execute(select(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == 1)).first())
+        self.assertEqual(
+            self.session.execute(select(account.mod_and_author.c.mod_id)).scalars().all(),
+            [1],
+        )
+
+    def test_stale_draft_cleanup_rolls_back_if_author_cleanup_fails(self):
+        catalog.Mod.__table__.create(self.engine)
+        catalog.UploadJob.__table__.create(self.engine)
+        with self.engine.begin() as connection:
+            connection.execute(insert(catalog.Mod).values(
+                id=2, name="draft", size=0, rating=0, condition=1, public=0,
+                source="local", downloads=0, adult=False,
+                date_creation=datetime.datetime(2020, 1, 1),
+            ))
+
+        def fail_author_delete(_conn, _cursor, statement, _parameters, _context, _executemany):
+            if statement.lower().startswith("delete from mods_and_authors"):
+                raise RuntimeError("author cleanup failed")
+
+        event.listen(self.engine, "before_cursor_execute", fail_author_delete)
+        try:
+            async def check():
+                with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter):
+                    with self.assertRaisesRegex(RuntimeError, "author cleanup failed"):
+                        await app_main._cleanup_stale_mods_once()
+            asyncio.run(check())
+        finally:
+            event.remove(self.engine, "before_cursor_execute", fail_author_delete)
+            self.session.rollback()
+
+        self.assertIsNotNone(self.session.get(catalog.Mod, 2))
+        self.assertIsNotNone(self.session.execute(
+            select(account.mod_and_author).where(account.mod_and_author.c.mod_id == 2)
+        ).first())
+        self.assertIsNotNone(self.session.execute(
+            select(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == 2)
+        ).first())
 
     def test_abandoned_jobs_are_retired_only_after_loader_confirms(self):
         catalog.UploadJob.__table__.create(self.engine)

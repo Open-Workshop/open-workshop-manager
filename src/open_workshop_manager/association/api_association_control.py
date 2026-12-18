@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_workshop_manager import permissions, standarts, tools
 from open_workshop_manager.api_helpers import make_list_response
-from open_workshop_manager.api_models import GameModeratorRead, GameModeratorUpsert, ListResponse, ModAuthorUpsert, ModDependencyUpsert
+from open_workshop_manager.api_models import (
+    GameModeratorRead,
+    GameModeratorUpsert,
+    ListResponse,
+    ModAuthorUpsert,
+    ModDependencyUpsert,
+)
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -171,30 +178,26 @@ def _raise_conflict(request: Request, code: str, detail: str) -> None:
     )
 
 
-async def _ensure_game_exists(request: Request, game_id: int) -> None:
-    async with catalog.AsyncSessionLocal() as session:
-        game = await session.get(catalog.Game, game_id)
+async def _ensure_game_exists(session: AsyncSession, request: Request, game_id: int) -> None:
+    game = await session.get(catalog.Game, game_id)
     if game is None:
         _raise_not_found(request, "GAME_NOT_FOUND", "Game not found.")
 
 
-async def _ensure_genre_exists(request: Request, genre_id: int) -> None:
-    async with catalog.AsyncSessionLocal() as session:
-        genre = await session.get(catalog.Genre, genre_id)
+async def _ensure_genre_exists(session: AsyncSession, request: Request, genre_id: int) -> None:
+    genre = await session.get(catalog.Genre, genre_id)
     if genre is None:
         _raise_not_found(request, "GENRE_NOT_FOUND", "Genre not found.")
 
 
-async def _ensure_tag_exists(request: Request, tag_id: int) -> None:
-    async with catalog.AsyncSessionLocal() as session:
-        tag = await session.get(catalog.Tag, tag_id)
+async def _ensure_tag_exists(session: AsyncSession, request: Request, tag_id: int) -> None:
+    tag = await session.get(catalog.Tag, tag_id)
     if tag is None:
         _raise_not_found(request, "TAG_NOT_FOUND", "Tag not found.")
 
 
-async def _ensure_mod_exists(request: Request, mod_id: int) -> None:
-    async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
+async def _ensure_mod_exists(session: AsyncSession, request: Request, mod_id: int) -> None:
+    mod = await session.get(catalog.Mod, mod_id)
     if mod is None:
         _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
 
@@ -233,10 +236,10 @@ async def _delete_assoc(request: Request, *, table, delete_where) -> None:
 async def add_game_genre(request: Request, game_id: int, genre_id: int):
     access_result = await tools.access_game_action(request=request, game_id=game_id)
     tools.require_access_right(request, access_result, access_result.edit.genres)
-    await _ensure_game_exists(request, game_id)
-    await _ensure_genre_exists(request, genre_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_game_exists(session, request, game_id)
+        await _ensure_genre_exists(session, request, genre_id)
         exists = await session.execute(
             select(catalog.game_genres).where(
                 catalog.game_genres.c.game_id == game_id,
@@ -263,10 +266,10 @@ async def add_game_genre(request: Request, game_id: int, genre_id: int):
 async def delete_game_genre(request: Request, game_id: int, genre_id: int):
     access_result = await tools.access_game_action(request=request, game_id=game_id)
     tools.require_access_right(request, access_result, access_result.edit.genres)
-    await _ensure_game_exists(request, game_id)
-    await _ensure_genre_exists(request, genre_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_game_exists(session, request, game_id)
+        await _ensure_genre_exists(session, request, genre_id)
         await session.execute(
             delete(catalog.game_genres).where(
                 catalog.game_genres.c.game_id == game_id,
@@ -288,10 +291,10 @@ async def delete_game_genre(request: Request, game_id: int, genre_id: int):
 async def add_game_tag(request: Request, game_id: int, tag_id: int):
     access_result = await tools.access_game_action(request=request, game_id=game_id)
     tools.require_access_right(request, access_result, access_result.edit.tags)
-    await _ensure_game_exists(request, game_id)
-    await _ensure_tag_exists(request, tag_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_game_exists(session, request, game_id)
+        await _ensure_tag_exists(session, request, tag_id)
         exists = await session.execute(
             select(catalog.allowed_mods_tags).where(
                 catalog.allowed_mods_tags.c.game_id == game_id,
@@ -318,10 +321,10 @@ async def add_game_tag(request: Request, game_id: int, tag_id: int):
 async def delete_game_tag(request: Request, game_id: int, tag_id: int):
     access_result = await tools.access_game_action(request=request, game_id=game_id)
     tools.require_access_right(request, access_result, access_result.edit.tags)
-    await _ensure_game_exists(request, game_id)
-    await _ensure_tag_exists(request, tag_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_game_exists(session, request, game_id)
+        await _ensure_tag_exists(session, request, tag_id)
         await session.execute(
             delete(catalog.allowed_mods_tags).where(
                 catalog.allowed_mods_tags.c.game_id == game_id,
@@ -354,11 +357,11 @@ async def upsert_mod_dependency(
     payload: ModDependencyUpsert | None = None,
 ):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_mod_exists(request, dependency_mod_id)
     optional = bool(payload.optional) if payload is not None else False
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_mod_exists(session, request, dependency_mod_id)
         exists = await session.execute(
             select(catalog.mods_dependencies.c.optional).where(
                 catalog.mods_dependencies.c.mod_id == mod_id,
@@ -409,10 +412,10 @@ async def upsert_mod_dependency(
 )
 async def delete_mod_dependency(request: Request, mod_id: int, dependency_mod_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_mod_exists(request, dependency_mod_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_mod_exists(session, request, dependency_mod_id)
         await session.execute(
             delete(catalog.mods_dependencies).where(
                 catalog.mods_dependencies.c.mod_id == mod_id,
@@ -440,10 +443,10 @@ async def delete_mod_dependency(request: Request, mod_id: int, dependency_mod_id
 )
 async def upsert_mod_conflict(request: Request, mod_id: int, conflict_mod_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_mod_exists(request, conflict_mod_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_mod_exists(session, request, conflict_mod_id)
         exists = await session.execute(
             select(catalog.mods_conflicts.c.conflict).where(
                 catalog.mods_conflicts.c.mod_id == mod_id,
@@ -475,10 +478,10 @@ async def upsert_mod_conflict(request: Request, mod_id: int, conflict_mod_id: in
 )
 async def delete_mod_conflict(request: Request, mod_id: int, conflict_mod_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_mod_exists(request, conflict_mod_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_mod_exists(session, request, conflict_mod_id)
         await session.execute(
             delete(catalog.mods_conflicts).where(
                 catalog.mods_conflicts.c.mod_id == mod_id,
@@ -499,10 +502,10 @@ async def delete_mod_conflict(request: Request, mod_id: int, conflict_mod_id: in
 )
 async def add_mod_tag(request: Request, mod_id: int, tag_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_tag_exists(request, tag_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_tag_exists(session, request, tag_id)
         exists = await session.execute(
             select(catalog.mods_tags).where(
                 catalog.mods_tags.c.mod_id == mod_id,
@@ -528,10 +531,10 @@ async def add_mod_tag(request: Request, mod_id: int, tag_id: int):
 )
 async def delete_mod_tag(request: Request, mod_id: int, tag_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    await _ensure_mod_exists(request, mod_id)
-    await _ensure_tag_exists(request, tag_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_tag_exists(session, request, tag_id)
         await session.execute(
             delete(catalog.mods_tags).where(
                 catalog.mods_tags.c.mod_id == mod_id,
@@ -553,8 +556,6 @@ async def delete_mod_tag(request: Request, mod_id: int, tag_id: int):
 async def put_mod_author(request: Request, mod_id: int, author_id: int, payload: ModAuthorUpsert):
     access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=payload.owner)
     tools.require_access_right(request, access, access.edit.authors)
-    await _ensure_mod_exists(request, mod_id)
-
     async with account.AsyncSessionLocal() as session:
         if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
             _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
@@ -613,8 +614,6 @@ async def put_mod_author(request: Request, mod_id: int, author_id: int, payload:
 async def delete_mod_author(request: Request, mod_id: int, author_id: int):
     access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=False)
     tools.require_access_right(request, access, access.edit.authors)
-    await _ensure_mod_exists(request, mod_id)
-
     async with account.AsyncSessionLocal() as session:
         if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
             _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")

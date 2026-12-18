@@ -12,42 +12,40 @@ from opentelemetry.trace import Status, StatusCode
 from sqlalchemy import delete, or_, select
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from open_workshop_manager import mod_events, outbound_http, tools
+from open_workshop_manager import mod_events, outbound_http
 from open_workshop_manager import settings as config
-from open_workshop_manager import standarts
+from open_workshop_manager import standarts, tools
+from open_workshop_manager.access.api_callback import router as access_callback_router
+from open_workshop_manager.access.api_rights import router as rights_router
+from open_workshop_manager.app.api_catalog_statistics import (
+    router as catalog_statistics_router,
+)
 from open_workshop_manager.association.api_association_control import (
     router as association_control_router,
 )
 from open_workshop_manager.association.api_association_getter import (
     router as association_getter_router,
 )
-from open_workshop_manager.access.api_callback import (
-    router as access_callback_router,
-)
-from open_workshop_manager.access.api_rights import router as rights_router
-from open_workshop_manager.app.api_catalog_statistics import (
-    router as catalog_statistics_router,
-)
-from open_workshop_manager.games.api_game import router as game_router
 from open_workshop_manager.games import deletion as game_deletion
+from open_workshop_manager.games.api_game import router as game_router
 from open_workshop_manager.games.api_genre import router as genre_router
 from open_workshop_manager.logging_setup import setup_logging
-from open_workshop_manager.mods.api_mod_build import router as mod_build_router
+from open_workshop_manager.modpacks.api_modpack import router as modpack_router
 from open_workshop_manager.mods.api_mod import router as mod_router
+from open_workshop_manager.mods.api_mod_build import router as mod_build_router
 from open_workshop_manager.mods.api_resource import router as resource_router
 from open_workshop_manager.mods.api_tag import router as tag_router
 from open_workshop_manager.mods.api_tag_group import router as tag_group_router
-from open_workshop_manager.modpacks.api_modpack import router as modpack_router
-from open_workshop_manager.uploads import api_uploads as upload_api
-from open_workshop_manager.uploads import provider_avatar
-from open_workshop_manager.uploads.api_uploads import router as upload_router
-from open_workshop_manager.social.api_profile import router as profile_router
 from open_workshop_manager.social import profile_deletion
+from open_workshop_manager.social.api_profile import router as profile_router
 from open_workshop_manager.social.api_session import router as session_router
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager.sql_logic import sql_statistics as statistics
 from open_workshop_manager.telemetry import setup_uptrace_telemetry
+from open_workshop_manager.uploads import api_uploads as upload_api
+from open_workshop_manager.uploads import provider_avatar
+from open_workshop_manager.uploads.api_uploads import router as upload_router
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -96,15 +94,12 @@ async def _cleanup_stale_mods_once() -> None:
         await session.execute(
             delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id.in_(stale_ids))
         )
-        await session.execute(delete(catalog.Mod).where(catalog.Mod.id.in_(stale_ids), ~active_upload))
-        await session.commit()
-
-    async with account.AsyncSessionLocal() as session:
         await session.execute(
             delete(account.mod_and_author).where(
                 account.mod_and_author.c.mod_id.in_(stale_ids)
             )
         )
+        await session.execute(delete(catalog.Mod).where(catalog.Mod.id.in_(stale_ids), ~active_upload))
         await session.commit()
 
     logger.info("Cleanup stale mods deleted count=%s", len(stale_ids))

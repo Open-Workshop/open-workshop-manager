@@ -1541,7 +1541,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         with (
             patch.object(
                 self.api_association.catalog, "AsyncSessionLocal", return_value=session
-            ),
+            ) as sessions,
             patch.object(
                 self.api_association.tools,
                 "access_mods",
@@ -1551,6 +1551,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             response = self.client.delete(f"{self.main_url}/mods/7/dependencies/13")
 
         self.assertEqual(response.status_code, 204)
+        sessions.assert_called_once()
         self.assertEqual(
             sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 1
         )

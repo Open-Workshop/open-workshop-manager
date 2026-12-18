@@ -446,7 +446,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("закрыть его сами", response.text)
-        self.assertEqual(session.commit_count, 2)
+        self.assertEqual(session.commit_count, 1)
         self.assertEqual(len(session.added), 1)
         self.assertEqual(session.added[0].google_id, "google-user-id")
         self.assertNotEqual(getattr(session.added[0], "avatar_url", None), "local.webp")
@@ -593,7 +593,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("закрыть его сами", response.text)
         self.assertEqual(linked_account.yandex_id, 777)
-        self.assertEqual(session.commit_count, 2)
+        self.assertEqual(session.commit_count, 1)
         self.assertEqual(response.cookies.get("accessToken"), "yandex-access-token")
         self.assertEqual(response.cookies.get("refreshToken"), "yandex-refresh-token")
         self.assertRegex(response.cookies.get(api_session.AUTH_ANALYTICS_COOKIE, ""), r"^linked\.yandex\.42\.[a-f0-9]{16}$")

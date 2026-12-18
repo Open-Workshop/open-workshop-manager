@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import datetime
-import logging
 import json
+import logging
 import os
 import random
 import secrets
@@ -24,11 +24,17 @@ from sqlalchemy import or_, select, update
 from yandexid import AsyncYandexID, AsyncYandexOAuth
 from yandexid.errors.yandexoauth import YandexOAuthError
 
-from open_workshop_manager import outbound_http, settings as config, standarts, tools
-from open_workshop_manager.api_models import SessionCreate, SessionRead, SessionRefreshRead
+from open_workshop_manager import outbound_http
+from open_workshop_manager import settings as config
+from open_workshop_manager import standarts
+from open_workshop_manager.api_models import (
+    SessionCreate,
+    SessionRead,
+    SessionRefreshRead,
+)
 from open_workshop_manager.limits import LIMITS
-from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.social.usernames import create_provider_account
+from open_workshop_manager.sql_logic import sql_account as account
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -538,6 +544,7 @@ async def _oauth_google_callback(
 
     picture_url = str(user_data.get("picture") or "")
     linked = False
+    avatar_to_queue: str | None = None
     fallback_username = _random_username()
     async with account.AsyncSessionLocal() as session:
         existing_account_id = await session.scalar(
@@ -571,7 +578,6 @@ async def _oauth_google_callback(
 
                 row_connect_result.google_id = provider_id
                 linked = True
-                await session.commit()
                 user_id = int(row_connect_result.id)
             else:
                 new_account = await create_provider_account(
@@ -587,9 +593,7 @@ async def _oauth_google_callback(
                 user_id = int(new_account.id)
 
                 if picture_url:
-                    await session.commit()
-                    if not await _queue_provider_avatar(picture_url, user_id):
-                        logger.warning("Google registration: avatar import not queued user_id=%s", user_id)
+                    avatar_to_queue = picture_url
         else:
             user_id = int(existing_account_id)
 
@@ -599,6 +603,9 @@ async def _oauth_google_callback(
             login_method="google",
         )
         await session.commit()
+
+    if avatar_to_queue and not await _queue_provider_avatar(avatar_to_queue, user_id):
+        logger.warning("Google registration: avatar import not queued user_id=%s", user_id)
 
     _set_session_cookies(
         response=response,
@@ -646,6 +653,7 @@ async def _oauth_yandex_callback(
     provider_id = int(user_data.id)
     login = _bounded_username(getattr(user_data, "login", None), _random_username())
     linked = False
+    avatar_to_queue: str | None = None
     is_avatar_empty = bool(getattr(user_data, "is_avatar_empty", True))
     default_avatar_id = getattr(user_data, "default_avatar_id", None)
 
@@ -681,7 +689,6 @@ async def _oauth_yandex_callback(
 
                 row_connect_result.yandex_id = provider_id
                 linked = True
-                await session.commit()
                 user_id = int(row_connect_result.id)
             else:
                 new_account = await create_provider_account(
@@ -697,10 +704,7 @@ async def _oauth_yandex_callback(
                 user_id = int(new_account.id)
 
                 if not is_avatar_empty and default_avatar_id:
-                    await session.commit()
-                    url = f"https://avatars.yandex.net/get-yapic/{default_avatar_id}/islands-200"
-                    if not await _queue_provider_avatar(url, user_id):
-                        logger.warning("Yandex registration: avatar import not queued user_id=%s", user_id)
+                    avatar_to_queue = f"https://avatars.yandex.net/get-yapic/{default_avatar_id}/islands-200"
         else:
             user_id = int(existing_account_id)
 
@@ -710,6 +714,9 @@ async def _oauth_yandex_callback(
             login_method="yandex",
         )
         await session.commit()
+
+    if avatar_to_queue and not await _queue_provider_avatar(avatar_to_queue, user_id):
+        logger.warning("Yandex registration: avatar import not queued user_id=%s", user_id)
 
     response.delete_cookie(key=YANDEX_OAUTH_STATE_COOKIE, path="/")
     _set_session_cookies(
