@@ -39,6 +39,8 @@ if "aiomysql" not in sys.modules:
     sys.modules["aiomysql.cursors"] = aiomysql_cursors_stub
     sys.modules["aiomysql"] = aiomysql_stub
 
+from open_workshop_manager import tools as common_tools
+
 
 class _DummyResult:
     def __init__(self, rows: list[object]) -> None:
@@ -883,7 +885,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertTrue(access_call["catalog"])
         self.assertTrue(access_call["check_mode"])
 
-    def test_tag_list_excludes_grouped_tags(self) -> None:
+    def test_tag_list_can_filter_out_grouped_tags(self) -> None:
         session = _RecordingSession(
             rows=[types.SimpleNamespace(id=10, name="Gameplay", game_id=1)],
             scalar_values=[1],
@@ -892,7 +894,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         with patch.object(
             self.api_tag.catalog, "AsyncSessionLocal", return_value=session
         ):
-            response = self.client.get(f"{self.main_url}/tags", params={"name": "game"})
+            response = self.client.get(f"{self.main_url}/tags", params={"name": "game", "ungrouped": True})
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
@@ -910,12 +912,11 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("group_id is null", count_sql)
         self.assertIn("group_id is null", list_sql)
 
-    def test_tag_list_can_include_games_and_orphaned(self) -> None:
+    def test_tag_list_can_include_unused_status(self) -> None:
         tag = types.SimpleNamespace(id=10, name="Gameplay", game_id=1, group=None)
         session = _RecordingSession(
             execute_results=[
                 [tag],
-                [(10, 1)],
                 [],
             ],
             scalar_values=[1],
@@ -926,7 +927,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.get(
                 f"{self.main_url}/tags",
-                params={"name": "game", "include": ["games", "orphaned"]},
+                params={"name": "game", "include": ["unused"]},
             )
 
         self.assertEqual(response.status_code, 200)
@@ -938,66 +939,18 @@ class ModListSizeFilterTests(unittest.TestCase):
                     "id": 10,
                     "name": "Gameplay",
                     "game_id": 1,
-                    "orphaned": False,
-                    "games": [1],
+                    "unused": False,
                 }
             ],
         )
         self.assertEqual(len(session.scalar_statements), 1)
-        self.assertEqual(len(session.execute_statements), 3)
-
-    def test_orphan_tag_list_requires_tag_delete_and_checks_usage_relations(self) -> None:
-        tag = types.SimpleNamespace(id=10, name="Gameplay", game_id=1)
-        session = _RecordingSession(rows=[tag], scalar_values=[1])
-        access_mock = AsyncMock(return_value=_tag_access())
-
-        with (
-            patch.object(
-                self.api_tag.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_tag.tools,
-                "access_tags",
-                access_mock,
-            ),
-        ):
-            response = self.client.get(
-                f"{self.main_url}/tags/orphaned", params={"name": "game"}
-            )
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(
-            body["items"],
-            [{"id": 10, "name": "Gameplay", "game_id": 1}],
-        )
-        self.assertEqual(body["pagination"]["total"], 1)
-        self.assertEqual(len(session.scalar_statements), 1)
-        self.assertEqual(len(session.execute_statements), 1)
-        access_mock.assert_awaited_once()
-        count_sql = str(
-            session.scalar_statements[0].compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        list_sql = str(
-            session.execute_statements[0].compile(
-                compile_kwargs={"literal_binds": True}
-            )
-        ).lower()
-        self.assertIn("unity_mods_tags", count_sql)
-        self.assertIn("modpacks_tags", count_sql)
-        self.assertIn("unity_allowed_mods_tags", count_sql)
-        self.assertTrue("not (exists" in count_sql or "not exists" in count_sql)
-        self.assertIn("unity_mods_tags", list_sql)
-        self.assertIn("modpacks_tags", list_sql)
-        self.assertIn("unity_allowed_mods_tags", list_sql)
-        self.assertTrue("not (exists" in list_sql or "not exists" in list_sql)
+        self.assertEqual(len(session.execute_statements), 2)
 
     def test_tag_detail_includes_requested_fields(self) -> None:
         group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         tag = types.SimpleNamespace(id=123, name="1920x1080", game_id=1, group=group)
         session = _RecordingSession(
             get_map={(self.api_tag.catalog.Tag, 123): tag},
-            execute_results=[[1]],
             scalar_values=[False],
         )
 
@@ -1006,7 +959,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.get(
                 f"{self.main_url}/tags/123",
-                params={"include": ["group", "games", "orphaned"]},
+                params={"include": ["group", "unused"]},
             )
 
         self.assertEqual(response.status_code, 200)
@@ -1017,8 +970,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "name": "1920x1080",
                 "game_id": 1,
                 "group": {"id": 5, "name": "Resolution", "game_id": 1},
-                "orphaned": False,
-                "games": [1],
+                "unused": False,
             },
         )
 
@@ -1036,7 +988,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                self.api_tag.tools,
+                common_tools,
                 "access_game_action",
                 AsyncMock(return_value=_game_tag_access()),
             ),
@@ -1074,7 +1026,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                self.api_tag.tools,
+                common_tools,
                 "access_game_action",
                 AsyncMock(return_value=_game_tag_access()),
             ),
@@ -1110,7 +1062,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                self.api_tag.tools,
+                common_tools,
                 "access_game_action",
                 access_mock,
             ),
@@ -1135,10 +1087,10 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(session.flush_count, 1)
         self.assertEqual(session.commit_count, 1)
         self.assertEqual(
-            sum(isinstance(stmt, Insert) for stmt in session.execute_statements), 3
+            sum(isinstance(stmt, Insert) for stmt in session.execute_statements), 2
         )
         self.assertEqual(
-            sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 4
+            sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 3
         )
 
     def test_merge_tags_defaults_title_to_first_requested_tag(self) -> None:
@@ -1159,7 +1111,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                self.api_tag.tools,
+                common_tools,
                 "access_game_action",
                 AsyncMock(return_value=access_result),
             ),
@@ -1175,7 +1127,7 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_merge_tags_requires_tag_add_and_delete_rights(self) -> None:
         access_mock = AsyncMock(return_value=_game_tag_access(False))
 
-        with patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)), patch.object(self.api_tag.tools, "access_game_action", access_mock):
+        with patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)), patch.object(common_tools, "access_game_action", access_mock):
             response = self.client.post(
                 f"{self.main_url}/tags/merge",
                 json={"tags": [3, 5]},
@@ -1210,46 +1162,6 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("game_id = 7", count_sql)
         self.assertIn("tag_groups.game_id", list_sql)
         self.assertIn("game_id = 7", list_sql)
-
-    def test_orphan_tag_group_list_requires_tag_delete_and_checks_empty_groups(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
-        session = _RecordingSession(rows=[group], scalar_values=[1])
-        access_mock = AsyncMock(return_value=_tag_access())
-
-        with (
-            patch.object(
-                self.api_tag_group.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_tag_group.tools,
-                "access_tags",
-                access_mock,
-            ),
-        ):
-            response = self.client.get(
-                f"{self.main_url}/tag-groups/orphaned", params={"name": "res"}
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["items"], [{"id": 5, "name": "Resolution", "game_id": 1}])
-        self.assertEqual(response.json()["pagination"]["total"], 1)
-        self.assertEqual(len(session.scalar_statements), 1)
-        self.assertEqual(len(session.execute_statements), 1)
-        access_mock.assert_awaited_once()
-        count_sql = str(
-            session.scalar_statements[0].compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        list_sql = str(
-            session.execute_statements[0].compile(
-                compile_kwargs={"literal_binds": True}
-            )
-        ).lower()
-        self.assertIn("tag_groups", count_sql)
-        self.assertIn("tags", count_sql)
-        self.assertTrue("not (exists" in count_sql or "not exists" in count_sql)
-        self.assertIn("tag_groups", list_sql)
-        self.assertIn("tags", list_sql)
-        self.assertTrue("not (exists" in list_sql or "not exists" in list_sql)
 
     def test_tag_group_tags_can_filter_by_game(self) -> None:
         group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
@@ -1299,7 +1211,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.api_tag_group.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
-                self.api_tag_group.tools,
+                common_tools,
                 "access_game_action",
                 AsyncMock(return_value=_game_tag_access()),
             ),
@@ -2583,12 +2495,9 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "resources",
             },
         )
-        self.assertEqual(include_enum("/tags", "get"), {"orphaned", "group", "games"})
+        self.assertEqual(include_enum("/tags", "get"), {"unused", "group"})
         self.assertEqual(
-            include_enum("/tags/orphaned", "get"), {"orphaned", "group", "games"}
-        )
-        self.assertEqual(
-            include_enum("/tags/{tag_id}", "get"), {"orphaned", "group", "games"}
+            include_enum("/tags/{tag_id}", "get"), {"unused", "group"}
         )
         scope_enum = lambda path, method: next(
             parameter
@@ -2616,15 +2525,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("page_size", parameter_names("/games/{game_id}/tags", "get"))
         self.assertIn("name", parameter_names("/games/{game_id}/tags", "get"))
         self.assertIn("ids", parameter_names("/games/{game_id}/tags", "get"))
-        self.assertEqual(
-            parameter_names("/tags/orphaned", "get"),
-            {"page", "page_size", "name", "ids", "include"},
-        )
         self.assertIn("include", parameter_names("/tags/{tag_id}", "get"))
-        self.assertEqual(
-            parameter_names("/tag-groups/orphaned", "get"),
-            {"page", "page_size", "name", "ids"},
-        )
         self.assertIn("game_id", parameter_names("/tag-groups", "get"))
         self.assertIn("game_id", parameter_names("/tag-groups/{group_id}/tags", "get"))
         self.assertIn("ids", parameter_names("/tag-groups/{group_id}/tags", "get"))
@@ -2696,11 +2597,11 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("/mods/build/conflicts", schema["paths"])
         self.assertIn("/mods/build/dependencies/missing", schema["paths"])
         self.assertIn("/tags", schema["paths"])
-        self.assertIn("/tags/orphaned", schema["paths"])
+        self.assertNotIn("/tags/orphaned", schema["paths"])
         self.assertIn("/tags/merge", schema["paths"])
         self.assertIn("/tags/{tag_id}", schema["paths"])
         self.assertIn("/tag-groups", schema["paths"])
-        self.assertIn("/tag-groups/orphaned", schema["paths"])
+        self.assertNotIn("/tag-groups/orphaned", schema["paths"])
         self.assertIn("/tag-groups/{group_id}", schema["paths"])
         self.assertIn("/tag-groups/{group_id}/tags", schema["paths"])
         self.assertIn("/modpacks", schema["paths"])
@@ -2724,16 +2625,9 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertNotIn("git_url", modpack_read["properties"])
         tag_read = schema["components"]["schemas"]["TagRead"]
         self.assertIn("group", tag_read["properties"])
-        self.assertIn("orphaned", tag_read["properties"])
-        self.assertIn("games", tag_read["properties"])
-        games_schema = tag_read["properties"]["games"]
-        if "items" in games_schema:
-            self.assertEqual(games_schema["items"]["type"], "integer")
-        else:
-            array_schema = next(
-                item for item in games_schema["anyOf"] if item.get("type") == "array"
-            )
-            self.assertEqual(array_schema["items"]["type"], "integer")
+        self.assertIn("unused", tag_read["properties"])
+        self.assertIn("game_id", tag_read["properties"])
+        self.assertNotIn("games", tag_read["properties"])
         mod_rating_read = schema["components"]["schemas"]["ModRatingRead"]
         self.assertIn("rating", mod_rating_read["properties"])
         self.assertIn("votes_count", mod_rating_read["properties"])

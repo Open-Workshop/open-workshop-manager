@@ -230,9 +230,11 @@ async def access_admin(request: Request) -> bool:
         standarts.UnauthorizedError: If the session is invalid.
         standarts.ForbiddenError: If the access service denies the legacy admin-only right.
     """
-    # Creating games can be delegated; the global tag registry remains admin-only.
-    access_result = await access_tags(request=request)
-    require_access_right(request, access_result, access_result.add)
+    try:
+        access_result = await access_client.resolve_admin(request=request)
+    except access_client.AccessServiceError as exc:
+        _raise_access_service_error(str(request.url), exc)
+    require_access_right(request, access_result, access_result.allowed)
     return True
 
 
@@ -467,17 +469,6 @@ async def access_modpack_add(
 ) -> access_client.ModpackAddResponse:
     try:
         return await access_client.resolve_modpack_add(
-            request=request,
-        )
-    except access_client.AccessServiceError as exc:
-        _raise_access_service_error(str(request.url), exc)
-
-
-async def access_tags(
-    request: Request,
-) -> access_client.SimpleCrudResponse:
-    try:
-        return await access_client.resolve_tags(
             request=request,
         )
     except access_client.AccessServiceError as exc:

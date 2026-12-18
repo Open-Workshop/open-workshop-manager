@@ -407,23 +407,18 @@ def _exclude_dependency_requirement(
 
 
 async def _load_mod_feed_tag_groups(session, game: int) -> list[dict[str, object]]:
-    allowed_tag_exists = (
+    tag_exists = (
         select(1)
-        .select_from(
-            catalog.Tag.__table__.join(
-                catalog.allowed_mods_tags,
-                catalog.allowed_mods_tags.c.tag_id == catalog.Tag.id,
-            )
-        )
+        .select_from(catalog.Tag)
         .where(catalog.Tag.group_id == catalog.TagGroup.id)
     )
     if game > 0:
-        allowed_tag_exists = allowed_tag_exists.where(catalog.allowed_mods_tags.c.game_id == game)
+        tag_exists = tag_exists.where(catalog.Tag.game_id == game)
 
     groups = (
         await session.execute(
             select(catalog.TagGroup)
-            .where(allowed_tag_exists.exists())
+            .where(tag_exists.exists())
             .order_by(catalog.TagGroup.name, catalog.TagGroup.id)
         )
     ).scalars().all()

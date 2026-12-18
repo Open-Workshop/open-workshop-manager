@@ -68,7 +68,7 @@ class ModBatchQueryTests(unittest.TestCase):
             connection.execute(insert(catalog.Game), [dict(id=1, name="Game", type="game", mods_count=2, mods_downloads=0, source="local")])
             connection.execute(insert(catalog.TagGroup), [dict(id=1, name="Type", game_id=1)])
             connection.execute(insert(catalog.Tag), [dict(id=1, name="Zulu", group_id=1, game_id=1), dict(id=2, name="Alpha", group_id=None, game_id=1)])
-            connection.execute(insert(catalog.mods_tags), [dict(mod_id=1, tag_id=1), dict(mod_id=1, tag_id=2), dict(mod_id=2, tag_id=1)])
+            connection.execute(insert(catalog.mods_tags), [dict(mod_id=1, tag_id=1, game_id=1), dict(mod_id=1, tag_id=2, game_id=1), dict(mod_id=2, tag_id=1, game_id=1)])
             connection.execute(insert(catalog.mods_dependencies), [dict(mod_id=1, dependence=4, optional=True), dict(mod_id=1, dependence=3, optional=False)])
             connection.execute(insert(catalog.mods_conflicts), [dict(mod_id=1, conflict=2), dict(mod_id=2, conflict=1), dict(mod_id=1, conflict=3)])
             connection.execute(insert(account.mod_and_author), [dict(mod_id=1, user_id=42, owner=True), dict(mod_id=2, user_id=41, owner=False)])
@@ -120,7 +120,6 @@ class ModBatchQueryTests(unittest.TestCase):
         catalog.Modpack.__table__.create(self.engine)
         catalog.Genre.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
-        catalog.allowed_mods_tags.create(self.engine)
         request = SimpleNamespace(url="http://test/games/1")
         access = SimpleNamespace(delete=SimpleNamespace(value=True))
         cleanup = AsyncMock(return_value=True)
@@ -278,12 +277,11 @@ class ModBatchQueryTests(unittest.TestCase):
     def test_game_batch_matches_single_game_results(self):
         catalog.Genre.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
-        catalog.allowed_mods_tags.create(self.engine)
         with self.engine.begin() as connection:
             connection.execute(insert(catalog.Game), [dict(id=2, name="Other", type="game", mods_count=0, mods_downloads=0, source="local")])
             connection.execute(insert(catalog.Genre), [dict(id=1, name="Action")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1)])
-            connection.execute(insert(catalog.allowed_mods_tags), [dict(game_id=1, tag_id=1), dict(game_id=1, tag_id=2), dict(game_id=2, tag_id=1)])
+            connection.execute(insert(catalog.Tag), [dict(id=3, name="Zulu", group_id=None, game_id=2)])
             connection.execute(insert(catalog.Resource), [dict(id=3, type="image", sort_order=0, url="https://example.org/game", owner_type="games", owner_id=1)])
         rows = self.session.execute(select(catalog.Game).order_by(catalog.Game.id)).scalars().all()
         async def check():

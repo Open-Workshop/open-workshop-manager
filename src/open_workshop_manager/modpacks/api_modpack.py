@@ -920,7 +920,7 @@ async def add_modpack_tag(request: Request, modpack_id: int, tag_id: int):
             )
 
         await session.execute(
-            insert(catalog.modpacks_tags).values(modpack_id=modpack_id, tag_id=tag_id)
+            insert(catalog.modpacks_tags).values(modpack_id=modpack_id, tag_id=tag_id, game_id=modpack.game)
         )
         await session.commit()
 

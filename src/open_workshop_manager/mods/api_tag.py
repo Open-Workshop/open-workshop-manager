@@ -8,7 +8,7 @@ from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import and_, delete, func, insert, literal, select
 from sqlalchemy.orm import joinedload
 
-from open_workshop_manager import standarts, tools
+from open_workshop_manager import standarts
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
     ensure_non_empty_patch,
@@ -26,13 +26,14 @@ from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
     serialize_tag_group,
 )
+from open_workshop_manager.mods.tag_permissions import require_game_tag_access
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
 
-TagIncludeField = Literal["orphaned", "group", "games"]
+TagIncludeField = Literal["unused", "group"]
 
-TAG_INCLUDE_FIELDS = {"orphaned", "group", "games"}
+TAG_INCLUDE_FIELDS = {"unused", "group"}
 
 TAG_BAD_REQUEST_RESPONSE = standarts.response_spec(
     standarts.build_problem(
@@ -109,7 +110,7 @@ def _normalize_include(request: Request, include: list[str]) -> set[str]:
     return normalized
 
 
-def _tag_is_orphan_condition():
+def _tag_is_unused_condition():
     return and_(
         ~select(1)
         .select_from(catalog.mods_tags)
@@ -118,10 +119,6 @@ def _tag_is_orphan_condition():
         ~select(1)
         .select_from(catalog.modpacks_tags)
         .where(catalog.modpacks_tags.c.tag_id == catalog.Tag.id)
-        .exists(),
-        ~select(1)
-        .select_from(catalog.allowed_mods_tags)
-        .where(catalog.allowed_mods_tags.c.tag_id == catalog.Tag.id)
         .exists(),
     )
 
@@ -134,28 +131,7 @@ def _serialize_tag_base(tag: catalog.Tag) -> dict[str, object]:
     }
 
 
-async def _load_tag_games_map(session, tag_ids: list[int]) -> dict[int, list[int]]:
-    if not tag_ids:
-        return {}
-
-    rows = (
-        await session.execute(
-            select(
-                catalog.allowed_mods_tags.c.tag_id, catalog.allowed_mods_tags.c.game_id
-            )
-            .where(catalog.allowed_mods_tags.c.tag_id.in_(tag_ids))
-            .order_by(
-                catalog.allowed_mods_tags.c.tag_id, catalog.allowed_mods_tags.c.game_id
-            )
-        )
-    ).all()
-    games_by_tag: dict[int, list[int]] = {int(tag_id): [] for tag_id in tag_ids}
-    for tag_id, game_id in rows:
-        games_by_tag.setdefault(int(tag_id), []).append(int(game_id))
-    return games_by_tag
-
-
-async def _load_orphaned_tag_ids(session, tag_ids: list[int]) -> set[int]:
+async def _load_unused_tag_ids(session, tag_ids: list[int]) -> set[int]:
     if not tag_ids:
         return set()
 
@@ -164,7 +140,7 @@ async def _load_orphaned_tag_ids(session, tag_ids: list[int]) -> set[int]:
             await session.execute(
                 select(catalog.Tag.id)
                 .where(catalog.Tag.id.in_(tag_ids))
-                .where(_tag_is_orphan_condition())
+                .where(_tag_is_unused_condition())
                 .order_by(catalog.Tag.id)
             )
         )
@@ -179,7 +155,7 @@ async def _serialize_tag_with_includes(
     tag: catalog.Tag,
     include: set[str],
     *,
-    orphaned: bool | None = None,
+    unused: bool | None = None,
 ) -> TagRead:
     payload = _serialize_tag_base(tag)
 
@@ -190,28 +166,14 @@ async def _serialize_tag_with_includes(
                 mode="json", exclude_none=True
             )
 
-    if "games" in include:
-        game_ids = (
-            (
-                await session.execute(
-                    select(catalog.allowed_mods_tags.c.game_id)
-                    .where(catalog.allowed_mods_tags.c.tag_id == tag.id)
-                    .order_by(catalog.allowed_mods_tags.c.game_id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        payload["games"] = [int(game_id) for game_id in game_ids]
-
-    if "orphaned" in include:
-        if orphaned is None:
-            orphaned = bool(
+    if "unused" in include:
+        if unused is None:
+            unused = bool(
                 await session.scalar(
-                    select(_tag_is_orphan_condition()).where(catalog.Tag.id == tag.id)
+                    select(_tag_is_unused_condition()).where(catalog.Tag.id == tag.id)
                 )
             )
-        payload["orphaned"] = bool(orphaned)
+        payload["unused"] = bool(unused)
 
     return TagRead.model_validate(payload)
 
@@ -221,15 +183,12 @@ async def _serialize_tags_with_includes(
     tags: list[catalog.Tag],
     include: set[str],
     *,
-    orphaned: bool | None = None,
+    unused: bool | None = None,
 ) -> list[TagRead]:
     tag_ids = [int(tag.id) for tag in tags]
-    games_by_tag = (
-        await _load_tag_games_map(session, tag_ids) if "games" in include else {}
-    )
-    orphaned_ids = (
-        await _load_orphaned_tag_ids(session, tag_ids)
-        if "orphaned" in include and orphaned is None
+    unused_ids = (
+        await _load_unused_tag_ids(session, tag_ids)
+        if "unused" in include and unused is None
         else set()
     )
 
@@ -244,32 +203,14 @@ async def _serialize_tags_with_includes(
                     mode="json", exclude_none=True
                 )
 
-        if "games" in include:
-            payload["games"] = games_by_tag.get(int(tag.id), [])
-
-        if "orphaned" in include:
-            payload["orphaned"] = bool(
-                orphaned if orphaned is not None else int(tag.id) in orphaned_ids
+        if "unused" in include:
+            payload["unused"] = bool(
+                unused if unused is not None else int(tag.id) in unused_ids
             )
 
         items.append(TagRead.model_validate(payload))
 
     return items
-
-
-async def _ensure_tag_crud_access(request: Request, *right_names: str) -> None:
-    access_result = await tools.access_tags(request=request)
-    for right_name in right_names:
-        tools.require_access_right(
-            request,
-            access_result,
-            getattr(access_result, right_name, None),
-        )
-
-
-async def _ensure_game_tag_access(request: Request, game_id: int) -> None:
-    access = await tools.access_game_action(request=request, game_id=game_id)
-    tools.require_access_right(request, access, access.edit.tags)
 
 
 async def _tag_game_id(request: Request, tag_id: int) -> int:
@@ -288,13 +229,13 @@ async def _copy_tag_associations(
     target_tag_id: int,
 ) -> None:
     rows = (
-        select(owner_column, literal(target_tag_id))
+        select(owner_column, literal(target_tag_id), table.c.game_id)
         .where(table.c.tag_id.in_(source_tag_ids))
         .distinct()
     )
     await session.execute(
         insert(table).from_select(
-            [owner_column.name, table.c.tag_id.name],
+            [owner_column.name, table.c.tag_id.name, table.c.game_id.name],
             rows,
         )
     )
@@ -306,7 +247,7 @@ async def _copy_tag_associations(
     summary="List tags",
     description=(
         "Returns a paginated list of tags with optional name, ID, and game filters.\n\n"
-        "Use `include` to opt into `orphaned`, `group`, and `games`."
+        "Use `include` to opt into `unused` and `group`."
     ),
     status_code=200,
     response_model=TagListResponse,
@@ -332,6 +273,7 @@ async def list_tags(
         default_factory=list, description="Limit results to these tag IDs."
     ),
     game_id: int | None = Query(default=None, ge=1, description="Filter by game ID."),
+    ungrouped: bool = Query(default=False, description="Only tags without a group."),
     include: list[TagIncludeField] = Query(
         default_factory=list,
         description="Additional fields to include in each tag object.",
@@ -339,12 +281,11 @@ async def list_tags(
 ):
     include_set = _normalize_include(request, include)
     async with catalog.AsyncSessionLocal() as session:
-        count_stmt = (
-            select(func.count())
-            .select_from(catalog.Tag)
-            .where(catalog.Tag.group_id.is_(None))
-        )
-        list_stmt = select(catalog.Tag).where(catalog.Tag.group_id.is_(None))
+        count_stmt = select(func.count()).select_from(catalog.Tag)
+        list_stmt = select(catalog.Tag)
+        if ungrouped:
+            count_stmt = count_stmt.where(catalog.Tag.group_id.is_(None))
+            list_stmt = list_stmt.where(catalog.Tag.group_id.is_(None))
         if "group" in include_set:
             list_stmt = list_stmt.options(joinedload(catalog.Tag.group))
 
@@ -365,91 +306,11 @@ async def list_tags(
         total = int((await session.scalar(count_stmt)) or 0)
         offset = page * page_size
         rows = (
-            (await session.execute(list_stmt.offset(offset).limit(page_size)))
+            (await session.execute(list_stmt.order_by(catalog.Tag.id).offset(offset).limit(page_size)))
             .scalars()
             .all()
         )
         items = await _serialize_tags_with_includes(session, rows, include_set)
-
-    return make_list_response(items, page=page, page_size=page_size, total=total)
-
-
-@router.get(
-    "/tags/orphaned",
-    tags=["Tag"],
-    summary="List orphaned tags",
-    description=(
-        "Returns tags that are not attached to any game, mod, or modpack. Admin privileges are required.\n\n"
-        "Use `include` to opt into `orphaned`, `group`, and `games`."
-    ),
-    status_code=200,
-    response_model=TagListResponse,
-    response_model_exclude_none=True,
-    response_description="Paginated orphan tag list.",
-    responses={
-        400: TAG_BAD_REQUEST_RESPONSE,
-        403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
-    },
-)
-async def list_orphaned_tags(
-    request: Request,
-    page_size: int = Query(
-        LIMITS.page.default,
-        ge=LIMITS.page.min,
-        le=LIMITS.page.max,
-        description="Maximum number of tags to return per page.",
-    ),
-    page: int = Query(0, ge=0, description="Zero-based page index."),
-    name: str | None = Query(
-        default=None,
-        max_length=LIMITS.tag.name_max,
-        description="Case-insensitive substring filter for the tag name.",
-    ),
-    ids: list[int] = Query(
-        default_factory=list, description="Limit results to these tag IDs."
-    ),
-    include: list[TagIncludeField] = Query(
-        default_factory=list,
-        description="Additional fields to include in each tag object.",
-    ),
-):
-    await _ensure_tag_crud_access(request, "delete")
-    include_set = _normalize_include(request, include)
-
-    orphan_condition = _tag_is_orphan_condition()
-    async with catalog.AsyncSessionLocal() as session:
-        count_stmt = (
-            select(func.count()).select_from(catalog.Tag).where(orphan_condition)
-        )
-        list_stmt = select(catalog.Tag).where(orphan_condition)
-        if "group" in include_set:
-            list_stmt = list_stmt.options(joinedload(catalog.Tag.group))
-
-        if name:
-            condition = catalog.Tag.name.ilike(f"%{name}%")
-            count_stmt = count_stmt.where(condition)
-            list_stmt = list_stmt.where(condition)
-
-        if ids:
-            count_stmt = count_stmt.where(catalog.Tag.id.in_(ids))
-            list_stmt = list_stmt.where(catalog.Tag.id.in_(ids))
-
-        total = int((await session.scalar(count_stmt)) or 0)
-        offset = page * page_size
-        rows = (
-            (
-                await session.execute(
-                    list_stmt.order_by(catalog.Tag.name, catalog.Tag.id)
-                    .offset(offset)
-                    .limit(page_size)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        items = await _serialize_tags_with_includes(
-            session, rows, include_set, orphaned=True
-        )
 
     return make_list_response(items, page=page, page_size=page_size, total=total)
 
@@ -487,7 +348,7 @@ async def merge_tags(
         )
 
     game_id = await _tag_game_id(request, source_tag_ids[0])
-    await _ensure_game_tag_access(request, game_id)
+    await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         group = None
@@ -535,13 +396,6 @@ async def merge_tags(
         )
         await _copy_tag_associations(
             session,
-            catalog.allowed_mods_tags,
-            catalog.allowed_mods_tags.c.game_id,
-            source_tag_ids,
-            int(tag.id),
-        )
-        await _copy_tag_associations(
-            session,
             catalog.modpacks_tags,
             catalog.modpacks_tags.c.modpack_id,
             source_tag_ids,
@@ -550,11 +404,6 @@ async def merge_tags(
         await session.execute(
             delete(catalog.mods_tags).where(
                 catalog.mods_tags.c.tag_id.in_(source_tag_ids)
-            )
-        )
-        await session.execute(
-            delete(catalog.allowed_mods_tags).where(
-                catalog.allowed_mods_tags.c.tag_id.in_(source_tag_ids)
             )
         )
         await session.execute(
@@ -575,7 +424,7 @@ async def merge_tags(
     "/tags/{tag_id}",
     tags=["Tag"],
     summary="Get tag",
-    description="Returns a single tag by ID. Use `include` to opt into `orphaned`, `group`, and `games`.",
+    description="Returns a single tag by ID. Use `include` to opt into `unused` and `group`.",
     status_code=200,
     response_model=TagRead,
     response_model_exclude_none=True,
@@ -605,7 +454,7 @@ async def get_tag(
     "/tags",
     tags=["Tag"],
     summary="Create tag",
-    description="Creates a tag for a game and allows it for that game. The game's tag editing right is required.",
+    description="Creates a tag belonging to a game. The game's tag editing right is required.",
     status_code=201,
     response_model=TagRead,
     response_model_exclude_none=True,
@@ -619,7 +468,7 @@ async def get_tag(
 async def create_tag(
     response: Response, request: Request, payload: TagCreate
 ) -> TagRead:
-    await _ensure_game_tag_access(request, payload.game_id)
+    await require_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         from open_workshop_manager.games.deletion import require_active_game
@@ -635,7 +484,6 @@ async def create_tag(
         tag = catalog.Tag(name=payload.name, group=group, game_id=payload.game_id)
         session.add(tag)
         await session.flush()
-        await session.execute(insert(catalog.allowed_mods_tags).values(game_id=payload.game_id, tag_id=tag.id))
         await session.commit()
         response.headers["Location"] = f"/tags/{tag.id}"
         return _serialize_tag(tag)
@@ -662,7 +510,7 @@ async def patch_tag(
     payload: TagPatch,
 ) -> TagRead:
     game_id = await _tag_game_id(request, tag_id)
-    await _ensure_game_tag_access(request, game_id)
+    await require_game_tag_access(request, game_id)
 
     data = payload.model_dump(exclude_unset=True)
     ensure_non_empty_patch(data)
@@ -715,7 +563,7 @@ async def patch_tag(
 )
 async def delete_tag(request: Request, tag_id: int) -> Response:
     game_id = await _tag_game_id(request, tag_id)
-    await _ensure_game_tag_access(request, game_id)
+    await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         tag = await session.get(catalog.Tag, tag_id)
@@ -724,11 +572,6 @@ async def delete_tag(request: Request, tag_id: int) -> Response:
 
         await session.execute(
             catalog.mods_tags.delete().where(catalog.mods_tags.c.tag_id == tag_id)
-        )
-        await session.execute(
-            catalog.allowed_mods_tags.delete().where(
-                catalog.allowed_mods_tags.c.tag_id == tag_id
-            )
         )
         await session.execute(
             catalog.modpacks_tags.delete().where(

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
-from open_workshop_manager import standarts, tools
+from open_workshop_manager import standarts
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
     ensure_non_empty_patch,
@@ -21,6 +21,7 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.tag_serialization import serialize_tag, serialize_tag_group
+from open_workshop_manager.mods.tag_permissions import require_game_tag_access
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
@@ -68,24 +69,6 @@ def _raise_tag_group_not_empty(request: Request) -> None:
 
 def _game_group_exists_condition(game_id: int):
     return catalog.TagGroup.game_id == game_id
-
-
-def _tag_group_is_orphan_condition():
-    return ~select(1).select_from(catalog.Tag).where(catalog.Tag.group_id == catalog.TagGroup.id).exists()
-
-
-async def _ensure_tag_group_crud_access(request: Request, right_name: str) -> None:
-    access_result = await tools.access_tags(request=request)
-    tools.require_access_right(
-        request,
-        access_result,
-        getattr(access_result, right_name, None),
-    )
-
-
-async def _ensure_game_tag_access(request: Request, game_id: int) -> None:
-    access = await tools.access_game_action(request=request, game_id=game_id)
-    tools.require_access_right(request, access, access.edit.tags)
 
 
 async def _group_game_id(request: Request, group_id: int) -> int:
@@ -143,61 +126,6 @@ async def list_tag_groups(
                 list_stmt.order_by(catalog.TagGroup.name, catalog.TagGroup.id)
                 .offset(offset)
                 .limit(page_size)
-            )
-        ).scalars().all()
-
-    items = [serialize_tag_group(row).model_dump(mode="json", exclude_none=True) for row in rows]
-    return make_list_response(items, page=page, page_size=page_size, total=total)
-
-
-@router.get(
-    "/tag-groups/orphaned",
-    tags=["Tag Group"],
-    summary="List orphaned tag groups",
-    description="Returns tag groups that do not contain any tags. Admin privileges are required.",
-    status_code=200,
-    response_model=TagGroupListResponse,
-    response_model_exclude_none=True,
-    response_description="Paginated orphan tag group list.",
-    responses={403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC},
-)
-async def list_orphaned_tag_groups(
-    request: Request,
-    page_size: int = Query(
-        LIMITS.page.default,
-        ge=LIMITS.page.min,
-        le=LIMITS.page.max,
-        description="Maximum number of tag groups to return per page.",
-    ),
-    page: int = Query(0, ge=0, description="Zero-based page index."),
-    name: str | None = Query(
-        default=None,
-        max_length=LIMITS.tag.name_max,
-        description="Case-insensitive substring filter for the tag group name.",
-    ),
-    ids: list[int] = Query(default_factory=list, description="Limit results to these tag group IDs."),
-):
-    await _ensure_tag_group_crud_access(request, "delete")
-
-    orphan_condition = _tag_group_is_orphan_condition()
-    async with catalog.AsyncSessionLocal() as session:
-        count_stmt = select(func.count()).select_from(catalog.TagGroup).where(orphan_condition)
-        list_stmt = select(catalog.TagGroup).where(orphan_condition)
-
-        if name:
-            condition = catalog.TagGroup.name.ilike(f"%{name}%")
-            count_stmt = count_stmt.where(condition)
-            list_stmt = list_stmt.where(condition)
-
-        if ids:
-            count_stmt = count_stmt.where(catalog.TagGroup.id.in_(ids))
-            list_stmt = list_stmt.where(catalog.TagGroup.id.in_(ids))
-
-        total = int((await session.scalar(count_stmt)) or 0)
-        offset = page * page_size
-        rows = (
-            await session.execute(
-                list_stmt.order_by(catalog.TagGroup.name, catalog.TagGroup.id).offset(offset).limit(page_size)
             )
         ).scalars().all()
 
@@ -311,7 +239,7 @@ async def create_tag_group(
     request: Request,
     payload: TagGroupCreate,
 ) -> TagGroupRead:
-    await _ensure_game_tag_access(request, payload.game_id)
+    await require_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         from open_workshop_manager.games.deletion import require_active_game
@@ -344,7 +272,7 @@ async def patch_tag_group(
     payload: TagGroupPatch,
 ) -> TagGroupRead:
     game_id = await _group_game_id(request, group_id)
-    await _ensure_game_tag_access(request, game_id)
+    await require_game_tag_access(request, game_id)
 
     data = payload.model_dump(exclude_unset=True)
     ensure_non_empty_patch(data)
@@ -380,7 +308,7 @@ async def patch_tag_group(
 )
 async def delete_tag_group(request: Request, group_id: int) -> Response:
     game_id = await _group_game_id(request, group_id)
-    await _ensure_game_tag_access(request, game_id)
+    await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         group = await session.get(catalog.TagGroup, group_id)

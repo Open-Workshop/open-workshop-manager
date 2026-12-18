@@ -127,8 +127,7 @@ async def _load_game_tags(session, game_id: int) -> list[catalog.Tag]:
     return (
         await session.execute(
             select(catalog.Tag)
-            .join(catalog.allowed_mods_tags)
-            .where(catalog.allowed_mods_tags.c.game_id == game_id)
+            .where(catalog.Tag.game_id == game_id)
             .options(joinedload(catalog.Tag.group))
             .order_by(catalog.Tag.group_id, catalog.Tag.name, catalog.Tag.id)
         )
@@ -180,9 +179,8 @@ async def _load_game_includes_batch(session, rows, include: set[str]):
         for game_id in ids:
             data[game_id]["tags"] = []
         results = (await session.execute(
-            select(catalog.allowed_mods_tags.c.game_id, catalog.Tag)
-            .join(catalog.Tag, catalog.Tag.id == catalog.allowed_mods_tags.c.tag_id)
-            .where(catalog.allowed_mods_tags.c.game_id.in_(ids))
+            select(catalog.Tag.game_id, catalog.Tag)
+            .where(catalog.Tag.game_id.in_(ids))
             .options(joinedload(catalog.Tag.group))
             .order_by(catalog.Tag.group_id, catalog.Tag.name, catalog.Tag.id)
         )).all()

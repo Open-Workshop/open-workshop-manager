@@ -259,40 +259,14 @@ class AccessServicePassThroughTests(unittest.TestCase):
         self.assertTrue(result.add.value)
         self.assertFalse(result.anonymous_add.value)
 
-    def test_resolve_tags_uses_access_patch_endpoint(self) -> None:
-        access_payload = {
-            "authenticated": True,
-            "owner_id": 42,
-            "add": {
-                "value": True,
-                "reason": "ok",
-                "reason_code": "allowed",
-            },
-            "edit": {
-                "value": False,
-                "reason": "no edit",
-                "reason_code": "forbidden",
-            },
-            "delete": {
-                "value": True,
-                "reason": "ok",
-                "reason_code": "allowed",
-            },
-        }
-
-        request_json = AsyncMock(return_value=access_payload)
+    def test_resolve_admin_uses_explicit_access_endpoint(self) -> None:
+        payload = {"authenticated": True, "owner_id": 42,
+                   "allowed": {"value": True, "reason": "ok", "reason_code": "admin"}}
+        request_json = AsyncMock(return_value=payload)
         with patch.object(access_client, "_request_json", request_json):
-            result = asyncio.run(access_client.resolve_tags())
-
-        request_json.assert_awaited_once_with(
-            "PATCH",
-            "/tags",
-            None,
-            cookies={},
-        )
-        self.assertTrue(result.add.value)
-        self.assertFalse(result.edit.value)
-        self.assertTrue(result.delete.value)
+            result = asyncio.run(access_client.resolve_admin())
+        request_json.assert_awaited_once_with("GET", "/admin", None, cookies={})
+        self.assertTrue(result.allowed.value)
 
     def test_resolve_genres_uses_access_patch_endpoint(self) -> None:
         access_payload = {
@@ -416,11 +390,11 @@ class AccessServicePassThroughTests(unittest.TestCase):
 
     def test_legacy_access_admin_uses_access_service_not_local_session(self) -> None:
         request = types.SimpleNamespace(cookies={}, url="http://manager.test/admin")
-        access_payload = access_client.GameAddResponse.model_validate(
+        access_payload = access_client.AdminAccessResponse.model_validate(
             {
                 "authenticated": True,
                 "owner_id": 42,
-                "add": {
+                "allowed": {
                     "value": True,
                     "reason": "ok",
                     "reason_code": "allowed",
@@ -431,9 +405,9 @@ class AccessServicePassThroughTests(unittest.TestCase):
         with (
             patch.object(
                 access_client,
-                "resolve_tags",
+                "resolve_admin",
                 AsyncMock(return_value=access_payload),
-            ) as resolve_tags,
+            ) as resolve_admin,
             patch.object(
                 tools.account,
                 "check_access",
@@ -442,7 +416,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
         ):
             self.assertTrue(asyncio.run(tools.access_admin(request)))
 
-        resolve_tags.assert_awaited_once_with(request=request)
+        resolve_admin.assert_awaited_once_with(request=request)
 
     def test_access_mods_uses_catalog_right_for_catalog_mode(self) -> None:
         request = types.SimpleNamespace(cookies={})

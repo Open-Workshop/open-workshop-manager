@@ -282,64 +282,6 @@ async def delete_game_genre(request: Request, game_id: int, genre_id: int):
 
 
 @router.post(
-    "/games/{game_id}/tags/{tag_id}",
-    tags=["Association", "Game", "Tag"],
-    summary="Allow game tag",
-    description="Allows a tag for a game.",
-    status_code=204,
-)
-async def add_game_tag(request: Request, game_id: int, tag_id: int):
-    access_result = await tools.access_game_action(request=request, game_id=game_id)
-    tools.require_access_right(request, access_result, access_result.edit.tags)
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_game_exists(session, request, game_id)
-        await _ensure_tag_exists(session, request, tag_id)
-        tag_game = await session.scalar(select(catalog.Tag.game_id).where(catalog.Tag.id == tag_id))
-        if tag_game != game_id:
-            raise standarts.ConflictError(detail="Tag belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
-        exists = await session.execute(
-            select(catalog.allowed_mods_tags).where(
-                catalog.allowed_mods_tags.c.game_id == game_id,
-                catalog.allowed_mods_tags.c.tag_id == tag_id,
-            )
-        )
-        if exists.first() is not None:
-            _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
-        await session.execute(
-            insert(catalog.allowed_mods_tags).values(game_id=game_id, tag_id=tag_id)
-        )
-        await session.commit()
-
-    return Response(status_code=204)
-
-
-@router.delete(
-    "/games/{game_id}/tags/{tag_id}",
-    tags=["Association", "Game", "Tag"],
-    summary="Disallow game tag",
-    description="Removes a tag allowance from a game.",
-    status_code=204,
-)
-async def delete_game_tag(request: Request, game_id: int, tag_id: int):
-    access_result = await tools.access_game_action(request=request, game_id=game_id)
-    tools.require_access_right(request, access_result, access_result.edit.tags)
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_game_exists(session, request, game_id)
-        await _ensure_tag_exists(session, request, tag_id)
-        await session.execute(
-            delete(catalog.allowed_mods_tags).where(
-                catalog.allowed_mods_tags.c.game_id == game_id,
-                catalog.allowed_mods_tags.c.tag_id == tag_id,
-            )
-        )
-        await session.commit()
-
-    return Response(status_code=204)
-
-
-@router.post(
     "/mods/{mod_id}/dependencies/{dependency_mod_id}",
     tags=["Association", "Mod"],
     summary="Add mod dependency",
@@ -523,7 +465,7 @@ async def add_mod_tag(request: Request, mod_id: int, tag_id: int):
         if exists.first() is not None:
             _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
         await session.execute(
-            insert(catalog.mods_tags).values(mod_id=mod_id, tag_id=tag_id)
+            insert(catalog.mods_tags).values(mod_id=mod_id, tag_id=tag_id, game_id=mod.game)
         )
         await session.commit()
 

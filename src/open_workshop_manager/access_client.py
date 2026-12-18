@@ -113,6 +113,10 @@ class SimpleCrudResponse(AccessState):
     delete: BaseRight
 
 
+class AdminAccessResponse(AccessState):
+    allowed: BaseRight
+
+
 class GameEditResponse(AccessModel):
     title: BaseRight
     description: BaseRight
@@ -317,17 +321,17 @@ async def resolve_modpack_add(
     )
 
 
-async def resolve_tags(
+async def resolve_admin(
     *,
     request: Request | None = None,
-) -> SimpleCrudResponse:
+) -> AdminAccessResponse:
     data = await _request_json(
-        "PATCH",
-        "/tags",
+        "GET",
+        "/admin",
         None,
         cookies=_session_cookies(request),
     )
-    return SimpleCrudResponse.model_validate(data)
+    return AdminAccessResponse.model_validate(data)
 
 
 async def resolve_genres(

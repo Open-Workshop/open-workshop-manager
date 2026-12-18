@@ -8,17 +8,20 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
     Table,
     Text,
+    UniqueConstraint,
+    and_,
     text,
 )
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
 from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, foreign, mapped_column, relationship
 
 from open_workshop_manager import settings as config
 
@@ -57,37 +60,30 @@ game_genres = Table(
     Column("genre_id", Integer, ForeignKey("genres.id")),
 )
 
-allowed_mods_tags = Table(
-    "unity_allowed_mods_tags",
-    Base.metadata,  # Разрешенные игрой теги для модов
-    Column("game_id", Integer, ForeignKey("games.id")),
-    Column("tag_id", Integer, ForeignKey("tags.id")),
-)
-
-Index(
-    "ix_allowed_mods_tags_game_tag",
-    allowed_mods_tags.c.game_id,
-    allowed_mods_tags.c.tag_id,
-)
-Index(
-    "ix_allowed_mods_tags_tag_game",
-    allowed_mods_tags.c.tag_id,
-    allowed_mods_tags.c.game_id,
-)
-
 mods_tags = Table(
     "unity_mods_tags",
-    Base.metadata,  # Теги для игр
-    Column("mod_id", Integer, ForeignKey("mods.id")),
-    Column("tag_id", Integer, ForeignKey("tags.id")),
+    Base.metadata,
+    Column("mod_id", Integer, nullable=False),
+    Column("tag_id", Integer, nullable=False),
+    Column("game_id", Integer, nullable=False),
+    ForeignKeyConstraint(["mod_id", "game_id"], ["mods.id", "mods.game"], name="fk_mod_tags_mod_game"),
+    ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"], name="fk_mod_tags_tag_game"),
+    UniqueConstraint("mod_id", "tag_id", name="uq_mod_tags_mod_tag"),
 )
+Index("ix_mod_tags_mod_game", mods_tags.c.mod_id, mods_tags.c.game_id)
+Index("ix_mod_tags_tag_game", mods_tags.c.tag_id, mods_tags.c.game_id)
 
 modpacks_tags = Table(
     "modpacks_tags",
     Base.metadata,  # Теги для модпаков
-    Column("modpack_id", Integer, ForeignKey("modpacks.id", ondelete="CASCADE"), nullable=False),
-    Column("tag_id", Integer, ForeignKey("tags.id", ondelete="CASCADE"), nullable=False),
+    Column("modpack_id", Integer, nullable=False),
+    Column("tag_id", Integer, nullable=False),
+    Column("game_id", Integer, nullable=False),
+    ForeignKeyConstraint(["modpack_id", "game_id"], ["modpacks.id", "modpacks.game"], name="fk_modpack_tags_pack_game", ondelete="CASCADE"),
+    ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"], name="fk_modpack_tags_tag_game", ondelete="CASCADE"),
 )
+Index("ix_modpack_tags_pack_game", modpacks_tags.c.modpack_id, modpacks_tags.c.game_id)
+Index("ix_modpack_tags_tag_game", modpacks_tags.c.tag_id, modpacks_tags.c.game_id)
 
 Index(
     "ux_modpacks_tags_modpack_tag",
@@ -190,9 +186,6 @@ class Game(Base):  # Таблица "игры"
     deletion_retry_at: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
     genres: Mapped[list["Genre"]] = relationship("Genre", secondary=game_genres, backref="games")
-    allowed_tags_for_mods: Mapped[list["Tag"]] = relationship(
-        "Tag", secondary=allowed_mods_tags, backref="games", viewonly=True
-    )
 
 
 Index("ix_games_source_id", Game.source_id)
@@ -201,6 +194,7 @@ Index("ix_games_deletion_queue", Game.condition, Game.deletion_retry_at, Game.id
 
 class Mod(Base):  # Таблица "моды"
     __tablename__ = "mods"
+    __table_args__ = (UniqueConstraint("id", "game", name="uq_mods_id_game"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
@@ -275,6 +269,7 @@ Index("ix_mods_visible_created", Mod.condition, Mod.public, Mod.date_creation)
 
 class Modpack(Base):  # Таблица "модпаки"
     __tablename__ = "modpacks"
+    __table_args__ = (UniqueConstraint("id", "game", name="uq_modpacks_id_game"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
@@ -382,6 +377,7 @@ class Genre(Base):  # Жанры для игр
 
 class TagGroup(Base):
     __tablename__ = "tag_groups"
+    __table_args__ = (UniqueConstraint("id", "game_id", name="uq_tag_groups_id_game"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
@@ -390,21 +386,30 @@ class TagGroup(Base):
 
 class Tag(Base):  # Теги для модов
     __tablename__ = "tags"
+    __table_args__ = (
+        UniqueConstraint("id", "game_id", name="uq_tags_id_game"),
+        ForeignKeyConstraint(
+            ["group_id", "game_id"], ["tag_groups.id", "tag_groups.game_id"],
+            name="fk_tags_group_game",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128))
     group_id: Mapped[int | None] = mapped_column(
         Integer,
-        ForeignKey("tag_groups.id"),
         nullable=True,
     )
-    group: Mapped[TagGroup | None] = relationship("TagGroup", backref="tags")
-
-    associated_games: Mapped[list["Game"]] = relationship(
-        "Game", secondary=allowed_mods_tags, backref="tags", viewonly=True
+    group: Mapped[TagGroup | None] = relationship(
+        "TagGroup",
+        primaryjoin=lambda: and_(
+            foreign(Tag.group_id) == TagGroup.id,
+            Tag.game_id == TagGroup.game_id,
+        ),
+        foreign_keys=lambda: [Tag.group_id],
+        backref="tags",
     )
-
 
 Index("ix_tags_group_id_name_id", Tag.group_id, Tag.name, Tag.id)
 

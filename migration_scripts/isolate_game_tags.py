@@ -35,21 +35,66 @@ async def run(apply: bool) -> None:
 
             existing_columns = await scalar(
                 """SELECT COUNT(*) FROM information_schema.columns
-                WHERE table_schema=DATABASE() AND table_name IN ('tags','tag_groups') AND column_name='game_id'"""
+                WHERE table_schema=DATABASE() AND table_name IN ('tags','tag_groups','unity_mods_tags','modpacks_tags') AND column_name='game_id'"""
             )
             if existing_columns:
                 raise RuntimeError(
                     "game_id columns already exist: inspect migration state before proceeding"
                 )
+            expected_fks = {
+                "tags": {"fk_tags_group_id"},
+                "unity_mods_tags": {"unity_mods_tags_ibfk_1", "unity_mods_tags_ibfk_2"},
+                "modpacks_tags": {
+                    "fk_modpacks_tags_modpack_id",
+                    "fk_modpacks_tags_tag_id",
+                },
+            }
+            foreign_keys = (
+                await conn.execute(text("""SELECT table_name, constraint_name
+                FROM information_schema.table_constraints
+                WHERE constraint_schema=DATABASE() AND constraint_type='FOREIGN KEY'
+                AND table_name IN ('tags','unity_mods_tags','modpacks_tags')"""))
+            ).all()
+            found_fks = {(str(table), str(name)) for table, name in foreign_keys}
+            missing_fks = [
+                (table, name)
+                for table, names in expected_fks.items()
+                for name in names
+                if (table, name) not in found_fks
+            ]
+            indexes = (
+                (
+                    await conn.execute(
+                        text(
+                            """SELECT DISTINCT index_name
+                FROM information_schema.statistics WHERE table_schema=DATABASE()
+                AND table_name='unity_mods_tags' AND index_name IN ('mod_id','tag_id')"""
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if missing_fks or set(indexes) != {"mod_id", "tag_id"}:
+                raise RuntimeError(
+                    "Unexpected legacy foreign keys or indexes; inspect schema before migration"
+                )
             missing_game = await scalar(
                 """SELECT
                 (SELECT COUNT(*) FROM unity_allowed_mods_tags WHERE tag_id IS NULL OR game_id IS NULL) +
-                (SELECT COUNT(*) FROM unity_mods_tags mt JOIN mods m ON m.id=mt.mod_id WHERE m.game IS NULL) +
-                (SELECT COUNT(*) FROM modpacks_tags pt JOIN modpacks p ON p.id=pt.modpack_id WHERE p.game IS NULL)"""
+                (SELECT COUNT(*) FROM unity_mods_tags mt LEFT JOIN mods m ON m.id=mt.mod_id WHERE mt.mod_id IS NULL OR mt.tag_id IS NULL OR m.game IS NULL) +
+                (SELECT COUNT(*) FROM modpacks_tags pt LEFT JOIN modpacks p ON p.id=pt.modpack_id WHERE pt.modpack_id IS NULL OR pt.tag_id IS NULL OR p.game IS NULL)"""
             )
             if missing_game:
                 raise RuntimeError(
                     f"{missing_game} tag relationships lack a game; resolve them before migration"
+                )
+            duplicates = await scalar("""SELECT COUNT(*) FROM (
+                SELECT mod_id, tag_id FROM unity_mods_tags GROUP BY mod_id, tag_id HAVING COUNT(*) > 1
+            ) d""")
+            if duplicates:
+                raise RuntimeError(
+                    f"{duplicates} duplicate mod-tag pairs must be resolved before migration"
                 )
             usage_rows = (await conn.execute(text(USAGE))).all()
             games_by_tag: dict[int, set[int]] = {}
@@ -90,6 +135,12 @@ async def run(apply: bool) -> None:
                 text("ALTER TABLE tag_groups ADD COLUMN game_id INT NULL")
             )
             await conn.execute(text("ALTER TABLE tags ADD COLUMN game_id INT NULL"))
+            await conn.execute(
+                text("ALTER TABLE unity_mods_tags ADD COLUMN game_id INT NULL")
+            )
+            await conn.execute(
+                text("ALTER TABLE modpacks_tags ADD COLUMN game_id INT NULL")
+            )
             await conn.commit()
             await conn.execute(
                 text(
@@ -148,30 +199,57 @@ async def run(apply: bool) -> None:
                         {"old": tag_id, "game": game_id, "new": new_id},
                     )
             for sql in (
-                "UPDATE unity_allowed_mods_tags a JOIN ow_tag_map x ON x.old_id=a.tag_id AND x.game_id=a.game_id SET a.tag_id=x.new_id WHERE a.tag_id<>x.new_id",
-                "UPDATE unity_mods_tags a JOIN mods m ON m.id=a.mod_id JOIN ow_tag_map x ON x.old_id=a.tag_id AND x.game_id=m.game SET a.tag_id=x.new_id WHERE a.tag_id<>x.new_id",
-                "UPDATE modpacks_tags a JOIN modpacks p ON p.id=a.modpack_id JOIN ow_tag_map x ON x.old_id=a.tag_id AND x.game_id=p.game SET a.tag_id=x.new_id WHERE a.tag_id<>x.new_id",
+                "UPDATE unity_mods_tags a JOIN mods m ON m.id=a.mod_id JOIN ow_tag_map x ON x.old_id=a.tag_id AND x.game_id=m.game SET a.tag_id=x.new_id, a.game_id=m.game",
+                "UPDATE modpacks_tags a JOIN modpacks p ON p.id=a.modpack_id JOIN ow_tag_map x ON x.old_id=a.tag_id AND x.game_id=p.game SET a.tag_id=x.new_id, a.game_id=p.game",
             ):
                 await conn.execute(text(sql))
             checks = (
                 "SELECT COUNT(*) FROM tags t LEFT JOIN tag_groups g ON g.id=t.group_id WHERE t.game_id IS NULL OR (t.group_id IS NOT NULL AND t.game_id<>g.game_id)",
-                "SELECT COUNT(*) FROM unity_allowed_mods_tags a JOIN tags t ON t.id=a.tag_id WHERE a.game_id<>t.game_id",
-                "SELECT COUNT(*) FROM unity_mods_tags a JOIN mods m ON m.id=a.mod_id JOIN tags t ON t.id=a.tag_id WHERE NOT (m.game <=> t.game_id)",
-                "SELECT COUNT(*) FROM modpacks_tags a JOIN modpacks p ON p.id=a.modpack_id JOIN tags t ON t.id=a.tag_id WHERE NOT (p.game <=> t.game_id)",
+                "SELECT COUNT(*) FROM unity_mods_tags a JOIN mods m ON m.id=a.mod_id JOIN tags t ON t.id=a.tag_id WHERE NOT (a.game_id <=> m.game) OR NOT (a.game_id <=> t.game_id)",
+                "SELECT COUNT(*) FROM modpacks_tags a JOIN modpacks p ON p.id=a.modpack_id JOIN tags t ON t.id=a.tag_id WHERE NOT (a.game_id <=> p.game) OR NOT (a.game_id <=> t.game_id)",
             )
             if any([await scalar(sql) for sql in checks]):
                 raise RuntimeError("Post-migration consistency validation failed")
             await conn.commit()
             await conn.execute(
                 text(
-                    "ALTER TABLE tag_groups MODIFY game_id INT NOT NULL, ADD INDEX ix_tag_groups_game_id(game_id), ADD CONSTRAINT fk_tag_groups_game FOREIGN KEY (game_id) REFERENCES games(id)"
+                    "ALTER TABLE tag_groups MODIFY game_id INT NOT NULL, ADD INDEX ix_tag_groups_game_id(game_id), ADD UNIQUE KEY uq_tag_groups_id_game(id,game_id), ADD CONSTRAINT fk_tag_groups_game FOREIGN KEY (game_id) REFERENCES games(id)"
                 )
             )
             await conn.execute(
                 text(
-                    "ALTER TABLE tags MODIFY game_id INT NOT NULL, ADD INDEX ix_tags_game_id(game_id), ADD CONSTRAINT fk_tags_game FOREIGN KEY (game_id) REFERENCES games(id)"
+                    "ALTER TABLE tags MODIFY game_id INT NOT NULL, ADD INDEX ix_tags_game_id(game_id), ADD UNIQUE KEY uq_tags_id_game(id,game_id), ADD CONSTRAINT fk_tags_game FOREIGN KEY (game_id) REFERENCES games(id), DROP FOREIGN KEY fk_tags_group_id, ADD CONSTRAINT fk_tags_group_game FOREIGN KEY (group_id,game_id) REFERENCES tag_groups(id,game_id)"
                 )
             )
+            await conn.execute(
+                text("ALTER TABLE mods ADD UNIQUE KEY uq_mods_id_game(id,game)")
+            )
+            await conn.execute(
+                text("ALTER TABLE modpacks ADD UNIQUE KEY uq_modpacks_id_game(id,game)")
+            )
+            await conn.execute(
+                text(
+                    """ALTER TABLE unity_mods_tags
+                DROP FOREIGN KEY unity_mods_tags_ibfk_1, DROP FOREIGN KEY unity_mods_tags_ibfk_2,
+                DROP INDEX mod_id, DROP INDEX tag_id,
+                MODIFY mod_id INT NOT NULL, MODIFY tag_id INT NOT NULL, MODIFY game_id INT NOT NULL,
+                ADD UNIQUE KEY uq_mod_tags_mod_tag(mod_id,tag_id),
+                ADD KEY ix_mod_tags_mod_game(mod_id,game_id), ADD KEY ix_mod_tags_tag_game(tag_id,game_id),
+                ADD CONSTRAINT fk_mod_tags_mod_game FOREIGN KEY(mod_id,game_id) REFERENCES mods(id,game),
+                ADD CONSTRAINT fk_mod_tags_tag_game FOREIGN KEY(tag_id,game_id) REFERENCES tags(id,game_id)"""
+                )
+            )
+            await conn.execute(
+                text(
+                    """ALTER TABLE modpacks_tags
+                DROP FOREIGN KEY fk_modpacks_tags_modpack_id, DROP FOREIGN KEY fk_modpacks_tags_tag_id,
+                MODIFY game_id INT NOT NULL,
+                ADD KEY ix_modpack_tags_pack_game(modpack_id,game_id), ADD KEY ix_modpack_tags_tag_game(tag_id,game_id),
+                ADD CONSTRAINT fk_modpack_tags_pack_game FOREIGN KEY(modpack_id,game_id) REFERENCES modpacks(id,game) ON DELETE CASCADE,
+                ADD CONSTRAINT fk_modpack_tags_tag_game FOREIGN KEY(tag_id,game_id) REFERENCES tags(id,game_id) ON DELETE CASCADE"""
+                )
+            )
+            await conn.execute(text("DROP TABLE unity_allowed_mods_tags"))
             await conn.commit()
             print("Migration complete. Verify data before starting updated services.")
     finally:

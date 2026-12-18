@@ -112,13 +112,11 @@ async def get_game_tags(
         count_stmt = (
             select(func.count())
             .select_from(catalog.Tag)
-            .join(catalog.allowed_mods_tags)
-            .where(catalog.allowed_mods_tags.c.game_id == game_id)
+            .where(catalog.Tag.game_id == game_id)
         )
         list_stmt = (
             select(catalog.Tag)
-            .join(catalog.allowed_mods_tags)
-            .where(catalog.allowed_mods_tags.c.game_id == game_id)
+            .where(catalog.Tag.game_id == game_id)
             .options(joinedload(catalog.Tag.group))
         )
 

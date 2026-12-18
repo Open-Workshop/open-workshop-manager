@@ -147,9 +147,8 @@ class TagRead(ReadModel):
     id: int
     name: str
     game_id: int
-    orphaned: bool | None = None
+    unused: bool | None = None
     group: TagGroupRead | None = None
-    games: list[int] | None = None
 
 
 class TagCreate(ApiModel):
