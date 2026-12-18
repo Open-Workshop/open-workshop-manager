@@ -127,6 +127,10 @@ def healthy(unit, port, path):
     raise RuntimeError(f'{unit} failed health check')
 
 
+def base_health_path(service):
+    return {'manager': '/tags?page_size=1', 'website': '/', 'access': '/openapi.json'}[service]
+
+
 def replace_link(path, target):
     temp = path.with_name(path.name + '.ow-ci-new')
     if temp.exists() or temp.is_symlink():
@@ -185,7 +189,7 @@ def rollback(role, service, runid, commit):
         git(repo, 'reset', '--hard', values['old_commit'])
         replace_link(pathlib.Path(repo) / 'venv', values['old_venv'])
         run('systemctl', 'restart', unit)
-        healthy(unit, port, '/' if service == 'website' else '/openapi.json')
+        healthy(unit, port, base_health_path(service))
     else:
         for unit, previous in values['dropins'].items():
             dropin = pathlib.Path('/etc/systemd/system') / f'{unit}.service.d' / 'zzzzzzzzzz-ow-ci.conf'
@@ -238,7 +242,7 @@ def activate(role, service, runid, commit, migration_reviewed=False):
             git(repo, 'merge', '--ff-only', commit)
             replace_link(link, str(release / 'venv'))
             run('systemctl', 'restart', unit)
-            healthy(unit, port, '/' if service == 'website' else '/openapi.json')
+            healthy(unit, port, base_health_path(service))
         except BaseException:
             rollback(role, service, runid, commit)
             raise

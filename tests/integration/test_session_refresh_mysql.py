@@ -56,6 +56,8 @@ class SessionRefreshMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         now = datetime.datetime.now()
         async with self.sessions.begin() as session:
+            session.add(account.RightsSet(name="default", default_marker="default",
+                                          permissions="game:create=0"))
             session.add(account.Account(id=1, username="test", registration_date=now))
             session.add(
                 account.Session(

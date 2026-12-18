@@ -37,7 +37,8 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
         old = datetime.datetime(2020, 1, 1)
         async with self.sessions.begin() as session:
             session.add(account.Account(id=1, username="owner", registration_date=old))
-            session.add(catalog.Game(id=1, name="game", type="game", source="local"))
+            session.add(catalog.Game(id=1, name="game", type="game", source="local",
+                                     mods_downloads=0, mods_count=0))
             await session.flush()
             session.add(catalog.Tag(id=1, name="tag", game_id=1))
             for mod_id in (1, 2):
