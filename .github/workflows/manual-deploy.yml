@@ -192,6 +192,7 @@ jobs:
           BOTFILTER_TEST_MASTER=1 python tests/nginx_smoke.py
           python tests/nginx_observe.py
           python tests/nginx_cross_server.py
+          python tests/nginx_trusted_device.py
           python tests/nginx_funnel.py
       - name: Package immutable releases
         env:
