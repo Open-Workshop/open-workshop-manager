@@ -78,3 +78,49 @@ def test_cleanup_preserves_current_and_rollback_releases(tmp_path, monkeypatch):
     assert not (parent / '2-1').exists()
     assert (parent / '3-1').exists()
     assert (parent / '4-1').exists()
+
+
+def test_failed_health_check_restores_checkout_and_venv(tmp_path, monkeypatch):
+    old, new = 'a' * 40, 'b' * 40
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    release = tmp_path / 'releases' / 'manager' / '123-1'
+    release.mkdir(parents=True)
+    (release / 'STAGED').write_text(new)
+    (release / 'source.bundle').write_text('bundle')
+    state = {'commit': old, 'venv': '/old/venv', 'health_checks': 0}
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    monkeypatch.setattr(receiver, 'STATE', tmp_path / 'state')
+    monkeypatch.setitem(receiver.SERVICES, 'manager', ('service', str(repo), 1234))
+    original_is_symlink = type(repo).is_symlink
+    monkeypatch.setattr(type(repo), 'is_symlink', lambda p: p.name == 'venv' or original_is_symlink(p))
+    monkeypatch.setattr(receiver.os, 'readlink', lambda p: state['venv'])
+    monkeypatch.setattr(receiver, 'replace_link', lambda p, target: state.update(venv=target))
+    monkeypatch.setattr(receiver, 'run', lambda *args, **kwargs: None)
+
+    def fake_git(_repo, *args, capture=False):
+        if args[:2] == ('symbolic-ref', '--short'):
+            return 'main\n'
+        if args[:2] == ('rev-parse', 'HEAD'):
+            return state['commit'] + '\n'
+        if args[:2] == ('rev-parse', 'FETCH_HEAD'):
+            return new + '\n'
+        if args[0] == 'merge':
+            state['commit'] = new
+        if args[0] == 'reset':
+            state['commit'] = old
+        return ''
+
+    def fake_health(*args):
+        state['health_checks'] += 1
+        if state['health_checks'] == 1:
+            raise RuntimeError('unhealthy')
+
+    monkeypatch.setattr(receiver, 'git', fake_git)
+    monkeypatch.setattr(receiver, 'healthy', fake_health)
+    with pytest.raises(RuntimeError, match='unhealthy'):
+        receiver.activate('base', 'manager', '123-1', new)
+    assert state['commit'] == old
+    assert state['venv'] == '/old/venv'
+    assert state['health_checks'] == 2
+    assert not (tmp_path / 'state' / 'manager-123-1.json').exists()
