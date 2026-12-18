@@ -1,0 +1,215 @@
+name: Manual Open Workshop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Service to build and deploy
+        required: true
+        type: choice
+        options: [manager, access, website, storage]
+      mode:
+        description: Check only, check SSH connectivity, or deploy
+        required: true
+        type: choice
+        default: check
+        options: [check, probe, deploy]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-workshop-production-release
+  cancel-in-progress: false
+
+jobs:
+  authorize:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require main and a maintainer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          for user in "$ACTOR" "$TRIGGERING_ACTOR"; do
+            permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission)
+            case "$permission" in admin|maintain) ;; *) echo "A maintainer must start and rerun releases" >&2; exit 1 ;; esac
+          done
+
+  build:
+    needs: authorize
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
+    steps:
+      - name: Check out the selected service's main branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Open-Workshop/open-workshop-${{ inputs.component }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Record revision
+        id: revision
+        working-directory: source
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Set up Python 3.12
+        if: inputs.component != 'storage'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install native build dependencies
+        if: inputs.component == 'website'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config default-libmysqlclient-dev
+      - name: Build wheels and test Python service
+        if: inputs.component != 'storage'
+        env:
+          COMPONENT: ${{ inputs.component }}
+        run: |
+          set -euo pipefail
+          mkdir -p payload-base/wheels
+          python -m pip install --upgrade pip wheel
+          python -m pip wheel --wheel-dir payload-base/wheels -r source/requirements.lock
+          python -m pip install --no-index --find-links payload-base/wheels -r source/requirements.lock
+          python -m pip install pytest pytest-asyncio aiosqlite
+          cd source
+          PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
+          if [ "$COMPONENT" = website ]; then node --test tests/js/*.test.js; fi
+      - name: Set up Python 3.14 for Storage Access
+        if: inputs.component == 'access'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.14'
+      - name: Build and test Storage Access wheels
+        if: inputs.component == 'access'
+        run: |
+          set -euo pipefail
+          mkdir -p payload-storage/wheels
+          python -m pip install --upgrade pip wheel
+          python -m pip wheel --wheel-dir payload-storage/wheels -r source/requirements.lock
+          python -m pip install --no-index --find-links payload-storage/wheels -r source/requirements.lock
+          python -m pip install pytest pytest-asyncio
+          cd source
+          PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
+      - name: Set up Rust
+        if: inputs.component == 'storage'
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Check and build Storage
+        if: inputs.component == 'storage'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y p7zip-full
+          python3 scripts/check_test_targets.py
+          python3 scripts/build_storage_dashboard.py --check
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo test --locked --all-features
+          cargo check --locked --all-targets
+          cargo build --release --locked --features dedup-storage --bin loader --bin distributor
+      - name: Package immutable releases
+        env:
+          COMPONENT: ${{ inputs.component }}
+          COMMIT: ${{ steps.revision.outputs.commit }}
+        run: |
+          set -euo pipefail
+          package() {
+            role="$1"; dir="payload-$role"
+            mkdir -p "$dir"
+            printf '{"component":"%s","commit":"%s","role":"%s"}\n' "$COMPONENT" "$COMMIT" "$role" > "$dir/manifest.json"
+            if [ "$COMPONENT" = storage ]; then
+              mkdir -p "$dir/bin"
+              cp source/target/release/{loader,distributor} "$dir/bin/"
+              tar -C "$dir" -czf "release-$role.tgz" manifest.json bin
+            else
+              cp source/requirements.lock "$dir/requirements.lock"
+              if [ "$role" = base ]; then
+                git -C source bundle create "$GITHUB_WORKSPACE/$dir/source.bundle" HEAD
+                tar -C "$dir" -czf "release-$role.tgz" manifest.json requirements.lock wheels source.bundle
+              else
+                mkdir -p "$dir/source"
+                git -C source archive HEAD | tar -xf - -C "$dir/source"
+                tar -C "$dir" -czf "release-$role.tgz" manifest.json requirements.lock wheels source
+              fi
+            fi
+          }
+          case "$COMPONENT" in
+            manager|website) package base ;;
+            access) package base; package storage ;;
+            storage) package storage ;;
+          esac
+      - name: Save tested release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ow-release-${{ inputs.component }}
+          path: release-*.tgz
+          retention-days: 2
+          if-no-files-found: error
+
+  deliver:
+    if: inputs.mode != 'check'
+    needs: [authorize, build]
+    runs-on: ubuntu-22.04
+    environment: production
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ow-release-${{ inputs.component }}
+      - name: Deliver and activate
+        env:
+          COMPONENT: ${{ inputs.component }}
+          MODE: ${{ inputs.mode }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          BASE_HOST: ${{ secrets.OW_BASE_HOST }}
+          STORAGE_HOST: ${{ secrets.OW_STORAGE_HOST }}
+          BASE_USER: ${{ secrets.OW_BASE_DEPLOY_USER }}
+          STORAGE_USER: ${{ secrets.OW_STORAGE_DEPLOY_USER }}
+          BASE_KEY: ${{ secrets.OW_BASE_DEPLOY_KEY }}
+          STORAGE_KEY: ${{ secrets.OW_STORAGE_DEPLOY_KEY }}
+          BASE_HOSTKEY: ${{ secrets.OW_BASE_HOSTKEY }}
+          STORAGE_HOSTKEY: ${{ secrets.OW_STORAGE_HOSTKEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$BASE_KEY" > "$HOME/.ssh/base_key"
+          printf '%s\n' "$STORAGE_KEY" > "$HOME/.ssh/storage_key"
+          printf '%s\n%s\n' "$BASE_HOSTKEY" "$STORAGE_HOSTKEY" > "$HOME/.ssh/known_hosts"
+          runid="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          ssh_base() { ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -i "$HOME/.ssh/base_key" "$BASE_USER@$BASE_HOST" "$@"; }
+          ssh_storage() { ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -i "$HOME/.ssh/storage_key" "$STORAGE_USER@$STORAGE_HOST" "$@"; }
+          case "$COMPONENT" in
+            manager|website) ssh_base probe ;;
+            access) ssh_base probe; ssh_storage probe ;;
+            storage) ssh_storage probe ;;
+          esac
+          if [ "$MODE" = probe ]; then exit 0; fi
+          current=$(git ls-remote "https://github.com/Open-Workshop/open-workshop-$COMPONENT.git" refs/heads/main | cut -f1)
+          test "$current" = "$COMMIT" || { echo 'main moved after the build; rerun the release' >&2; exit 1; }
+          control=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          test "$control" = "$GITHUB_SHA" || { echo 'deployment workflow changed; rerun the release' >&2; exit 1; }
+          case "$COMPONENT" in
+            manager|website) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz ;;
+            access) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz ;;
+            storage) ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz ;;
+          esac
+          current=$(git ls-remote "https://github.com/Open-Workshop/open-workshop-$COMPONENT.git" refs/heads/main | cut -f1)
+          test "$current" = "$COMMIT" || { echo 'main moved during delivery; rerun the release' >&2; exit 1; }
+          case "$COMPONENT" in
+            manager|website) ssh_base "activate $COMPONENT $runid $COMMIT" ;;
+            access)
+              ssh_storage "activate $COMPONENT $runid $COMMIT"
+              if ! ssh_base "activate $COMPONENT $runid $COMMIT"; then
+                ssh_storage "rollback $COMPONENT $runid $COMMIT" || echo 'Storage rollback failed; investigate immediately' >&2
+                exit 1
+              fi ;;
+            storage) ssh_storage "activate $COMPONENT $runid $COMMIT" ;;
+          esac
