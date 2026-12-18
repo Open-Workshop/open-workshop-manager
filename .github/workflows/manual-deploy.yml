@@ -37,6 +37,7 @@ jobs:
 
   build:
     needs: authorize
+    if: inputs.mode != 'probe'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     outputs:
@@ -184,7 +185,7 @@ jobs:
           if-no-files-found: error
 
   deliver:
-    if: inputs.mode != 'check'
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped'))
     needs: [authorize, build]
     runs-on: ubuntu-22.04
     environment: production
@@ -194,6 +195,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
         with:
           name: ow-release-${{ inputs.component }}
       - name: Deliver and activate
