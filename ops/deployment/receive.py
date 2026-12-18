@@ -223,6 +223,8 @@ def activate(role, service, runid, commit):
         old_commit = git(repo, 'rev-parse', 'HEAD', capture=True).strip()
         old_venv = os.readlink(link)
         git(repo, 'fetch', '--no-tags', str(release / 'source.bundle'), 'HEAD')
+        if git(repo, 'rev-parse', 'FETCH_HEAD', capture=True).strip() != commit:
+            raise RuntimeError('bundle does not match the requested commit')
         git(repo, 'merge-base', '--is-ancestor', old_commit, commit)
         if service == 'manager' and git(repo, 'diff', '--name-only', old_commit, commit,
                                          '--', 'migration_scripts', 'db', capture=True).strip():

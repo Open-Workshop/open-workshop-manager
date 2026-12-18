@@ -1,0 +1,37 @@
+# Manual production release
+
+Open the **Manual Open Workshop release** workflow in the Manager repository's
+Actions tab. Select `main`, the service, and one of these modes:
+
+- `check`: run tests and build artifacts on GitHub without server access.
+- `probe`: do the same, then check the restricted SSH connection.
+- `stage`: also transfer and install the prebuilt dependencies on the servers,
+  then delete the staged release without restarting anything.
+- `deploy`: stage, activate, health-check, and roll back on a failed health check.
+
+Access is staged and activated on both Base and Storage. Storage deploys its
+Loader and Distributor together. Scrapers are not part of this workflow. The
+workflow refuses non-`main` runs, actors without maintain/admin permission,
+and deployments whose source `main` moved after the build. The `production`
+environment must remain restricted to `main`; its SSH secrets must never be
+made repository-wide. Each server key is restricted to the receiver command.
+
+Python wheels and Rust binaries are built by GitHub. On a server, pip installs
+only the supplied wheels offline; no source compilation occurs. The Manager,
+Website and Base Access checkouts remain in `/var/www`; Storage uses release
+directories under `/opt/ow-ci`. The base venv changes via a symlink. Existing
+configuration, secrets and untracked files are not included in the artifact.
+
+The receiver refuses a Manager release when migration or DB files changed.
+Review and perform any required database migration separately before changing
+that guard. Storage may run its own existing startup schema checks; assess data
+and binary compatibility before releasing changes to those checks. Health checks
+cover service startup, not every user interaction or database migration.
+
+Receivers are installed as `/usr/local/libexec/ow-ci-receive`. Their locked
+down SSH keys cannot open a shell. `/opt/ow-ci/bootstrap` points to an existing
+pip-enabled venv matching the server's Python version and must be retained.
+`/etc/ow-ci/retention-hours` configures how long old CI releases are retained;
+cleanup preserves the current and immediately previous release. Deployment
+failures, including a failed rollback on the second Access host, must be
+investigated from the workflow log before retrying.
