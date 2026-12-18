@@ -43,7 +43,7 @@ def read_command():
     if len(words) != 4:
         raise ValueError('invalid deployment command')
     action, service, runid, commit = words
-    if (action not in {'stage', 'activate', 'rollback'} or service not in ALLOWED[role]
+    if (action not in {'stage', 'discard', 'activate', 'rollback'} or service not in ALLOWED[role]
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
             or not re.fullmatch(r'[0-9a-f]{40}', commit)):
         raise ValueError('invalid deployment parameters')
@@ -248,6 +248,14 @@ def main():
         print(f'Open Workshop deployment receiver ready ({role})')
     elif action == 'stage':
         stage(role, service, runid, commit)
+    elif action == 'discard':
+        release = ROOT / 'releases' / service / runid
+        if (STATE / f'{service}-{runid}.json').exists():
+            raise RuntimeError('cannot discard an activated release')
+        if (release / 'STAGED').read_text().strip() != commit:
+            raise ValueError('release identifier mismatch')
+        shutil.rmtree(release)
+        print(f'discarded staged {service} ({role})')
     elif action == 'activate':
         activate(role, service, runid, commit)
     else:

@@ -9,11 +9,11 @@ on:
         type: choice
         options: [manager, access, website, storage]
       mode:
-        description: Check only, check SSH connectivity, or deploy
+        description: Check, probe SSH, stage without activation, or deploy
         required: true
         type: choice
         default: check
-        options: [check, probe, deploy]
+        options: [check, probe, stage, deploy]
 
 permissions:
   contents: read
@@ -78,6 +78,7 @@ jobs:
           python -m pip install --no-index --find-links payload-base/wheels -r source/requirements.lock
           python -m pip install pytest pytest-asyncio aiosqlite
           cd source
+          if [ -f ow_config_sample.py ]; then cp ow_config_sample.py ow_config.py; fi
           PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
           if [ "$COMPONENT" = website ]; then node --test tests/js/*.test.js; fi
       - name: Set up Python 3.14 for Storage Access
@@ -201,6 +202,14 @@ jobs:
             access) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz ;;
             storage) ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz ;;
           esac
+          if [ "$MODE" = stage ]; then
+            case "$COMPONENT" in
+              manager|website) ssh_base "discard $COMPONENT $runid $COMMIT" ;;
+              access) ssh_base "discard $COMPONENT $runid $COMMIT"; ssh_storage "discard $COMPONENT $runid $COMMIT" ;;
+              storage) ssh_storage "discard $COMPONENT $runid $COMMIT" ;;
+            esac
+            exit 0
+          fi
           current=$(git ls-remote "https://github.com/Open-Workshop/open-workshop-$COMPONENT.git" refs/heads/main | cut -f1)
           test "$current" = "$COMMIT" || { echo 'main moved during delivery; rerun the release' >&2; exit 1; }
           case "$COMPONENT" in
