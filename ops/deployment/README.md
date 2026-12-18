@@ -12,9 +12,10 @@ Actions tab. Select `main`, the service, and one of these modes:
 Access and Botfilter are staged and activated on both Base and Storage. Storage
 deploys its Loader and Distributor together. Scrapers are not part of this workflow. The
 workflow refuses non-`main` runs, actors without maintain/admin permission,
-and deployments whose source `main` moved after the build. The `production`
-environment must remain restricted to `main`; its SSH secrets must never be
-made repository-wide. Each server key is restricted to the receiver command.
+and deployments whose source `main` moved after the build. Environments named
+`production-<server>-<service>` must remain restricted to `main`; their SSH
+secrets must never be made repository-wide. Each environment has its own key,
+and the server binds that key to one service. Build jobs have no server keys.
 
 Python wheels and Rust binaries are built by GitHub. On a server, pip installs
 only the supplied wheels offline; no source compilation occurs. The Manager,

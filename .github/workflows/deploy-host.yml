@@ -1,0 +1,66 @@
+name: Restricted host operation
+
+on:
+  workflow_call:
+    inputs:
+      component: {required: true, type: string}
+      role: {required: true, type: string}
+      phase: {required: true, type: string}
+      mode: {required: true, type: string}
+      commit: {required: true, type: string}
+      migrations_prepared: {required: true, type: boolean}
+
+permissions:
+  contents: read
+
+jobs:
+  operation:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    environment: ${{ format('production-{0}-{1}', inputs.role, inputs.component) }}
+    steps:
+      - name: Fetch tested artifact
+        if: inputs.phase == 'stage'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ow-release-${{ inputs.component }}
+      - name: Apply restricted operation
+        env:
+          COMPONENT: ${{ inputs.component }}
+          ROLE: ${{ inputs.role }}
+          PHASE: ${{ inputs.phase }}
+          MODE: ${{ inputs.mode }}
+          COMMIT: ${{ inputs.commit }}
+          MIGRATIONS_PREPARED: ${{ inputs.migrations_prepared }}
+          OW_HOST: ${{ secrets.OW_HOST }}
+          OW_USER: ${{ secrets.OW_USER }}
+          OW_KEY: ${{ secrets.OW_KEY }}
+          OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
+        run: |
+          set -euo pipefail
+          case "$ROLE:$COMPONENT" in base:manager|base:website|base:access|base:botfilter|storage:access|storage:storage|storage:botfilter) ;; *) exit 1 ;; esac
+          case "$PHASE" in probe|stage|activate|discard|rollback) ;; *) exit 1 ;; esac
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          printf '%s\n' "$OW_KEY" > "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$OW_HOSTKEY" > "$HOME/.ssh/known_hosts"
+          remote() { ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -i "$HOME/.ssh/deploy_key" "$OW_USER@$OW_HOST" "$@"; }
+          runid="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [ "$PHASE" = probe ]; then remote probe; exit 0; fi
+          if [ "$PHASE" = stage ] || [ "$PHASE" = activate ]; then
+            repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
+            current=$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)
+            test "$current" = "$COMMIT" || { echo 'Service main moved; rerun the release' >&2; exit 1; }
+            control=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+            test "$control" = "$GITHUB_SHA" || { echo 'Deployment workflow changed; rerun the release' >&2; exit 1; }
+          fi
+          case "$PHASE" in
+            stage)
+              remote "stage $COMPONENT $runid $COMMIT" < "release-$ROLE.tgz"
+              if [ "$MODE" = stage ]; then remote "discard $COMPONENT $runid $COMMIT"; fi ;;
+            activate)
+              action=activate
+              if [ "$COMPONENT" = manager ] && [ "$MIGRATIONS_PREPARED" = true ]; then action=activate-reviewed; fi
+              remote "$action $COMPONENT $runid $COMMIT" ;;
+            discard|rollback) remote "$PHASE $COMPONENT $runid $COMMIT" ;;
+          esac

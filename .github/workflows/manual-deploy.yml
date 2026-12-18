@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ inputs.mode == 'check' && format('ow-check-{0}', github.run_id) || 'open-workshop-production-release' }}
+  cancel-in-progress: false
+
 jobs:
   authorize:
     runs-on: ubuntu-22.04
@@ -239,88 +243,74 @@ jobs:
           retention-days: 2
           if-no-files-found: error
 
-  deliver:
-    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped'))
+  stage_storage:
     needs: [authorize, build]
-    runs-on: ubuntu-22.04
-    environment: production
-    concurrency:
-      group: open-workshop-production-release
-      cancel-in-progress: false
-    timeout-minutes: 40
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.mode != 'probe'
-        with:
-          name: ow-release-${{ inputs.component }}
-      - name: Deliver and activate
-        env:
-          COMPONENT: ${{ inputs.component }}
-          MODE: ${{ inputs.mode }}
-          MIGRATIONS_PREPARED: ${{ inputs.migrations_prepared }}
-          COMMIT: ${{ needs.build.outputs.commit }}
-          BASE_HOST: ${{ secrets.OW_BASE_HOST }}
-          STORAGE_HOST: ${{ secrets.OW_STORAGE_HOST }}
-          BASE_USER: ${{ secrets.OW_BASE_DEPLOY_USER }}
-          STORAGE_USER: ${{ secrets.OW_STORAGE_DEPLOY_USER }}
-          BASE_KEY: ${{ secrets.OW_BASE_DEPLOY_KEY }}
-          STORAGE_KEY: ${{ secrets.OW_STORAGE_DEPLOY_KEY }}
-          BASE_HOSTKEY: ${{ secrets.OW_BASE_HOSTKEY }}
-          STORAGE_HOSTKEY: ${{ secrets.OW_STORAGE_HOSTKEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          mkdir -p "$HOME/.ssh"
-          printf '%s\n' "$BASE_KEY" > "$HOME/.ssh/base_key"
-          printf '%s\n' "$STORAGE_KEY" > "$HOME/.ssh/storage_key"
-          printf '%s\n%s\n' "$BASE_HOSTKEY" "$STORAGE_HOSTKEY" > "$HOME/.ssh/known_hosts"
-          runid="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          ssh_base() { ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -i "$HOME/.ssh/base_key" "$BASE_USER@$BASE_HOST" "$@"; }
-          ssh_storage() { ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 -i "$HOME/.ssh/storage_key" "$STORAGE_USER@$STORAGE_HOST" "$@"; }
-          base_staged=false
-          storage_staged=false
-          cleanup_staging() {
-            if [ "$base_staged" = true ]; then ssh_base "discard $COMPONENT $runid $COMMIT" >/dev/null 2>&1 || true; fi
-            if [ "$storage_staged" = true ]; then ssh_storage "discard $COMPONENT $runid $COMMIT" >/dev/null 2>&1 || true; fi
-          }
-          trap cleanup_staging EXIT
-          case "$COMPONENT" in
-            manager|website) ssh_base probe ;;
-            access|botfilter) ssh_base probe; ssh_storage probe ;;
-            storage) ssh_storage probe ;;
-          esac
-          if [ "$MODE" = probe ]; then exit 0; fi
-          repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
-          current=$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)
-          test "$current" = "$COMMIT" || { echo 'main moved after the build; rerun the release' >&2; exit 1; }
-          control=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
-          test "$control" = "$GITHUB_SHA" || { echo 'deployment workflow changed; rerun the release' >&2; exit 1; }
-          case "$COMPONENT" in
-            manager|website) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; base_staged=true ;;
-            access|botfilter) ssh_base "stage $COMPONENT $runid $COMMIT" < release-base.tgz; base_staged=true; ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz; storage_staged=true ;;
-            storage) ssh_storage "stage $COMPONENT $runid $COMMIT" < release-storage.tgz; storage_staged=true ;;
-          esac
-          if [ "$MODE" = stage ]; then
-            case "$COMPONENT" in
-              manager|website) ssh_base "discard $COMPONENT $runid $COMMIT"; base_staged=false ;;
-              access|botfilter) ssh_base "discard $COMPONENT $runid $COMMIT"; base_staged=false; ssh_storage "discard $COMPONENT $runid $COMMIT"; storage_staged=false ;;
-              storage) ssh_storage "discard $COMPONENT $runid $COMMIT"; storage_staged=false ;;
-            esac
-            exit 0
-          fi
-          current=$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)
-          test "$current" = "$COMMIT" || { echo 'main moved during delivery; rerun the release' >&2; exit 1; }
-          action=activate
-          if [ "$COMPONENT" = manager ] && [ "$MIGRATIONS_PREPARED" = true ]; then action=activate-reviewed; fi
-          case "$COMPONENT" in
-            manager|website) ssh_base "$action $COMPONENT $runid $COMMIT"; base_staged=false ;;
-            access|botfilter)
-              ssh_storage "activate $COMPONENT $runid $COMMIT"
-              storage_staged=false
-              if ! ssh_base "activate $COMPONENT $runid $COMMIT"; then
-                ssh_storage "rollback $COMPONENT $runid $COMMIT" || echo 'Storage rollback failed; investigate immediately' >&2
-                exit 1
-              fi
-              base_staged=false ;;
-            storage) ssh_storage "activate $COMPONENT $runid $COMMIT"; storage_staged=false ;;
-          esac
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: storage
+      phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit || 'none' }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}
+
+  stage_base:
+    needs: [authorize, build, stage_storage]
+    if: always() && inputs.mode != 'check' && inputs.component != 'storage' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: base
+      phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit || 'none' }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}
+
+  activate_storage:
+    needs: [build, stage_storage, stage_base]
+    if: always() && inputs.mode == 'deploy' && needs.stage_storage.result == 'success' && (inputs.component == 'storage' || needs.stage_base.result == 'success')
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: storage
+      phase: activate
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}
+
+  activate_base:
+    needs: [build, stage_base, activate_storage]
+    if: always() && inputs.mode == 'deploy' && needs.stage_base.result == 'success' && (inputs.component == 'manager' || inputs.component == 'website' || needs.activate_storage.result == 'success')
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: base
+      phase: activate
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}
+
+  cleanup_storage:
+    needs: [build, stage_storage, stage_base, activate_storage, activate_base]
+    if: always() && inputs.mode == 'deploy' && needs.stage_storage.result == 'success' && ((inputs.component != 'storage' && needs.stage_base.result != 'success') || needs.activate_storage.result != 'success' || (inputs.component != 'storage' && needs.activate_storage.result == 'success' && needs.activate_base.result != 'success'))
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: storage
+      phase: ${{ needs.activate_storage.result == 'success' && 'rollback' || 'discard' }}
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}
+
+  cleanup_base:
+    needs: [build, stage_base, activate_base]
+    if: always() && inputs.mode == 'deploy' && needs.stage_base.result == 'success' && needs.activate_base.result != 'success'
+    uses: ./.github/workflows/deploy-host.yml
+    with:
+      component: ${{ inputs.component }}
+      role: base
+      phase: discard
+      mode: ${{ inputs.mode }}
+      commit: ${{ needs.build.outputs.commit }}
+      migrations_prepared: ${{ inputs.migrations_prepared }}

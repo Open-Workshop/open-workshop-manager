@@ -18,17 +18,22 @@ SPEC.loader.exec_module(receiver)
 
 
 def test_only_known_components_and_immutable_identifiers_are_accepted(monkeypatch):
-    monkeypatch.setattr(receiver.sys, 'argv', ['receive.py', 'base'])
+    monkeypatch.setattr(receiver.sys, 'argv', ['receive.py', 'base', 'manager'])
     monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage manager 123-1 ' + 'a' * 40)
     assert receiver.read_command()[1:4] == ('stage', 'manager', '123-1')
-    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage botfilter 123-1 ' + 'b' * 64)
-    assert receiver.read_command()[1:4] == ('stage', 'botfilter', '123-1')
     for command in ('stage storage 123-1 ' + 'a' * 40,
+                    'stage access 123-1 ' + 'a' * 40,
                     'stage manager ../123 ' + 'a' * 40,
                     'stage manager 123-1 main', 'stage botfilter 123-1 ' + 'a' * 40, 'sh -c id'):
         monkeypatch.setenv('SSH_ORIGINAL_COMMAND', command)
         with pytest.raises(ValueError):
             receiver.read_command()
+    monkeypatch.setattr(receiver.sys, 'argv', ['receive.py', 'base', 'botfilter'])
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage botfilter 123-1 ' + 'b' * 64)
+    assert receiver.read_command()[1:4] == ('stage', 'botfilter', '123-1')
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage botfilter 123-1 ' + 'a' * 40)
+    with pytest.raises(ValueError):
+        receiver.read_command()
 
 
 def artifact(members):
@@ -94,6 +99,8 @@ def test_failed_health_check_restores_checkout_and_venv(tmp_path, monkeypatch):
     monkeypatch.setattr(receiver, 'ROOT', tmp_path)
     monkeypatch.setattr(receiver, 'STATE', tmp_path / 'state')
     monkeypatch.setitem(receiver.SERVICES, 'manager', ('service', str(repo), 1234))
+    dropin = tmp_path / 'systemd' / 'ow-ci.conf'
+    monkeypatch.setattr(receiver, 'base_dropin', lambda service: (dropin, '[Service]\n'))
     original_is_symlink = type(repo).is_symlink
     monkeypatch.setattr(type(repo), 'is_symlink', lambda p: p.name == 'venv' or original_is_symlink(p))
     monkeypatch.setattr(receiver.os, 'readlink', lambda p: state['venv'])
@@ -125,6 +132,7 @@ def test_failed_health_check_restores_checkout_and_venv(tmp_path, monkeypatch):
     assert state['commit'] == old
     assert state['venv'] == '/old/venv'
     assert state['health_checks'] == 2
+    assert not dropin.exists()
     assert not (tmp_path / 'state' / 'manager-123-1.json').exists()
 
 
@@ -150,3 +158,18 @@ def test_botfilter_rollback_restores_each_managed_file(tmp_path, monkeypatch):
     receiver.rollback_botfilter('123-1', {'old_hashes': old_hashes, 'new_hashes': new_hashes})
     assert receiver.botfilter_fingerprints(targets) == old_hashes
     assert recorded == [old_hashes]
+
+
+def test_botfilter_rollback_refuses_to_overwrite_a_later_manual_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    backup = tmp_path / 'releases' / 'botfilter' / '123-1' / 'previous'
+    backup.mkdir(parents=True)
+    target = tmp_path / 'module'
+    target.write_text('manually changed')
+    (backup / 'module').write_text('old')
+    monkeypatch.setattr(receiver, 'botfilter_targets', lambda: {'module': target})
+    old = receiver.file_hash(backup / 'module')
+    with pytest.raises(RuntimeError, match='changed after deployment'):
+        receiver.rollback_botfilter('123-1', {'old_hashes': {'module': old},
+                                             'new_hashes': {'module': 'different'}})
+    assert target.read_text() == 'manually changed'

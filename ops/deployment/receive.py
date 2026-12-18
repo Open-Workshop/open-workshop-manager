@@ -143,17 +143,17 @@ def git(repo, *args, capture=False):
 
 
 def read_command():
-    role = sys.argv[1] if len(sys.argv) == 2 else ''
+    role, bound_service = sys.argv[1:] if len(sys.argv) == 3 else ('', '')
     words = os.environ.get('SSH_ORIGINAL_COMMAND', '').split()
-    if role not in ALLOWED:
-        raise ValueError('invalid server role')
+    if role not in ALLOWED or bound_service not in ALLOWED[role]:
+        raise ValueError('invalid server role or service')
     if words == ['probe']:
-        return role, 'probe', None, None, None
+        return role, 'probe', bound_service, None, None
     if len(words) != 4:
         raise ValueError('invalid deployment command')
     action, service, runid, commit = words
     commit_pattern = r'[0-9a-f]{64}' if service == 'botfilter' else r'[0-9a-f]{40}'
-    if (action not in {'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service not in ALLOWED[role]
+    if (action not in {'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service != bound_service
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
             or not re.fullmatch(commit_pattern, commit)):
         raise ValueError('invalid deployment parameters')
@@ -255,6 +255,19 @@ def healthy(unit, port, path):
 
 def base_health_path(service):
     return {'manager': '/tags?page_size=1', 'website': '/', 'access': '/openapi.json'}[service]
+
+
+def base_dropin(service):
+    unit, repo, _ = SERVICES[service]
+    if service == 'manager':
+        command = f'/usr/bin/env PYTHONPATH={repo}/src:{repo} {repo}/venv/bin/python -m open_workshop_manager'
+    elif service == 'access':
+        command = (f'/usr/bin/env PYTHONPATH={repo}/src {repo}/venv/bin/granian --interface asgi '
+                   '--host 127.0.0.1 --port 7778 open_workshop_access:app')
+    else:
+        command = f'/usr/bin/env PYTHONPATH={repo} {repo}/venv/bin/python {repo}/main.py'
+    path = pathlib.Path('/etc/systemd/system') / f'{unit}.service.d' / 'zzzzzzzzzz-ow-ci.conf'
+    return path, f'[Service]\nExecStart=\nExecStart={command}\n'
 
 
 def replace_link(path, target):
@@ -364,6 +377,13 @@ def rollback(role, service, runid, commit):
         run('systemctl', 'stop', unit)
         git(repo, 'reset', '--hard', values['old_commit'])
         replace_link(pathlib.Path(repo) / 'venv', values['old_venv'])
+        if 'old_dropin' in values:
+            dropin, _ = base_dropin(service)
+            if values['old_dropin'] is None:
+                dropin.unlink(missing_ok=True)
+            else:
+                dropin.write_text(values['old_dropin'])
+            run('systemctl', 'daemon-reload')
         run('systemctl', 'restart', unit)
         healthy(unit, port, base_health_path(service))
     else:
@@ -404,6 +424,8 @@ def activate(role, service, runid, commit, migration_reviewed=False):
             raise RuntimeError('production venv is not a symlink')
         old_commit = git(repo, 'rev-parse', 'HEAD', capture=True).strip()
         old_venv = os.readlink(link)
+        dropin, dropin_content = base_dropin(service)
+        old_dropin = dropin.read_text() if dropin.exists() else None
         git(repo, 'fetch', '--no-tags', str(release / 'source.bundle'), 'HEAD')
         if git(repo, 'rev-parse', 'FETCH_HEAD', capture=True).strip() != commit:
             raise RuntimeError('bundle does not match the requested commit')
@@ -413,12 +435,15 @@ def activate(role, service, runid, commit, migration_reviewed=False):
                         '--', 'migration_scripts', 'db', capture=True).strip()):
             raise RuntimeError('database migration files changed; review and apply the migration first')
         previous = {'role': role, 'commit': commit, 'old_commit': old_commit,
-                    'old_venv': old_venv}
+                    'old_venv': old_venv, 'old_dropin': old_dropin}
         save_state(service, runid, previous)
         try:
             run('systemctl', 'stop', unit)
             git(repo, 'merge', '--ff-only', commit)
             replace_link(link, str(release / 'venv'))
+            dropin.parent.mkdir(parents=True, exist_ok=True)
+            dropin.write_text(dropin_content)
+            run('systemctl', 'daemon-reload')
             run('systemctl', 'restart', unit)
             healthy(unit, port, base_health_path(service))
         except BaseException:
@@ -467,7 +492,7 @@ def activate(role, service, runid, commit, migration_reviewed=False):
 def main():
     role, action, service, runid, commit = read_command()
     if action == 'probe':
-        print(f'Open Workshop deployment receiver ready ({role})')
+        print(f'Open Workshop deployment receiver ready ({role}/{service})')
     elif action == 'stage':
         stage(role, service, runid, commit)
     elif action == 'discard':
