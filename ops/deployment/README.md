@@ -43,5 +43,6 @@ tests the candidate module and managed assets with `nginx -t` before activation.
 The production TOML, GeoIP databases and signing keys stay on the servers.
 Managed policy, templates and script are updated from the Botfilter repository;
 if one of those files has been changed directly on a server, staging stops so
-the change is not overwritten. Activation tests Nginx again, reloads it and
-restores the previous files if the check fails.
+the change is not overwritten. Activation tests Nginx again, restarts it to
+load the new module, and restores the previous files if the check fails. Each
+host has a short interruption during its restart.

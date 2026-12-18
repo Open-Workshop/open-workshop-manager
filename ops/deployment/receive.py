@@ -122,9 +122,10 @@ def atomic_copy(source, destination):
         temporary.unlink(missing_ok=True)
 
 
-def reload_nginx():
+def restart_nginx():
     run('/usr/sbin/nginx', '-t')
-    run('systemctl', 'reload', 'nginx')
+    # A configuration reload can keep the previously loaded .so mapped in the master.
+    run('systemctl', 'restart', 'nginx')
     run('systemctl', 'is-active', '--quiet', 'nginx')
     with socket.create_connection(('127.0.0.1', 80), timeout=5) as conn:
         conn.sendall(b'GET / HTTP/1.0\r\nHost: localhost\r\n\r\n')
@@ -309,7 +310,7 @@ def activate_botfilter(role, runid, commit, release):
     try:
         for name, target in paths.items():
             atomic_copy(release / ('bin/module.so' if name == 'module' else f'files/{name}'), target)
-        reload_nginx()
+        restart_nginx()
         write_botfilter_fingerprints(new)
     except BaseException:
         rollback(role, 'botfilter', runid, commit)
@@ -329,7 +330,7 @@ def rollback_botfilter(runid, values):
             raise RuntimeError(f'Botfilter {name} backup is damaged')
     for name, target in paths.items():
         atomic_copy(release / 'previous' / name, target)
-    reload_nginx()
+    restart_nginx()
     write_botfilter_fingerprints(values['old_hashes'])
 
 

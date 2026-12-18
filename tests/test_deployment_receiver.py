@@ -152,7 +152,7 @@ def test_botfilter_rollback_restores_each_managed_file(tmp_path, monkeypatch):
         new_hashes[name] = receiver.file_hash(target)
     monkeypatch.setattr(receiver, 'botfilter_targets', lambda: targets)
     monkeypatch.setattr(receiver, 'atomic_copy', lambda source, target: target.write_bytes(source.read_bytes()))
-    monkeypatch.setattr(receiver, 'reload_nginx', lambda: None)
+    monkeypatch.setattr(receiver, 'restart_nginx', lambda: None)
     recorded = []
     monkeypatch.setattr(receiver, 'write_botfilter_fingerprints', recorded.append)
     receiver.rollback_botfilter('123-1', {'old_hashes': old_hashes, 'new_hashes': new_hashes})
@@ -173,3 +173,18 @@ def test_botfilter_rollback_refuses_to_overwrite_a_later_manual_change(tmp_path,
         receiver.rollback_botfilter('123-1', {'old_hashes': {'module': old},
                                              'new_hashes': {'module': 'different'}})
     assert target.read_text() == 'manually changed'
+
+
+def test_botfilter_restart_loads_new_module_after_config_check(monkeypatch):
+    commands = []
+    monkeypatch.setattr(receiver, 'run', lambda *args: commands.append(args))
+
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+        def sendall(self, _data): pass
+        def recv(self, _size): return b'HTTP/1.1 200 OK\r\n'
+
+    monkeypatch.setattr(receiver.socket, 'create_connection', lambda *_args, **_kwargs: Connection())
+    receiver.restart_nginx()
+    assert commands[:2] == [('/usr/sbin/nginx', '-t'), ('systemctl', 'restart', 'nginx')]
