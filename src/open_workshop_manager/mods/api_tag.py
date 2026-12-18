@@ -130,6 +130,7 @@ def _serialize_tag_base(tag: catalog.Tag) -> dict[str, object]:
     return {
         "id": int(tag.id),
         "name": str(tag.name),
+        "game_id": int(tag.game_id),
     }
 
 
@@ -266,6 +267,19 @@ async def _ensure_tag_crud_access(request: Request, *right_names: str) -> None:
         )
 
 
+async def _ensure_game_tag_access(request: Request, game_id: int) -> None:
+    access = await tools.access_game_action(request=request, game_id=game_id)
+    tools.require_access_right(request, access, access.edit.tags)
+
+
+async def _tag_game_id(request: Request, tag_id: int) -> int:
+    async with catalog.AsyncSessionLocal() as session:
+        game_id = await session.scalar(select(catalog.Tag.game_id).where(catalog.Tag.id == tag_id))
+    if game_id is None:
+        _raise_tag_not_found(request)
+    return int(game_id)
+
+
 async def _copy_tag_associations(
     session,
     table,
@@ -344,7 +358,7 @@ async def list_tags(
             list_stmt = list_stmt.where(catalog.Tag.id.in_(ids))
 
         if game_id:
-            condition = catalog.Tag.associated_games.any(catalog.Game.id == game_id)
+            condition = catalog.Tag.game_id == game_id
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -446,7 +460,7 @@ async def list_orphaned_tags(
     summary="Merge tags",
     description=(
         "Creates a new tag from several existing tags, moves all game, mod, and modpack "
-        "associations to it, then deletes the source tags. Tag add and delete privileges are required."
+        "associations to it, then deletes the source tags. All tags and the group must belong to the same game."
     ),
     status_code=201,
     response_model=TagRead,
@@ -462,8 +476,6 @@ async def list_orphaned_tags(
 async def merge_tags(
     response: Response, request: Request, payload: TagMerge
 ) -> TagRead:
-    await _ensure_tag_crud_access(request, "delete", "add")
-
     source_tag_ids = list(dict.fromkeys(int(tag_id) for tag_id in payload.tags))
     if len(source_tag_ids) < 2:
         raise standarts.StandardAPIError(
@@ -473,6 +485,9 @@ async def merge_tags(
             code="TAG_MERGE_TOO_SMALL",
             instance=str(request.url),
         )
+
+    game_id = await _tag_game_id(request, source_tag_ids[0])
+    await _ensure_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         group = None
@@ -505,7 +520,9 @@ async def merge_tags(
             )
 
         source_tags = [tags_by_id[tag_id] for tag_id in source_tag_ids]
-        tag = catalog.Tag(name=payload.title or str(source_tags[0].name), group=group)
+        if any(source.game_id != game_id for source in source_tags) or (group and group.game_id != game_id):
+            raise standarts.ConflictError(detail="Tags and their group must belong to the same game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
+        tag = catalog.Tag(name=payload.title or str(source_tags[0].name), group=group, game_id=game_id)
         session.add(tag)
         await session.flush()
 
@@ -588,7 +605,7 @@ async def get_tag(
     "/tags",
     tags=["Tag"],
     summary="Create tag",
-    description="Creates a new tag. Tag add privileges are required.",
+    description="Creates a tag for a game and allows it for that game. The game's tag editing right is required.",
     status_code=201,
     response_model=TagRead,
     response_model_exclude_none=True,
@@ -602,18 +619,23 @@ async def get_tag(
 async def create_tag(
     response: Response, request: Request, payload: TagCreate
 ) -> TagRead:
-    await _ensure_tag_crud_access(request, "add")
+    await _ensure_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        from open_workshop_manager.games.deletion import require_active_game
+        await require_active_game(session, payload.game_id, request)
         group = None
         if payload.group_id is not None:
             group = await session.get(catalog.TagGroup, payload.group_id)
             if group is None:
                 _raise_tag_group_not_found(request)
+            if group.game_id != payload.game_id:
+                raise standarts.ConflictError(detail="Tag group belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
 
-        tag = catalog.Tag(name=payload.name, group=group)
+        tag = catalog.Tag(name=payload.name, group=group, game_id=payload.game_id)
         session.add(tag)
         await session.flush()
+        await session.execute(insert(catalog.allowed_mods_tags).values(game_id=payload.game_id, tag_id=tag.id))
         await session.commit()
         response.headers["Location"] = f"/tags/{tag.id}"
         return _serialize_tag(tag)
@@ -623,7 +645,7 @@ async def create_tag(
     "/tags/{tag_id}",
     tags=["Tag"],
     summary="Update tag",
-    description="Updates the tag name or group. Tag edit privileges are required.",
+    description="Updates the tag name or group. The game's tag editing right is required.",
     status_code=200,
     response_model=TagRead,
     response_model_exclude_none=True,
@@ -639,7 +661,8 @@ async def patch_tag(
     tag_id: int,
     payload: TagPatch,
 ) -> TagRead:
-    await _ensure_tag_crud_access(request, "edit")
+    game_id = await _tag_game_id(request, tag_id)
+    await _ensure_game_tag_access(request, game_id)
 
     data = payload.model_dump(exclude_unset=True)
     ensure_non_empty_patch(data)
@@ -668,6 +691,8 @@ async def patch_tag(
                 group = await session.get(catalog.TagGroup, group_id)
                 if group is None:
                     _raise_tag_group_not_found(request)
+                if group.game_id != game_id:
+                    raise standarts.ConflictError(detail="Tag group belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
                 tag.group = group
 
         for key, value in data.items():
@@ -680,7 +705,7 @@ async def patch_tag(
     "/tags/{tag_id}",
     tags=["Tag"],
     summary="Delete tag",
-    description="Deletes a tag and detaches it from all games, mods, and modpacks. Tag delete privileges are required.",
+    description="Deletes a tag and detaches it from mods and modpacks. The game's tag editing right is required.",
     status_code=204,
     responses={
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
@@ -689,7 +714,8 @@ async def patch_tag(
     },
 )
 async def delete_tag(request: Request, tag_id: int) -> Response:
-    await _ensure_tag_crud_access(request, "delete")
+    game_id = await _tag_game_id(request, tag_id)
+    await _ensure_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         tag = await session.get(catalog.Tag, tag_id)

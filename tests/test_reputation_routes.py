@@ -401,7 +401,7 @@ class ReputationRouteTests(unittest.TestCase):
             get_map={sql_catalog.Modpack: modpack},
             execute_results=[
                 [(17, 21, True)],
-                [(17, 3, "Adventure"), (17, 5, "QoL")],
+                [(17, 3, "Adventure", 1, None, None), (17, 5, "QoL", 1, None, None)],
                 [resource_one, resource_two],
             ],
         )
@@ -422,8 +422,8 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertEqual(body["votes_count"], 0)
         self.assertEqual(body["authors"], {"21": {"owner": True}})
         self.assertEqual(body["tags"], [
-            {"id": 3, "name": "Adventure"},
-            {"id": 5, "name": "QoL"},
+            {"id": 3, "name": "Adventure", "game_id": 1},
+            {"id": 5, "name": "QoL", "game_id": 1},
         ])
         self.assertEqual(body["resources"], [
             {

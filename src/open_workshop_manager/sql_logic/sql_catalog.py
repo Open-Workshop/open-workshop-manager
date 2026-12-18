@@ -384,6 +384,7 @@ class TagGroup(Base):
     __tablename__ = "tag_groups"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128))
 
 
@@ -391,6 +392,7 @@ class Tag(Base):  # Теги для модов
     __tablename__ = "tags"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128))
     group_id: Mapped[int | None] = mapped_column(
         Integer,

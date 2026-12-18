@@ -127,10 +127,12 @@ class GenreListResponse(ListResponse[GenreRead]):
 class TagGroupRead(ReadModel):
     id: int
     name: str
+    game_id: int
 
 
 class TagGroupCreate(ApiModel):
     name: str = Field(min_length=1, max_length=LIMITS.tag.name_max)
+    game_id: int = Field(ge=1)
 
 
 class TagGroupPatch(ApiModel):
@@ -144,6 +146,7 @@ class TagGroupListResponse(ListResponse[TagGroupRead]):
 class TagRead(ReadModel):
     id: int
     name: str
+    game_id: int
     orphaned: bool | None = None
     group: TagGroupRead | None = None
     games: list[int] | None = None
@@ -151,6 +154,7 @@ class TagRead(ReadModel):
 
 class TagCreate(ApiModel):
     name: str = Field(min_length=1, max_length=LIMITS.tag.name_max)
+    game_id: int = Field(ge=1)
     group_id: int | None = Field(default=None, ge=1)
 
 

@@ -354,6 +354,7 @@ async def _load_modpack_tags(
             catalog.modpacks_tags.c.modpack_id,
             tag_table.c.id,
             tag_table.c.name,
+            tag_table.c.game_id,
             group_table.c.id,
             group_table.c.name,
         )
@@ -376,17 +377,13 @@ async def _load_modpack_tags(
 
     tags_by_modpack: dict[int, list[TagRead]] = {modpack_id: [] for modpack_id in modpack_ids}
     for row in result.all():
-        if len(row) == 3:
-            modpack_id, tag_id, tag_name = row
-            group_id = None
-            group_name = None
-        else:
-            modpack_id, tag_id, tag_name, group_id, group_name = row
+        modpack_id, tag_id, tag_name, tag_game_id, group_id, group_name = row
         tags_by_modpack.setdefault(int(modpack_id), []).append(
             TagRead(
                 id=int(tag_id),
                 name=str(tag_name),
-                group=TagGroupRead(id=int(group_id), name=str(group_name))
+                game_id=int(tag_game_id),
+                group=TagGroupRead(id=int(group_id), name=str(group_name), game_id=int(tag_game_id))
                 if group_id is not None
                 else None,
             )
@@ -899,10 +896,13 @@ async def add_modpack_tag(request: Request, modpack_id: int, tag_id: int):
     await tools.access_modpacks(request=request, modpack_ids=[modpack_id], edit=True)
 
     async with catalog.AsyncSessionLocal() as session:
-        modpack = await session.get(catalog.Modpack, modpack_id)
+        modpack = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if modpack is None:
             _raise_modpack_not_found(request)
         await _ensure_tags_exist(request, session, [tag_id])
+        tag_game = await session.scalar(select(catalog.Tag.game_id).where(catalog.Tag.id == tag_id))
+        if tag_game != modpack.game:
+            raise standarts.ConflictError(detail="Tag belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
 
         exists = await session.execute(
             select(catalog.modpacks_tags).where(
@@ -1213,9 +1213,13 @@ async def patch_modpack(
         )
 
     async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.Modpack, modpack_id)
+        row = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if row is None:
             _raise_modpack_not_found(request)
+        if "game_id" in data and data["game_id"] != row.game:
+            tag_id = await session.scalar(select(catalog.modpacks_tags.c.tag_id).where(catalog.modpacks_tags.c.modpack_id == modpack_id).limit(1))
+            if tag_id is not None:
+                raise standarts.ConflictError(detail="Remove the modpack's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
         if "game_id" in data and data["game_id"] is not None:
             from open_workshop_manager.games.deletion import require_active_game
             await require_active_game(session, int(data["game_id"]), request)

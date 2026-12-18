@@ -63,6 +63,8 @@ async def process_one() -> bool:
         if not failed:
             await session.execute(catalog.game_genres.delete().where(catalog.game_genres.c.game_id == game.id))
             await session.execute(catalog.allowed_mods_tags.delete().where(catalog.allowed_mods_tags.c.game_id == game.id))
+            await session.execute(delete(catalog.Tag).where(catalog.Tag.game_id == game.id))
+            await session.execute(delete(catalog.TagGroup).where(catalog.TagGroup.game_id == game.id))
             await session.execute(account.game_and_author.delete().where(account.game_and_author.c.game_id == game.id))
             await session.execute(account.game_mod_moderators.delete().where(account.game_mod_moderators.c.game_id == game.id))
             await session.execute(delete(catalog.Game).where(catalog.Game.id == game.id))

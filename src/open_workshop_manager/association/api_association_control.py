@@ -295,6 +295,9 @@ async def add_game_tag(request: Request, game_id: int, tag_id: int):
     async with catalog.AsyncSessionLocal() as session:
         await _ensure_game_exists(session, request, game_id)
         await _ensure_tag_exists(session, request, tag_id)
+        tag_game = await session.scalar(select(catalog.Tag.game_id).where(catalog.Tag.id == tag_id))
+        if tag_game != game_id:
+            raise standarts.ConflictError(detail="Tag belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
         exists = await session.execute(
             select(catalog.allowed_mods_tags).where(
                 catalog.allowed_mods_tags.c.game_id == game_id,
@@ -504,8 +507,13 @@ async def add_mod_tag(request: Request, mod_id: int, tag_id: int):
     await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
 
     async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
+        if mod is None:
+            _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
         await _ensure_tag_exists(session, request, tag_id)
+        tag_game = await session.scalar(select(catalog.Tag.game_id).where(catalog.Tag.id == tag_id))
+        if tag_game != mod.game:
+            raise standarts.ConflictError(detail="Tag belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
         exists = await session.execute(
             select(catalog.mods_tags).where(
                 catalog.mods_tags.c.mod_id == mod_id,

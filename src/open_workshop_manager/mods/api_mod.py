@@ -1491,6 +1491,10 @@ async def patch_mod(
         current_game_id = (
             int(getattr(row, "game", 0)) if getattr(row, "game", None) is not None else None
         )
+        if "game_id" in data and data["game_id"] != current_game_id:
+            tag_id = await session.scalar(select(catalog.mods_tags.c.tag_id).where(catalog.mods_tags.c.mod_id == mod_id).limit(1))
+            if tag_id is not None:
+                raise standarts.ConflictError(detail="Remove the mod's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
         row_condition = int(getattr(row, "condition", 0) or 0)
 
         if "game_id" in data and data["game_id"] is not None:

@@ -279,6 +279,11 @@ def _tag_access(
     )
 
 
+def _game_tag_access(value: bool = True) -> types.SimpleNamespace:
+    right = types.SimpleNamespace(value=value, reason="ok" if value else "forbidden", reason_code="allowed" if value else "forbidden")
+    return types.SimpleNamespace(authenticated=True, owner_id=42, edit=types.SimpleNamespace(tags=right))
+
+
 def _game(
     *,
     game_id: int = 1,
@@ -312,6 +317,7 @@ def _tag(
     return types.SimpleNamespace(
         id=tag_id,
         name=name,
+        game_id=1,
         group=group,
     )
 
@@ -822,7 +828,7 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_mod_feed_returns_range_bounds(self) -> None:
         session = _RecordingSession(
-            execute_results=[[types.SimpleNamespace(id=5, name="Resolution")], [(17, 1024, 4096, 2048, 8192)]],
+            execute_results=[[types.SimpleNamespace(id=5, name="Resolution", game_id=1)], [(17, 1024, 4096, 2048, 8192)]],
         )
 
         with patch.object(
@@ -835,7 +841,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(body["count"], 17)
         self.assertEqual(body["size"], {"min": 1024, "max": 4096})
         self.assertEqual(body["size_unpacked"], {"min": 2048, "max": 8192})
-        self.assertEqual(body["tag_groups"], [{"id": 5, "name": "Resolution"}])
+        self.assertEqual(body["tag_groups"], [{"id": 5, "name": "Resolution", "game_id": 1}])
         self.assertEqual(len(session.execute_statements), 2)
         self.assertEqual(len(session.scalar_statements), 0)
         self.assertEqual(session.commit_count, 0)
@@ -879,7 +885,7 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_tag_list_excludes_grouped_tags(self) -> None:
         session = _RecordingSession(
-            rows=[types.SimpleNamespace(id=10, name="Gameplay")],
+            rows=[types.SimpleNamespace(id=10, name="Gameplay", game_id=1)],
             scalar_values=[1],
         )
 
@@ -890,7 +896,7 @@ class ModListSizeFilterTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body["items"], [{"id": 10, "name": "Gameplay"}])
+        self.assertEqual(body["items"], [{"id": 10, "name": "Gameplay", "game_id": 1}])
         self.assertEqual(len(session.scalar_statements), 1)
         self.assertEqual(len(session.execute_statements), 1)
         count_sql = str(
@@ -905,12 +911,12 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("group_id is null", list_sql)
 
     def test_tag_list_can_include_games_and_orphaned(self) -> None:
-        tag = types.SimpleNamespace(id=10, name="Gameplay", group=None)
+        tag = types.SimpleNamespace(id=10, name="Gameplay", game_id=1, group=None)
         session = _RecordingSession(
             execute_results=[
                 [tag],
-                [(10, 7), (10, 8)],
-                [10],
+                [(10, 1)],
+                [],
             ],
             scalar_values=[1],
         )
@@ -931,8 +937,9 @@ class ModListSizeFilterTests(unittest.TestCase):
                 {
                     "id": 10,
                     "name": "Gameplay",
-                    "orphaned": True,
-                    "games": [7, 8],
+                    "game_id": 1,
+                    "orphaned": False,
+                    "games": [1],
                 }
             ],
         )
@@ -940,7 +947,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.execute_statements), 3)
 
     def test_orphan_tag_list_requires_tag_delete_and_checks_usage_relations(self) -> None:
-        tag = types.SimpleNamespace(id=10, name="Gameplay")
+        tag = types.SimpleNamespace(id=10, name="Gameplay", game_id=1)
         session = _RecordingSession(rows=[tag], scalar_values=[1])
         access_mock = AsyncMock(return_value=_tag_access())
 
@@ -962,7 +969,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         body = response.json()
         self.assertEqual(
             body["items"],
-            [{"id": 10, "name": "Gameplay"}],
+            [{"id": 10, "name": "Gameplay", "game_id": 1}],
         )
         self.assertEqual(body["pagination"]["total"], 1)
         self.assertEqual(len(session.scalar_statements), 1)
@@ -986,11 +993,11 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertTrue("not (exists" in list_sql or "not exists" in list_sql)
 
     def test_tag_detail_includes_requested_fields(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
-        tag = types.SimpleNamespace(id=123, name="1920x1080", group=group)
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
+        tag = types.SimpleNamespace(id=123, name="1920x1080", game_id=1, group=group)
         session = _RecordingSession(
             get_map={(self.api_tag.catalog.Tag, 123): tag},
-            execute_results=[[7, 8]],
+            execute_results=[[1]],
             scalar_values=[False],
         )
 
@@ -1008,32 +1015,35 @@ class ModListSizeFilterTests(unittest.TestCase):
             {
                 "id": 123,
                 "name": "1920x1080",
-                "group": {"id": 5, "name": "Resolution"},
+                "game_id": 1,
+                "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 "orphaned": False,
-                "games": [7, 8],
+                "games": [1],
             },
         )
 
     def test_create_tag_accepts_group_id(self) -> None:
-        group = self.api_tag.catalog.TagGroup(id=5, name="Resolution")
+        group = self.api_tag.catalog.TagGroup(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
             get_map={self.api_tag.catalog.TagGroup: group},
             allow_writes=True,
         )
 
         with (
+            patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)),
+            patch("open_workshop_manager.games.deletion.require_active_game", AsyncMock()),
             patch.object(
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
                 self.api_tag.tools,
-                "access_tags",
-                AsyncMock(return_value=_tag_access()),
+                "access_game_action",
+                AsyncMock(return_value=_game_tag_access()),
             ),
         ):
             response = self.client.post(
                 f"{self.main_url}/tags",
-                json={"name": "1920x1080", "group_id": 5},
+                json={"name": "1920x1080", "group_id": 5, "game_id": 1},
             )
 
         self.assertEqual(response.status_code, 201)
@@ -1042,28 +1052,31 @@ class ModListSizeFilterTests(unittest.TestCase):
             {
                 "id": 100,
                 "name": "1920x1080",
-                "group": {"id": 5, "name": "Resolution"},
+                "game_id": 1,
+                "group": {"id": 5, "name": "Resolution", "game_id": 1},
             },
         )
         self.assertEqual(session.flush_count, 1)
         self.assertEqual(session.commit_count, 1)
 
     def test_patch_tag_allows_group_id_null(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
-        tag = types.SimpleNamespace(id=124, name="2560x1440", group_id=5, group=group)
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
+        tag = types.SimpleNamespace(id=124, name="2560x1440", game_id=1, group_id=5, group=group)
         session = _RecordingSession(
             get_map={(self.api_tag.catalog.Tag, 124): tag},
             allow_writes=True,
         )
 
         with (
+            patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)),
+            patch("open_workshop_manager.games.deletion.require_active_game", AsyncMock()),
             patch.object(
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
                 self.api_tag.tools,
-                "access_tags",
-                AsyncMock(return_value=_tag_access()),
+                "access_game_action",
+                AsyncMock(return_value=_game_tag_access()),
             ),
         ):
             response = self.client.patch(
@@ -1072,31 +1085,33 @@ class ModListSizeFilterTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"id": 124, "name": "2560x1440"})
+        self.assertEqual(response.json(), {"id": 124, "name": "2560x1440", "game_id": 1})
         self.assertIsNone(tag.group_id)
         self.assertIsNone(tag.group)
         self.assertEqual(session.commit_count, 1)
 
     def test_merge_tags_creates_new_tag_and_moves_associations(self) -> None:
-        group = self.api_tag.catalog.TagGroup(id=9, name="Merged")
+        group = self.api_tag.catalog.TagGroup(id=9, name="Merged", game_id=1)
         source_tags = [
-            types.SimpleNamespace(id=3, name="Old A"),
-            types.SimpleNamespace(id=5, name="Old B"),
+            types.SimpleNamespace(id=3, name="Old A", game_id=1),
+            types.SimpleNamespace(id=5, name="Old B", game_id=1),
         ]
         session = _RecordingSession(
             execute_results=[source_tags],
             get_map={self.api_tag.catalog.TagGroup: group},
             allow_writes=True,
         )
-        access_mock = AsyncMock(return_value=_tag_access())
+        access_mock = AsyncMock(return_value=_game_tag_access())
 
         with (
+            patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)),
+            patch("open_workshop_manager.games.deletion.require_active_game", AsyncMock()),
             patch.object(
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
                 self.api_tag.tools,
-                "access_tags",
+                "access_game_action",
                 access_mock,
             ),
         ):
@@ -1111,7 +1126,8 @@ class ModListSizeFilterTests(unittest.TestCase):
             {
                 "id": 100,
                 "name": "Merged Tag",
-                "group": {"id": 9, "name": "Merged"},
+                "game_id": 1,
+                "group": {"id": 9, "name": "Merged", "game_id": 1},
             },
         )
         self.assertEqual(response.headers["Location"], "/tags/100")
@@ -1127,22 +1143,24 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_merge_tags_defaults_title_to_first_requested_tag(self) -> None:
         source_tags = [
-            types.SimpleNamespace(id=3, name="Old A"),
-            types.SimpleNamespace(id=5, name="Old B"),
+            types.SimpleNamespace(id=3, name="Old A", game_id=1),
+            types.SimpleNamespace(id=5, name="Old B", game_id=1),
         ]
         session = _RecordingSession(
             execute_results=[source_tags],
             allow_writes=True,
         )
-        access_result = _tag_access()
+        access_result = _game_tag_access()
 
         with (
+            patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)),
+            patch("open_workshop_manager.games.deletion.require_active_game", AsyncMock()),
             patch.object(
                 self.api_tag.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
                 self.api_tag.tools,
-                "access_tags",
+                "access_game_action",
                 AsyncMock(return_value=access_result),
             ),
         ):
@@ -1152,12 +1170,12 @@ class ModListSizeFilterTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json(), {"id": 100, "name": "Old B"})
+        self.assertEqual(response.json(), {"id": 100, "name": "Old B", "game_id": 1})
 
     def test_merge_tags_requires_tag_add_and_delete_rights(self) -> None:
-        access_mock = AsyncMock(return_value=_tag_access(delete=False))
+        access_mock = AsyncMock(return_value=_game_tag_access(False))
 
-        with patch.object(self.api_tag.tools, "access_tags", access_mock):
+        with patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)), patch.object(self.api_tag.tools, "access_game_action", access_mock):
             response = self.client.post(
                 f"{self.main_url}/tags/merge",
                 json={"tags": [3, 5]},
@@ -1168,7 +1186,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         access_mock.assert_awaited_once()
 
     def test_tag_groups_can_filter_by_game(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(execute_results=[[group]], scalar_values=[1])
 
         with patch.object(
@@ -1179,7 +1197,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["items"], [{"id": 5, "name": "Resolution"}])
+        self.assertEqual(response.json()["items"], [{"id": 5, "name": "Resolution", "game_id": 1}])
         count_sql = str(
             session.scalar_statements[0].compile(compile_kwargs={"literal_binds": True})
         ).lower()
@@ -1188,13 +1206,13 @@ class ModListSizeFilterTests(unittest.TestCase):
                 compile_kwargs={"literal_binds": True}
             )
         ).lower()
-        self.assertIn("unity_allowed_mods_tags", count_sql)
+        self.assertIn("tag_groups.game_id", count_sql)
         self.assertIn("game_id = 7", count_sql)
-        self.assertIn("unity_allowed_mods_tags", list_sql)
+        self.assertIn("tag_groups.game_id", list_sql)
         self.assertIn("game_id = 7", list_sql)
 
     def test_orphan_tag_group_list_requires_tag_delete_and_checks_empty_groups(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(rows=[group], scalar_values=[1])
         access_mock = AsyncMock(return_value=_tag_access())
 
@@ -1213,7 +1231,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["items"], [{"id": 5, "name": "Resolution"}])
+        self.assertEqual(response.json()["items"], [{"id": 5, "name": "Resolution", "game_id": 1}])
         self.assertEqual(response.json()["pagination"]["total"], 1)
         self.assertEqual(len(session.scalar_statements), 1)
         self.assertEqual(len(session.execute_statements), 1)
@@ -1234,8 +1252,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertTrue("not (exists" in list_sql or "not exists" in list_sql)
 
     def test_tag_group_tags_can_filter_by_game(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
-        tag = types.SimpleNamespace(id=123, name="1920x1080", group=group)
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
+        tag = types.SimpleNamespace(id=123, name="1920x1080", game_id=1, group=group)
         session = _RecordingSession(
             get_map={self.api_tag_group.catalog.TagGroup: group},
             execute_results=[[tag]],
@@ -1257,31 +1275,33 @@ class ModListSizeFilterTests(unittest.TestCase):
                 {
                     "id": 123,
                     "name": "1920x1080",
-                    "group": {"id": 5, "name": "Resolution"},
+                    "game_id": 1,
+                    "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 }
             ],
         )
         count_sql = str(
             session.scalar_statements[0].compile(compile_kwargs={"literal_binds": True})
         ).lower()
-        self.assertIn("unity_allowed_mods_tags", count_sql)
+        self.assertIn("tags.game_id", count_sql)
         self.assertIn("game_id = 7", count_sql)
 
     def test_delete_tag_group_rejects_non_empty_group(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
             get_map={self.api_tag_group.catalog.TagGroup: group},
             scalar_values=[123],
         )
 
         with (
+            patch.object(self.api_tag_group, "_group_game_id", AsyncMock(return_value=1)),
             patch.object(
                 self.api_tag_group.catalog, "AsyncSessionLocal", return_value=session
             ),
             patch.object(
                 self.api_tag_group.tools,
-                "access_tags",
-                AsyncMock(return_value=_tag_access()),
+                "access_game_action",
+                AsyncMock(return_value=_game_tag_access()),
             ),
         ):
             response = self.client.delete(f"{self.main_url}/tag-groups/5")
@@ -1296,7 +1316,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             execute_results=[
                 [_modpack(modpack_id=17, game=2)],
                 [(17, 21, True)],
-                [(17, 3, "Adventure", None, None), (17, 5, "QoL", None, None)],
+                [(17, 3, "Adventure", 2, None, None), (17, 5, "QoL", 2, None, None)],
                 [
                     _resource(
                         owner_type="modpacks", owner_id=17, type_="banner", sort_order=0
@@ -1344,8 +1364,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             body["items"][0]["tags"],
             [
-                {"id": 3, "name": "Adventure"},
-                {"id": 5, "name": "QoL"},
+                {"id": 3, "name": "Adventure", "game_id": 2},
+                {"id": 5, "name": "QoL", "game_id": 2},
             ],
         )
         self.assertEqual(body["items"][0]["authors"], {"21": {"owner": True}})
@@ -2149,7 +2169,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertNotIn("created_at", body)
 
     def test_game_info_includes_grouped_tags(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
             get_value=_game(),
             execute_results=[[_tag(), _tag(tag_id=11, name="1920x1080", group=group)]],
@@ -2167,11 +2187,12 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             body["tags"],
             [
-                {"id": 10, "name": "Gameplay"},
+                {"id": 10, "name": "Gameplay", "game_id": 1},
                 {
                     "id": 11,
                     "name": "1920x1080",
-                    "group": {"id": 5, "name": "Resolution"},
+                    "game_id": 1,
+                    "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 },
             ],
         )
@@ -2179,7 +2200,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.execute_statements), 1)
 
     def test_games_list_includes_grouped_tags(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         game = _game()
         session = _RecordingSession(
             execute_results=[
@@ -2201,11 +2222,12 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             body["items"][0]["tags"],
             [
-                {"id": 10, "name": "Gameplay"},
+                {"id": 10, "name": "Gameplay", "game_id": 1},
                 {
                     "id": 11,
                     "name": "1920x1080",
-                    "group": {"id": 5, "name": "Resolution"},
+                    "game_id": 1,
+                    "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 },
             ],
         )
@@ -2213,7 +2235,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.execute_statements), 2)
 
     def test_game_tags_endpoint_includes_grouped_tags(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
             get_value=_game(),
             execute_results=[[_tag(), _tag(tag_id=11, name="1920x1080", group=group)]],
@@ -2235,11 +2257,12 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             body["items"],
             [
-                {"id": 10, "name": "Gameplay"},
+                {"id": 10, "name": "Gameplay", "game_id": 1},
                 {
                     "id": 11,
                     "name": "1920x1080",
-                    "group": {"id": 5, "name": "Resolution"},
+                    "game_id": 1,
+                    "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 },
             ],
         )
@@ -2258,7 +2281,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.execute_statements), 1)
 
     def test_game_tags_endpoint_filters_by_name_and_ids(self) -> None:
-        group = types.SimpleNamespace(id=5, name="Resolution")
+        group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
             get_value=_game(),
             execute_results=[[_tag(tag_id=11, name="1920x1080", group=group)]],
@@ -2282,7 +2305,8 @@ class ModListSizeFilterTests(unittest.TestCase):
                 {
                     "id": 11,
                     "name": "1920x1080",
-                    "group": {"id": 5, "name": "Resolution"},
+                    "game_id": 1,
+                    "group": {"id": 5, "name": "Resolution", "game_id": 1},
                 },
             ],
         )

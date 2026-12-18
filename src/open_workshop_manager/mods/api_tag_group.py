@@ -67,20 +67,7 @@ def _raise_tag_group_not_empty(request: Request) -> None:
 
 
 def _game_group_exists_condition(game_id: int):
-    return (
-        select(1)
-        .select_from(
-            catalog.Tag.__table__.join(
-                catalog.allowed_mods_tags,
-                catalog.allowed_mods_tags.c.tag_id == catalog.Tag.id,
-            )
-        )
-        .where(
-            catalog.Tag.group_id == catalog.TagGroup.id,
-            catalog.allowed_mods_tags.c.game_id == game_id,
-        )
-        .exists()
-    )
+    return catalog.TagGroup.game_id == game_id
 
 
 def _tag_group_is_orphan_condition():
@@ -94,6 +81,19 @@ async def _ensure_tag_group_crud_access(request: Request, right_name: str) -> No
         access_result,
         getattr(access_result, right_name, None),
     )
+
+
+async def _ensure_game_tag_access(request: Request, game_id: int) -> None:
+    access = await tools.access_game_action(request=request, game_id=game_id)
+    tools.require_access_right(request, access, access.edit.tags)
+
+
+async def _group_game_id(request: Request, group_id: int) -> int:
+    async with catalog.AsyncSessionLocal() as session:
+        game_id = await session.scalar(select(catalog.TagGroup.game_id).where(catalog.TagGroup.id == group_id))
+    if game_id is None:
+        _raise_tag_group_not_found(request)
+    return int(game_id)
 
 
 @router.get(
@@ -277,15 +277,7 @@ async def list_tag_group_tags(
             list_stmt = list_stmt.where(catalog.Tag.id.in_(ids))
 
         if game_id:
-            condition = (
-                select(1)
-                .select_from(catalog.allowed_mods_tags)
-                .where(
-                    catalog.allowed_mods_tags.c.tag_id == catalog.Tag.id,
-                    catalog.allowed_mods_tags.c.game_id == game_id,
-                )
-                .exists()
-            )
+            condition = catalog.Tag.game_id == game_id
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -307,7 +299,7 @@ async def list_tag_group_tags(
     "/tag-groups",
     tags=["Tag Group"],
     summary="Create tag group",
-    description="Creates a new tag group. Admin privileges are required.",
+    description="Creates a tag group owned by a game. The game's tag editing right is required.",
     status_code=201,
     response_model=TagGroupRead,
     response_model_exclude_none=True,
@@ -319,10 +311,12 @@ async def create_tag_group(
     request: Request,
     payload: TagGroupCreate,
 ) -> TagGroupRead:
-    await _ensure_tag_group_crud_access(request, "add")
+    await _ensure_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
-        group = catalog.TagGroup(name=payload.name)
+        from open_workshop_manager.games.deletion import require_active_game
+        await require_active_game(session, payload.game_id, request)
+        group = catalog.TagGroup(name=payload.name, game_id=payload.game_id)
         session.add(group)
         await session.flush()
         await session.commit()
@@ -334,7 +328,7 @@ async def create_tag_group(
     "/tag-groups/{group_id}",
     tags=["Tag Group"],
     summary="Update tag group",
-    description="Updates the tag group name. Admin privileges are required.",
+    description="Updates the tag group name. The game's tag editing right is required.",
     status_code=200,
     response_model=TagGroupRead,
     response_model_exclude_none=True,
@@ -349,7 +343,8 @@ async def patch_tag_group(
     group_id: int,
     payload: TagGroupPatch,
 ) -> TagGroupRead:
-    await _ensure_tag_group_crud_access(request, "edit")
+    game_id = await _group_game_id(request, group_id)
+    await _ensure_game_tag_access(request, game_id)
 
     data = payload.model_dump(exclude_unset=True)
     ensure_non_empty_patch(data)
@@ -375,7 +370,7 @@ async def patch_tag_group(
     "/tag-groups/{group_id}",
     tags=["Tag Group"],
     summary="Delete tag group",
-    description="Deletes an empty tag group. Admin privileges are required.",
+    description="Deletes an empty tag group. The game's tag editing right is required.",
     status_code=204,
     responses={
         403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
@@ -384,7 +379,8 @@ async def patch_tag_group(
     },
 )
 async def delete_tag_group(request: Request, group_id: int) -> Response:
-    await _ensure_tag_group_crud_access(request, "delete")
+    game_id = await _group_game_id(request, group_id)
+    await _ensure_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
         group = await session.get(catalog.TagGroup, group_id)
