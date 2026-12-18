@@ -66,6 +66,29 @@ jobs:
       - name: Install native build dependencies
         if: inputs.component == 'website'
         run: sudo apt-get update && sudo apt-get install -y pkg-config default-libmysqlclient-dev
+      - name: Start isolated Manager integration services
+        if: inputs.component == 'manager'
+        run: |
+          set -euo pipefail
+          docker run -d --name ow-ci-mysql -e MYSQL_ROOT_PASSWORD=ci-only -e MYSQL_ROOT_HOST=% -p 127.0.0.1:33306:3306 mysql:8.0
+          docker run -d --name ow-ci-nats -p 127.0.0.1:4222:4222 nats:2 -js
+          for attempt in $(seq 1 60); do
+            if docker exec ow-ci-mysql mysqladmin ping -h 127.0.0.1 -uroot -pci-only --silent; then break; fi
+            sleep 2
+          done
+          docker exec ow-ci-mysql mysql -uroot -pci-only -e 'CREATE DATABASE ow_game_tags_migration_test; CREATE DATABASE ow_test_txn_atomicity; CREATE DATABASE ow_test_modsearch_api; CREATE DATABASE ow_test_outbox; CREATE DATABASE ow_test_username; CREATE DATABASE ow_test_permissions; CREATE DATABASE ow_test_reputation; CREATE DATABASE ow_test_session; CREATE DATABASE ow_manager_upload_test;'
+          {
+            echo 'OW_GAME_TAG_MIGRATION_TEST_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_game_tags_migration_test'
+            echo 'OW_TRANSACTION_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_txn_atomicity'
+            echo 'OW_MOD_SEARCH_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_modsearch_api'
+            echo 'OW_OUTBOX_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_outbox'
+            echo 'OW_USERNAME_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_username'
+            echo 'OW_PERMISSIONS_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_permissions'
+            echo 'OW_REPUTATION_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_reputation'
+            echo 'OW_SESSION_TEST_MYSQL_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_test_session'
+            echo 'OW_MANAGER_UPLOAD_TEST_DATABASE_URL=mysql+aiomysql://root:ci-only@127.0.0.1:33306/ow_manager_upload_test'
+            echo 'OW_OUTBOX_TEST_NATS_URL=nats://127.0.0.1:4222'
+          } >> "$GITHUB_ENV"
       - name: Build wheels and test Python service
         if: inputs.component != 'storage'
         env:
@@ -79,6 +102,7 @@ jobs:
           python -m pip install pytest pytest-asyncio aiosqlite
           cd source
           if [ -f ow_config_sample.py ]; then cp ow_config_sample.py ow_config.py; fi
+          export GAME_DELETION_RETRY_SECONDS=5
           PYTHONPATH="$PWD/src:$PWD" python -m pytest -q tests
           if [ "$COMPONENT" = website ]; then node --test tests/js/*.test.js; fi
       - name: Set up Python 3.14 for Storage Access
