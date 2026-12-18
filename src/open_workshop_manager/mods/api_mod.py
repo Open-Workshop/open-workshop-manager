@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from urllib.parse import quote
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request, Response
 from opentelemetry import trace
@@ -22,20 +22,23 @@ from open_workshop_manager.api_models import (
     GameRead,
     IntCollectionRead,
     ModCreate,
-    ModFeedRead,
-    ModDownloadUrlRead,
-    ModListResponse,
-    ModPatch,
-    ModRead,
-    ModRatingRead,
     ModDependencyCollectionRead,
     ModDependencyRead,
+    ModDownloadUrlRead,
+    ModFeedRead,
+    ModListResponse,
+    ModPatch,
+    ModRatingRead,
+    ModRead,
     RatingVoteUpsert,
     TagListResponse,
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
-from open_workshop_manager.mods.tag_serialization import serialize_tag, serialize_tag_group
+from open_workshop_manager.mods.tag_serialization import (
+    serialize_tag,
+    serialize_tag_group,
+)
 from open_workshop_manager.settings import STORAGE_URL
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
@@ -628,14 +631,16 @@ async def _serialize_mod_with_includes(
                 type=str(getattr(game, "type", "game")),
                 source=str(getattr(game, "source", "local")),
                 source_id=stringify_source_id(getattr(game, "source_id", None)),
-                mods_count=
-                int(getattr(game, "mods_count", 0))
-                if getattr(game, "mods_count", None) is not None
-                else None,
-                mods_downloads=
-                int(getattr(game, "mods_downloads", 0))
-                if getattr(game, "mods_downloads", None) is not None
-                else None,
+                mods_count=(
+                    int(getattr(game, "mods_count", 0))
+                    if getattr(game, "mods_count", None) is not None
+                    else None
+                ),
+                mods_downloads=(
+                    int(getattr(game, "mods_downloads", 0))
+                    if getattr(game, "mods_downloads", None) is not None
+                    else None
+                ),
                 created_at=getattr(game, "creation_date", None),
             ).model_dump(mode="json", exclude_none=True)
 
@@ -1005,10 +1010,49 @@ async def list_mods(
             columns.append(catalog.Mod.description)
         if "dates" in include_set:
             columns.extend([catalog.Mod.date_creation, catalog.Mod.date_update_file, catalog.Mod.date_edit])
-        rows = (await session.execute(
-            stmt.options(load_only(*columns, raiseload=True))
-            .order_by(sort_clause, id_order).offset(offset).limit(page_size)
-        )).scalars().all()
+        # A covering index can filter names and pick the page without reading
+        # every matching full mod row. Keep uncommon, more complex filters on
+        # their existing query path until their plans have been measured.
+        indexed_name_search = (
+            bool(name)
+            and sort.strip() in {"downloads", "-downloads"}
+            and author_id is None
+            and not any((
+                ids, tags, excluded_tags, dependencies, excluded_dependencies,
+                excluded_conflicts, sources, source_ids,
+            ))
+            and all(
+                value is None
+                for value in (size_min, size_max, size_unpacked_min, size_unpacked_max)
+            )
+        )
+        if indexed_name_search:
+            page_rows = (
+                stmt.with_only_columns(catalog.Mod.id, catalog.Mod.downloads)
+                .order_by(sort_clause, id_order)
+                .offset(offset)
+                .limit(page_size)
+                .subquery()
+            )
+            descending = sort.strip().startswith("-")
+            page_downloads = (
+                page_rows.c.downloads.desc()
+                if descending
+                else page_rows.c.downloads.asc()
+            )
+            page_id = page_rows.c.id.desc() if descending else page_rows.c.id.asc()
+            list_stmt = (
+                select(catalog.Mod)
+                .join(page_rows, page_rows.c.id == catalog.Mod.id)
+                .options(load_only(*columns, raiseload=True))
+                .order_by(page_downloads, page_id)
+            )
+        else:
+            list_stmt = (
+                stmt.options(load_only(*columns, raiseload=True))
+                .order_by(sort_clause, id_order).offset(offset).limit(page_size)
+            )
+        rows = (await session.execute(list_stmt)).scalars().all()
         mod_ids = [int(row.id) for row in rows]
         vote_counts = await _load_mod_vote_counts(mod_ids)
         preloaded = await _load_mod_includes_batch(session, rows, include_set, conflicts_scope) if include_set else {}

@@ -15,9 +15,9 @@ from sqlalchemy import (
     Text,
     text,
 )
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
 from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from open_workshop_manager import settings as config
@@ -249,8 +249,27 @@ class Mod(Base):  # Таблица "моды"
 
 Index("ix_mods_source_id", Mod.source_id)
 Index("ix_mods_feed_bounds", Mod.condition, Mod.public, Mod.game, Mod.size, Mod.size_unpacked)
-Index("ix_mods_feed_downloads", Mod.condition, Mod.public, Mod.downloads)
 Index("ix_mods_game_downloads", Mod.condition, Mod.public, Mod.game, Mod.downloads)
+Index(
+    "ix_mods_name_search",
+    Mod.condition,
+    Mod.public,
+    Mod.downloads,
+    Mod.id,
+    Mod.game,
+    Mod.adult,
+    Mod.name,
+)
+Index(
+    "ix_mods_game_name_search",
+    Mod.condition,
+    Mod.public,
+    Mod.game,
+    Mod.downloads,
+    Mod.id,
+    Mod.adult,
+    Mod.name,
+)
 Index("ix_mods_visible_created", Mod.condition, Mod.public, Mod.date_creation)
 
 

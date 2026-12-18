@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, insert, select, func
 from sqlalchemy.orm import Session
@@ -389,6 +390,57 @@ class ModBatchQueryTests(unittest.TestCase):
         self.assertIsNotNone(self.session.execute(
             select(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == 2)
         ).first())
+
+    def test_name_search_pagination_matches_unoptimized_query(self):
+        catalog.Mod.__table__.create(self.engine)
+        names = ["Mod Alpha", "another mod", "Мод", "mod_foo", "mod%bar", "nothing"]
+        with self.engine.begin() as connection:
+            connection.execute(insert(catalog.Game).values(
+                id=2, name="Another game", type="game", mods_count=0,
+                mods_downloads=0, source="local",
+            ))
+            connection.execute(insert(catalog.Mod), [
+                dict(id=index, name=name, size=1, rating=0, condition=0, public=0,
+                     source="local", downloads=index // 2, game=1 if index <= 3 else 2,
+                     adult=index % 2 == 0)
+                for index, name in enumerate(names, 1)
+            ])
+
+        app = FastAPI()
+        app.include_router(api_mod.router)
+        with (
+            TestClient(app) as client,
+            patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter),
+            patch.object(api_mod, "_load_mod_vote_counts", AsyncMock(return_value={})),
+        ):
+            for name in ("mod", "Мод", "%", "_", "missing"):
+                for sort in ("downloads", "-downloads"):
+                    for adult in (-1, 0, 1):
+                        for page in (0, 1, 5):
+                            for game_id in (None, 1):
+                                with self.subTest(name=name, sort=sort, adult=adult, page=page, game_id=game_id):
+                                    where = [catalog.Mod.condition == 0, catalog.Mod.public == 0,
+                                             catalog.Mod.name.ilike(f"%{name}%")]
+                                    if game_id is not None:
+                                        where.append(catalog.Mod.game == game_id)
+                                    if adult != -1:
+                                        where.append(catalog.Mod.adult == bool(adult))
+                                    ordering = ((catalog.Mod.downloads.desc(), catalog.Mod.id.desc())
+                                                if sort.startswith("-")
+                                                else (catalog.Mod.downloads.asc(), catalog.Mod.id.asc()))
+                                    expected = self.session.execute(
+                                        select(catalog.Mod.id).where(*where)
+                                        .order_by(*ordering)
+                                    ).scalars().all()
+                                    params = {"name": name, "adult": adult, "sort": sort,
+                                              "page": page, "page_size": 2}
+                                    if game_id is not None:
+                                        params["game_id"] = game_id
+                                    response = client.get("/mods", params=params)
+                                    self.assertEqual(response.status_code, 200)
+                                    body = response.json()
+                                    self.assertEqual(body["pagination"]["total"], len(expected))
+                                    self.assertEqual([item["id"] for item in body["items"]], expected[page * 2:page * 2 + 2])
 
     def test_abandoned_jobs_are_retired_only_after_loader_confirms(self):
         catalog.UploadJob.__table__.create(self.engine)
