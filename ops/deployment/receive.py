@@ -158,7 +158,7 @@ def read_command():
         raise ValueError('invalid deployment command')
     action, service, runid, commit = words
     commit_pattern = r'[0-9a-f]{64}' if service == 'botfilter' else r'[0-9a-f]{40}'
-    if (action not in {'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service != bound_service
+    if (action not in {'probe-signed', 'stage', 'discard', 'activate', 'activate-reviewed', 'rollback'} or service != bound_service
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
             or not re.fullmatch(commit_pattern, commit)):
         raise ValueError('invalid deployment parameters')
@@ -551,7 +551,9 @@ def main():
         print(f'Open Workshop deployment receiver ready ({role}/{service})')
         return
     digest = verify_authorization(role, action, service, runid, commit)
-    if action == 'stage':
+    if action == 'probe-signed':
+        print(f'Signed probe accepted ({role}/{service})')
+    elif action == 'stage':
         stage(role, service, runid, commit, digest)
     elif action == 'discard':
         release = ROOT / 'releases' / service / runid

@@ -114,6 +114,23 @@ def test_signed_authorization_is_bound_to_service_action_and_lifetime(tmp_path, 
             receiver.verify_authorization('base', 'stage', 'manager', '123-1', 'a' * 40)
 
 
+def test_probe_signing_does_not_authorize_deployment(tmp_path, monkeypatch):
+    signer_path = Path(__file__).parents[1] / 'ops' / 'deployment' / 'sign-release.py'
+    spec = importlib.util.spec_from_file_location('ow_ci_sign_probe', signer_path)
+    signer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(signer)
+    monkeypatch.chdir(tmp_path)
+    for key, value in {'COMPONENT': 'access', 'COMMIT': '0' * 40, 'RUN_ID': '123',
+                       'RUN_ATTEMPT': '1', 'MODE': 'probe', 'MIGRATIONS_PREPARED': 'false',
+                       'TOKEN_LIFETIME_SECONDS': '120', 'SIGNING_KEY_PATH': 'unused'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(signer.subprocess, 'run', lambda *args, **kwargs: None)
+    signer.main()
+    for role in ('base', 'storage'):
+        files = list((tmp_path / f'auth-{role}').glob('*.json'))
+        assert [p.name for p in files] == ['probe-signed.json']
+
+
 @pytest.mark.skipif(not shutil.which('openssl'), reason='requires OpenSSL')
 def test_real_signature_verification_and_stage_mode_scope(tmp_path, monkeypatch):
     import struct

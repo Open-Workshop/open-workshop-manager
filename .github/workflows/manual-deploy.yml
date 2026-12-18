@@ -245,22 +245,26 @@ jobs:
 
   sign:
     needs: [authorize, build]
-    if: always() && (inputs.mode == 'stage' || inputs.mode == 'deploy') && needs.authorize.result == 'success' && needs.build.result == 'success'
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped'))
     runs-on: ubuntu-22.04
     environment: ${{ format('production-sign-{0}', inputs.component) }}
     timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.authorize_release.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           path: control
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
         with:
           name: ow-release-${{ inputs.component }}
       - name: Sign only this tested release
+        id: authorize_release
         env:
           COMPONENT: ${{ inputs.component }}
-          COMMIT: ${{ needs.build.outputs.commit }}
+          COMMIT: ${{ needs.build.outputs.commit || 'none' }}
           MODE: ${{ inputs.mode }}
           MIGRATIONS_PREPARED: ${{ inputs.migrations_prepared }}
           RUN_ID: ${{ github.run_id }}
@@ -269,9 +273,15 @@ jobs:
           OW_SIGNING_KEY: ${{ secrets.OW_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
-          test "$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)" = "$COMMIT"
+          if [ "$MODE" = probe ]; then
+            COMMIT=0000000000000000000000000000000000000000
+            if [ "$COMPONENT" = botfilter ]; then COMMIT="${COMMIT}000000000000000000000000"; fi
+          else
+            repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
+            test "$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)" = "$COMMIT"
+          fi
           test "$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           umask 077
           export SIGNING_KEY_PATH="$RUNNER_TEMP/ow-release-signing-key"
           trap 'rm -f -- "$SIGNING_KEY_PATH"' EXIT
@@ -296,7 +306,7 @@ jobs:
 
   stage_storage:
     needs: [authorize, build, sign]
-    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.sign.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && needs.sign.result == 'success' && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     environment: ${{ format('production-storage-{0}', inputs.component) }}
@@ -310,7 +320,6 @@ jobs:
         with:
           name: ow-release-${{ inputs.component }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.mode != 'probe'
         with:
           name: ow-auth-${{ inputs.component }}-storage
           path: auth
@@ -320,7 +329,7 @@ jobs:
           role: storage
           phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
           mode: ${{ inputs.mode }}
-          commit: ${{ needs.build.outputs.commit || 'none' }}
+          commit: ${{ needs.sign.outputs.commit }}
           migrations_prepared: ${{ inputs.migrations_prepared }}
         env:
           OW_HOST: ${{ secrets.OW_HOST }}
@@ -330,7 +339,7 @@ jobs:
 
   stage_base:
     needs: [authorize, build, sign, stage_storage]
-    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.sign.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && inputs.component != 'storage' && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && needs.sign.result == 'success' && inputs.component != 'storage' && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     environment: ${{ format('production-base-{0}', inputs.component) }}
@@ -344,7 +353,6 @@ jobs:
         with:
           name: ow-release-${{ inputs.component }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: inputs.mode != 'probe'
         with:
           name: ow-auth-${{ inputs.component }}-base
           path: auth
@@ -354,7 +362,7 @@ jobs:
           role: base
           phase: ${{ inputs.mode == 'probe' && 'probe' || 'stage' }}
           mode: ${{ inputs.mode }}
-          commit: ${{ needs.build.outputs.commit || 'none' }}
+          commit: ${{ needs.sign.outputs.commit }}
           migrations_prepared: ${{ inputs.migrations_prepared }}
         env:
           OW_HOST: ${{ secrets.OW_HOST }}

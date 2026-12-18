@@ -28,25 +28,29 @@ def main():
     key = Path(os.environ['SIGNING_KEY_PATH'])
     roles = {'manager': ('base',), 'website': ('base',), 'access': ('base', 'storage'),
              'storage': ('storage',), 'botfilter': ('base', 'storage')}
-    if (component not in roles or mode not in {'stage', 'deploy'} or ttl <= 0
+    if (component not in roles or mode not in {'probe', 'stage', 'deploy'} or ttl <= 0
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)
             or not re.fullmatch(r'[0-9a-f]{64}' if component == 'botfilter' else r'[0-9a-f]{40}', commit)):
         raise ValueError('invalid release parameters')
     issued = int(time.time())
     for role in roles[component]:
-        artifact = Path(f'release-{role}.tgz')
-        with tarfile.open(artifact, 'r:gz') as archive:
-            item = archive.getmember('manifest.json')
-            if not item.isfile() or item.size > 4096:
-                raise ValueError('invalid release manifest')
-            manifest = json.load(archive.extractfile(item))
-        if any(manifest.get(k) != v for k, v in
-               {'component': component, 'role': role, 'commit': commit}.items()):
-            raise ValueError('release manifest does not match the tested build')
-        digest = sha256(artifact)
-        actions = ['stage', 'discard']
-        if mode == 'deploy':
-            actions.extend(['activate-reviewed' if component == 'manager' and reviewed else 'activate', 'rollback'])
+        digest = None
+        if mode == 'probe':
+            actions = ['probe-signed']
+        else:
+            artifact = Path(f'release-{role}.tgz')
+            with tarfile.open(artifact, 'r:gz') as archive:
+                item = archive.getmember('manifest.json')
+                if not item.isfile() or item.size > 4096:
+                    raise ValueError('invalid release manifest')
+                manifest = json.load(archive.extractfile(item))
+            if any(manifest.get(k) != v for k, v in
+                   {'component': component, 'role': role, 'commit': commit}.items()):
+                raise ValueError('release manifest does not match the tested build')
+            digest = sha256(artifact)
+            actions = ['stage', 'discard']
+            if mode == 'deploy':
+                actions.extend(['activate-reviewed' if component == 'manager' and reviewed else 'activate', 'rollback'])
         out = Path(f'auth-{role}')
         out.mkdir()
         for action in actions:
