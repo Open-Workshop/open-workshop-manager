@@ -48,13 +48,17 @@ runs:
           control=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
           test "$control" = "$GITHUB_SHA" || { echo 'Deployment workflow changed; rerun the release' >&2; exit 1; }
         fi
+        signed_remote() {
+          action="$1"; artifact="${2:-}"
+          python3 -c 'import pathlib,shutil,struct,sys; a=pathlib.Path(sys.argv[1]).read_bytes(); s=pathlib.Path(sys.argv[2]).read_bytes(); o=sys.stdout.buffer; o.write(struct.pack("!II",len(a),len(s))); o.write(a); o.write(s); o.flush(); f=sys.argv[3]; shutil.copyfileobj(open(f,"rb"),o) if f else None' "auth/$action.json" "auth/$action.sig" "$artifact" | remote "$action $COMPONENT $runid $COMMIT"
+        }
         case "$PHASE" in
           stage)
-            remote "stage $COMPONENT $runid $COMMIT" < "release-$ROLE.tgz"
-            if [ "$MODE" = stage ]; then remote "discard $COMPONENT $runid $COMMIT"; fi ;;
+            signed_remote stage "release-$ROLE.tgz"
+            if [ "$MODE" = stage ]; then signed_remote discard; fi ;;
           activate)
             action=activate
             if [ "$COMPONENT" = manager ] && [ "$MIGRATIONS_PREPARED" = true ]; then action=activate-reviewed; fi
-            remote "$action $COMPONENT $runid $COMMIT" ;;
-          discard|rollback) remote "$PHASE $COMPONENT $runid $COMMIT" ;;
+            signed_remote "$action" ;;
+          discard|rollback) signed_remote "$PHASE" ;;
         esac

@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -29,6 +30,8 @@ ALLOWED = {'base': {'manager', 'website', 'access', 'botfilter'},
            'storage': {'access', 'storage', 'botfilter'}}
 BOTFILTER_TARGETS = pathlib.Path('/etc/ow-ci/botfilter-assets.json')
 BOTFILTER_MANAGED = STATE / 'botfilter-managed.json'
+SIGNING_KEYS = pathlib.Path('/etc/ow-ci/signing')
+TOKEN_MAX_SECONDS = pathlib.Path('/etc/ow-ci/token-max-seconds')
 
 
 def file_hash(path):
@@ -66,7 +69,8 @@ def verify_botfilter_candidate(release, version, paths):
     module = release / 'bin/module.so'
     if not module.is_file():
         raise ValueError('missing Botfilter module')
-    dependencies = subprocess.run(['ldd', str(module)], text=True, capture_output=True, check=True)
+    dependencies = subprocess.run(['/usr/sbin/runuser', '-u', 'nobody', '--', '/usr/bin/ldd', str(module)],
+                                  text=True, capture_output=True, check=True)
     if 'not found' in dependencies.stdout:
         raise RuntimeError('Botfilter module has missing runtime libraries')
     settings = pathlib.Path('/etc/botfilter/botfilter-enforce.toml').read_text()
@@ -161,7 +165,47 @@ def read_command():
     return role, action, service, runid, commit
 
 
-def stage(role, service, runid, commit):
+def read_exact(size):
+    data = sys.stdin.buffer.read(size)
+    if len(data) != size:
+        raise ValueError('incomplete signed authorization')
+    return data
+
+
+def verify_authorization(role, action, service, runid, commit):
+    auth_size, sig_size = struct.unpack('!II', read_exact(8))
+    if not (1 <= auth_size <= 4096 and 1 <= sig_size <= 8192):
+        raise ValueError('invalid signed authorization size')
+    auth, signature = read_exact(auth_size), read_exact(sig_size)
+    with tempfile.TemporaryDirectory(prefix='ow-ci-auth-', dir='/run') as temp:
+        auth_path, sig_path = pathlib.Path(temp) / 'auth', pathlib.Path(temp) / 'signature'
+        auth_path.write_bytes(auth)
+        sig_path.write_bytes(signature)
+        run('/usr/bin/openssl', 'dgst', '-sha256', '-verify', str(SIGNING_KEYS / f'{service}.pub'),
+            '-signature', str(sig_path), str(auth_path), stdout=subprocess.DEVNULL)
+    payload = json.loads(auth)
+    expected = {'version', 'role', 'component', 'runid', 'commit', 'action', 'issued', 'expires', 'sha256'}
+    if not isinstance(payload, dict) or set(payload) != expected:
+        raise ValueError('invalid signed authorization fields')
+    if any(payload[key] != value for key, value in {'version': 1, 'role': role, 'component': service,
+           'runid': runid, 'commit': commit, 'action': action}.items()):
+        raise ValueError('signed authorization does not match the request')
+    issued, expires = payload['issued'], payload['expires']
+    maximum = int(TOKEN_MAX_SECONDS.read_text().strip())
+    if (type(issued) is not int or type(expires) is not int or maximum <= 0
+            or issued > int(time.time()) + 30 or expires < int(time.time())
+            or expires <= issued or expires - issued > maximum):
+        raise ValueError('signed authorization has expired or has an invalid lifetime')
+    digest = payload['sha256']
+    if action == 'stage':
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('invalid signed artifact digest')
+    elif digest is not None:
+        raise ValueError('unexpected artifact digest')
+    return digest
+
+
+def stage(role, service, runid, commit, expected_digest):
     directory = ROOT / 'releases' / service / runid
     if directory.exists():
         raise ValueError('release identifier already exists')
@@ -169,6 +213,7 @@ def stage(role, service, runid, commit):
     archive = directory / 'incoming.tgz'
     try:
         total = 0
+        digest = hashlib.sha256()
         with archive.open('wb') as output:
             while True:
                 block = sys.stdin.buffer.read(1024 * 1024)
@@ -177,7 +222,10 @@ def stage(role, service, runid, commit):
                 total += len(block)
                 if total > 2 * 1024**3:
                     raise ValueError('artifact exceeds transfer limit')
+                digest.update(block)
                 output.write(block)
+        if digest.hexdigest() != expected_digest:
+            raise ValueError('artifact digest does not match the signed authorization')
         with tarfile.open(archive, 'r:gz') as package:
             entries = package.getmembers()
             if len(entries) > 100000 or sum(x.size for x in entries) > 4 * 1024**3:
@@ -211,11 +259,13 @@ def stage(role, service, runid, commit):
                 if not binary.is_file():
                     raise ValueError(f'missing {name}')
                 binary.chmod(0o755)
-                result = subprocess.run(['ldd', str(binary)], text=True,
+                result = subprocess.run(['/usr/sbin/runuser', '-u', 'nobody', '--', '/usr/bin/ldd', str(binary)], text=True,
                                         capture_output=True, check=True)
                 if 'not found' in result.stdout:
                     raise RuntimeError(f'{name} has missing runtime libraries')
         else:
+            import pwd
+
             if role == 'base':
                 interpreter = '/opt/ow-python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12'
                 installer = '/opt/ow-ci/bootstrap/bin/python'
@@ -225,14 +275,18 @@ def stage(role, service, runid, commit):
                 interpreter = '/usr/bin/python3.14'
                 installer = '/opt/ow-ci/bootstrap/bin/python'
             venv = directory / 'venv'
-            run(interpreter, '-m', 'venv', '--without-pip', str(venv))
-            run(installer, '-m', 'pip', '--python', str(venv), 'install',
-                '--no-index', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),
+            stage_user = pwd.getpwnam('nobody')
+            os.chown(directory, stage_user.pw_uid, stage_user.pw_gid)
+            run('/usr/sbin/runuser', '-u', 'nobody', '--', interpreter, '-m', 'venv', '--without-pip', str(venv))
+            run('/usr/sbin/runuser', '-u', 'nobody', '--', installer, '-m', 'pip', '--python', str(venv), 'install',
+                '--no-index', '--no-cache-dir', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),
                 '-r', str(directory / 'requirements.lock'))
             imports = {'manager': 'import aiohttp, aiomysql, granian, pydantic_core',
                        'access': 'import granian, httpx, pydantic_core',
                        'website': 'import MySQLdb, aiohttp, flask'}
-            run(str(venv / 'bin/python'), '-c', imports[service])
+            run('/usr/sbin/runuser', '-u', 'nobody', '--', str(venv / 'bin/python'), '-c', imports[service])
+            run('/usr/bin/chown', '-R', 'root:root', str(venv))
+            os.chown(directory, 0, 0)
             shutil.rmtree(directory / 'wheels')
         (directory / 'STAGED').write_text(commit + '\n')
         print(f'staged {service} {commit} ({role})', flush=True)
@@ -491,11 +545,14 @@ def activate(role, service, runid, commit, migration_reviewed=False):
 
 
 def main():
+    os.umask(0o022)
     role, action, service, runid, commit = read_command()
     if action == 'probe':
         print(f'Open Workshop deployment receiver ready ({role}/{service})')
-    elif action == 'stage':
-        stage(role, service, runid, commit)
+        return
+    digest = verify_authorization(role, action, service, runid, commit)
+    if action == 'stage':
+        stage(role, service, runid, commit, digest)
     elif action == 'discard':
         release = ROOT / 'releases' / service / runid
         if (STATE / f'{service}-{runid}.json').exists():

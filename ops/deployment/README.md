@@ -16,9 +16,14 @@ and deployments whose source `main` moved after the build. Environments named
 `production-<server>-<service>` must remain restricted to `main`; their SSH
 secrets must never be made repository-wide. Each environment has its own key,
 and the server binds that key to one service. Build jobs have no server keys.
+Signing jobs use separate `production-sign-<service>` environments, with only
+that service's signing key and no SSH credentials. Servers verify the signature,
+service, host, operation, run, revision, expiry and artifact hash before doing
+anything. A staging-only run never receives an activation authorization.
 
-Python wheels and Rust binaries are built by GitHub. On a server, pip installs
-only the supplied wheels offline; no source compilation occurs. The Manager,
+Python wheels and Rust binaries are built by GitHub. On a server, an
+unprivileged account installs only the supplied wheels offline and checks their
+imports; no source compilation occurs. The Manager,
 Website and Base Access checkouts remain in `/var/www`; Storage uses release
 directories under `/opt/ow-ci`. The base venv changes via a symlink. Existing
 configuration, secrets and untracked files are not included in the artifact.

@@ -1,7 +1,10 @@
 import importlib.util
+import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import tarfile
 import time
 from pathlib import Path
@@ -55,7 +58,7 @@ def test_storage_artifact_is_staged_without_running_a_service(tmp_path, monkeypa
                         'bin/loader': 'loader', 'bin/distributor': 'distributor'})
     with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': io.BytesIO(package)})()), \
          patch.object(receiver.subprocess, 'run', return_value=type('Result', (), {'stdout': ''})()):
-        receiver.stage('storage', 'storage', '123-1', commit)
+        receiver.stage('storage', 'storage', '123-1', commit, hashlib.sha256(package).hexdigest())
     assert (tmp_path / 'releases/storage/123-1/STAGED').read_text().strip() == commit
 
 
@@ -64,8 +67,94 @@ def test_archive_cannot_escape_staging_directory(tmp_path, monkeypatch):
     package = artifact({'../outside': 'bad'})
     with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': io.BytesIO(package)})()):
         with pytest.raises(ValueError, match='unsafe artifact'):
-            receiver.stage('storage', 'storage', '123-1', 'a' * 40)
+            receiver.stage('storage', 'storage', '123-1', 'a' * 40, hashlib.sha256(package).hexdigest())
     assert not (tmp_path / 'outside').exists()
+
+
+def test_staging_rejects_artifact_that_does_not_match_signed_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    package = artifact({'manifest.json': '{}'})
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': io.BytesIO(package)})()):
+        with pytest.raises(ValueError, match='artifact digest'):
+            receiver.stage('storage', 'storage', '123-1', 'a' * 40, 'b' * 64)
+    assert not (tmp_path / 'releases' / 'storage' / '123-1').exists()
+
+
+def test_signed_authorization_is_bound_to_service_action_and_lifetime(tmp_path, monkeypatch):
+    import struct
+    import tempfile
+
+    maximum = tmp_path / 'max-seconds'
+    maximum.write_text('120')
+    monkeypatch.setattr(receiver, 'TOKEN_MAX_SECONDS', maximum)
+    monkeypatch.setattr(receiver, 'run', lambda *args, **kwargs: None)
+    original_tempdir = tempfile.TemporaryDirectory
+    monkeypatch.setattr(receiver.tempfile, 'TemporaryDirectory',
+                        lambda **kwargs: original_tempdir(dir=tmp_path))
+    payload = {'version': 1, 'role': 'base', 'component': 'manager', 'runid': '123-1',
+               'commit': 'a' * 40, 'action': 'stage', 'issued': 1000, 'expires': 1100,
+               'sha256': 'b' * 64}
+    monkeypatch.setattr(receiver.time, 'time', lambda: 1050)
+
+    def packet():
+        auth, sig = json.dumps(payload).encode(), b'signature'
+        return io.BytesIO(struct.pack('!II', len(auth), len(sig)) + auth + sig)
+
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet()})()):
+        assert receiver.verify_authorization('base', 'stage', 'manager', '123-1', 'a' * 40) == 'b' * 64
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet()})()):
+        with pytest.raises(ValueError, match='does not match'):
+            receiver.verify_authorization('base', 'stage', 'website', '123-1', 'a' * 40)
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet()})()):
+        with pytest.raises(ValueError, match='does not match'):
+            receiver.verify_authorization('base', 'activate', 'manager', '123-1', 'a' * 40)
+    monkeypatch.setattr(receiver.time, 'time', lambda: 1101)
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet()})()):
+        with pytest.raises(ValueError, match='expired'):
+            receiver.verify_authorization('base', 'stage', 'manager', '123-1', 'a' * 40)
+
+
+@pytest.mark.skipif(not shutil.which('openssl'), reason='requires OpenSSL')
+def test_real_signature_verification_and_stage_mode_scope(tmp_path, monkeypatch):
+    import struct
+    import tempfile
+
+    signer_path = Path(__file__).parents[1] / 'ops' / 'deployment' / 'sign-release.py'
+    spec = importlib.util.spec_from_file_location('ow_ci_sign', signer_path)
+    signer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(signer)
+    monkeypatch.chdir(tmp_path)
+    private = tmp_path / 'private.pem'
+    public = tmp_path / 'manager.pub'
+    subprocess.run(['openssl', 'genpkey', '-quiet', '-algorithm', 'RSA', '-pkeyopt',
+                    'rsa_keygen_bits:2048', '-out', str(private)], check=True)
+    subprocess.run(['openssl', 'pkey', '-in', str(private), '-pubout', '-out', str(public)], check=True)
+    commit = 'a' * 40
+    Path('release-base.tgz').write_bytes(artifact({'manifest.json': json.dumps({
+        'component': 'manager', 'role': 'base', 'commit': commit})}))
+    for key, value in {'COMPONENT': 'manager', 'COMMIT': commit, 'RUN_ID': '123',
+                       'RUN_ATTEMPT': '1', 'MODE': 'stage', 'MIGRATIONS_PREPARED': 'false',
+                       'TOKEN_LIFETIME_SECONDS': '120', 'SIGNING_KEY_PATH': str(private)}.items():
+        monkeypatch.setenv(key, value)
+    signer.main()
+    assert not Path('auth-base/activate.json').exists()
+    auth = Path('auth-base/stage.json').read_bytes()
+    sig = Path('auth-base/stage.sig').read_bytes()
+    maximum = tmp_path / 'max-seconds'
+    maximum.write_text('120')
+    monkeypatch.setattr(receiver, 'TOKEN_MAX_SECONDS', maximum)
+    monkeypatch.setattr(receiver, 'SIGNING_KEYS', tmp_path)
+    original_tempdir = tempfile.TemporaryDirectory
+    monkeypatch.setattr(receiver.tempfile, 'TemporaryDirectory', lambda **kwargs: original_tempdir(dir=tmp_path))
+
+    def packet(payload):
+        return io.BytesIO(struct.pack('!II', len(payload), len(sig)) + payload + sig)
+
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet(auth)})()):
+        assert receiver.verify_authorization('base', 'stage', 'manager', '123-1', commit) == signer.sha256(Path('release-base.tgz'))
+    with patch.object(receiver.sys, 'stdin', type('Input', (), {'buffer': packet(auth + b' ')})()):
+        with pytest.raises(subprocess.CalledProcessError):
+            receiver.verify_authorization('base', 'stage', 'manager', '123-1', commit)
 
 
 def test_cleanup_preserves_current_and_rollback_releases(tmp_path, monkeypatch):

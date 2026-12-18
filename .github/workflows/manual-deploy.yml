@@ -243,9 +243,60 @@ jobs:
           retention-days: 2
           if-no-files-found: error
 
-  stage_storage:
+  sign:
     needs: [authorize, build]
-    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
+    if: always() && (inputs.mode == 'stage' || inputs.mode == 'deploy') && needs.authorize.result == 'success' && needs.build.result == 'success'
+    runs-on: ubuntu-22.04
+    environment: ${{ format('production-sign-{0}', inputs.component) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ow-release-${{ inputs.component }}
+      - name: Sign only this tested release
+        env:
+          COMPONENT: ${{ inputs.component }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          MODE: ${{ inputs.mode }}
+          MIGRATIONS_PREPARED: ${{ inputs.migrations_prepared }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TOKEN_LIFETIME_SECONDS: 7200
+          OW_SIGNING_KEY: ${{ secrets.OW_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          repo="open-workshop-$COMPONENT"; if [ "$COMPONENT" = botfilter ]; then repo=botfilter; fi
+          test "$(git ls-remote "https://github.com/Open-Workshop/$repo.git" refs/heads/main | cut -f1)" = "$COMMIT"
+          test "$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          umask 077
+          export SIGNING_KEY_PATH="$RUNNER_TEMP/ow-release-signing-key"
+          trap 'rm -f -- "$SIGNING_KEY_PATH"' EXIT
+          printf '%s\n' "$OW_SIGNING_KEY" > "$SIGNING_KEY_PATH"
+          python3 control/ops/deployment/sign-release.py
+      - name: Save Base authorizations
+        if: inputs.component != 'storage'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ow-auth-${{ inputs.component }}-base
+          path: auth-base/
+          retention-days: 1
+          if-no-files-found: error
+      - name: Save Storage authorizations
+        if: contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ow-auth-${{ inputs.component }}-storage
+          path: auth-storage/
+          retention-days: 1
+          if-no-files-found: error
+
+  stage_storage:
+    needs: [authorize, build, sign]
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.sign.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && contains(fromJSON('["access", "storage", "botfilter"]'), inputs.component)
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     environment: ${{ format('production-storage-{0}', inputs.component) }}
@@ -258,6 +309,11 @@ jobs:
         if: inputs.mode != 'probe'
         with:
           name: ow-release-${{ inputs.component }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-storage
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
@@ -273,8 +329,8 @@ jobs:
           OW_HOSTKEY: ${{ secrets.OW_HOSTKEY }}
 
   stage_base:
-    needs: [authorize, build, stage_storage]
-    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.build.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && inputs.component != 'storage' && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
+    needs: [authorize, build, sign, stage_storage]
+    if: always() && inputs.mode != 'check' && needs.authorize.result == 'success' && (needs.sign.result == 'success' || (inputs.mode == 'probe' && needs.build.result == 'skipped')) && inputs.component != 'storage' && (inputs.component == 'manager' || inputs.component == 'website' || needs.stage_storage.result == 'success')
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     environment: ${{ format('production-base-{0}', inputs.component) }}
@@ -287,6 +343,11 @@ jobs:
         if: inputs.mode != 'probe'
         with:
           name: ow-release-${{ inputs.component }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-base
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
@@ -312,6 +373,11 @@ jobs:
         with:
           persist-credentials: false
           path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-storage
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
@@ -337,6 +403,11 @@ jobs:
         with:
           persist-credentials: false
           path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-base
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
@@ -362,6 +433,11 @@ jobs:
         with:
           persist-credentials: false
           path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-storage
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
@@ -387,6 +463,11 @@ jobs:
         with:
           persist-credentials: false
           path: control
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: inputs.mode != 'probe'
+        with:
+          name: ow-auth-${{ inputs.component }}-base
+          path: auth
       - uses: ./control/ops/deployment/host-action
         with:
           component: ${{ inputs.component }}
