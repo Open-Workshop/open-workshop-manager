@@ -30,6 +30,12 @@ ALLOWED = {'base': {'manager', 'website', 'access', 'botfilter'},
            'storage': {'access', 'storage', 'botfilter'}}
 BOTFILTER_TARGETS = pathlib.Path('/etc/ow-ci/botfilter-assets.json')
 BOTFILTER_MANAGED = STATE / 'botfilter-managed.json'
+BOTFILTER_CONFIG = pathlib.Path('/etc/botfilter/botfilter-enforce.toml')
+BOTFILTER_BROWSER_ASSETS = {
+    'browser_check_template': 'browser-check.html',
+    'browser_check_script': 'browser-check.js',
+    'browser_check_obfuscator': 'obfuscate.cjs',
+}
 SIGNING_KEYS = pathlib.Path('/etc/ow-ci/signing')
 TOKEN_MAX_SECONDS = pathlib.Path('/etc/ow-ci/token-max-seconds')
 
@@ -55,11 +61,29 @@ def botfilter_targets():
         raise ValueError('Botfilter target paths must be distinct')
     if any(not path.is_file() or path.is_symlink() for path in paths.values()):
         raise ValueError('Botfilter target must be an existing regular file')
+    for name in BOTFILTER_BROWSER_ASSETS.values():
+        path = BOTFILTER_CONFIG.parent / name
+        if path in paths.values() or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('invalid Botfilter browser check target')
+        paths[name] = path
     return paths
 
 
 def botfilter_fingerprints(paths):
-    return {name: file_hash(path) for name, path in paths.items()}
+    return {name: file_hash(path) for name, path in paths.items() if path.exists()}
+
+
+def botfilter_candidate_settings(settings):
+    # Keep host-specific settings, including secrets and service exceptions.
+    additions = {**BOTFILTER_BROWSER_ASSETS, 'browser_check_node': '/usr/bin/node'}
+    for key, value in additions.items():
+        match = re.search(rf'^\s*{key}\s*=\s*"([^"]+)"\s*$', settings, re.MULTILINE)
+        if match:
+            if match.group(1) != value:
+                raise RuntimeError(f'Botfilter {key} no longer matches managed target')
+        else:
+            settings = f'{key} = "{value}"\n' + settings
+    return settings
 
 
 def verify_botfilter_candidate(release, version, paths):
@@ -73,12 +97,15 @@ def verify_botfilter_candidate(release, version, paths):
                                   text=True, capture_output=True, check=True)
     if 'not found' in dependencies.stdout:
         raise RuntimeError('Botfilter module has missing runtime libraries')
-    settings = pathlib.Path('/etc/botfilter/botfilter-enforce.toml').read_text()
+    settings = botfilter_candidate_settings(BOTFILTER_CONFIG.read_text())
     for key, name in (('challenge_template', 'challenge.html'), ('browser_script', 'challenge.js'),
                       ('denied_template', 'denied.html'), ('policy_file', 'policy.lua')):
         match = re.search(rf'^\s*{key}\s*=\s*"([^"]+)"\s*$', settings, re.MULTILINE)
         if not match or (pathlib.Path('/etc/botfilter') / match.group(1)).resolve() != paths[name]:
             raise RuntimeError(f'Botfilter {key} no longer matches managed target')
+        if not (release / 'files' / name).is_file():
+            raise ValueError(f'missing Botfilter asset {name}')
+    for name in BOTFILTER_BROWSER_ASSETS.values():
         if not (release / 'files' / name).is_file():
             raise ValueError(f'missing Botfilter asset {name}')
     config = pathlib.Path('/etc/nginx/nginx.conf').read_text()
@@ -111,7 +138,7 @@ def verify_botfilter_candidate(release, version, paths):
 
 
 def atomic_copy(source, destination):
-    original = destination.stat()
+    original = destination.stat() if destination.exists() else None
     fd, filename = tempfile.mkstemp(prefix='.ow-ci-', dir=destination.parent)
     temporary = pathlib.Path(filename)
     try:
@@ -119,8 +146,9 @@ def atomic_copy(source, destination):
             shutil.copyfileobj(input_file, output)
             output.flush()
             os.fsync(output.fileno())
-        os.chmod(temporary, stat.S_IMODE(original.st_mode))
-        os.chown(temporary, original.st_uid, original.st_gid)
+        os.chmod(temporary, stat.S_IMODE(original.st_mode) if original else 0o644)
+        if original:
+            os.chown(temporary, original.st_uid, original.st_gid)
         os.replace(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
@@ -253,6 +281,7 @@ def stage(role, service, runid, commit, expected_digest):
                 raise RuntimeError('Botfilter production files changed outside CI')
             verify_botfilter_candidate(directory, version, paths)
             (directory / 'baseline.json').write_text(json.dumps(baseline))
+            (directory / 'config-baseline').write_text(file_hash(BOTFILTER_CONFIG))
         elif service == 'storage':
             for name in ('loader', 'distributor'):
                 binary = directory / 'bin' / name
@@ -356,14 +385,25 @@ def activate_botfilter(role, runid, commit, release):
     backup = release / 'previous'
     backup.mkdir(mode=0o700)
     for name, target in paths.items():
-        shutil.copy2(target, backup / name)
+        if name in baseline:
+            shutil.copy2(target, backup / name)
     new = {name: file_hash(release / ('bin/module.so' if name == 'module' else f'files/{name}'))
            for name in paths}
     values = {'role': role, 'commit': commit, 'old_hashes': baseline, 'new_hashes': new}
+    if (release / 'config-baseline').exists():
+        old_config_hash = (release / 'config-baseline').read_text()
+        if file_hash(BOTFILTER_CONFIG) != old_config_hash:
+            raise RuntimeError('Botfilter configuration changed after staging')
+        shutil.copy2(BOTFILTER_CONFIG, backup / 'config.toml')
+        candidate = backup / 'candidate.toml'
+        candidate.write_text(botfilter_candidate_settings(BOTFILTER_CONFIG.read_text()))
+        values.update(old_config_hash=old_config_hash, new_config_hash=file_hash(candidate))
     save_state('botfilter', runid, values)
     try:
         for name, target in paths.items():
             atomic_copy(release / ('bin/module.so' if name == 'module' else f'files/{name}'), target)
+        if 'new_config_hash' in values:
+            atomic_copy(candidate, BOTFILTER_CONFIG)
         restart_nginx()
         write_botfilter_fingerprints(new)
     except BaseException:
@@ -376,14 +416,25 @@ def rollback_botfilter(runid, values):
     release = ROOT / 'releases' / 'botfilter' / runid
     paths = botfilter_targets()
     for name, target in paths.items():
-        if file_hash(target) not in {values['old_hashes'][name], values['new_hashes'][name]}:
+        current = file_hash(target) if target.exists() else None
+        if current not in {values['old_hashes'].get(name), values['new_hashes'].get(name)}:
             raise RuntimeError(f'Botfilter {name} changed after deployment; refusing rollback')
-    for name, target in paths.items():
+    for name, old_hash in values['old_hashes'].items():
         backup = release / 'previous' / name
-        if file_hash(backup) != values['old_hashes'][name]:
+        if file_hash(backup) != old_hash:
             raise RuntimeError(f'Botfilter {name} backup is damaged')
+    if 'old_config_hash' in values:
+        if file_hash(BOTFILTER_CONFIG) not in {values['old_config_hash'], values['new_config_hash']}:
+            raise RuntimeError('Botfilter configuration changed after deployment; refusing rollback')
+        if file_hash(release / 'previous/config.toml') != values['old_config_hash']:
+            raise RuntimeError('Botfilter configuration backup is damaged')
     for name, target in paths.items():
-        atomic_copy(release / 'previous' / name, target)
+        if name in values['old_hashes']:
+            atomic_copy(release / 'previous' / name, target)
+        elif name in values['new_hashes']:
+            target.unlink(missing_ok=True)
+    if 'old_config_hash' in values:
+        atomic_copy(release / 'previous/config.toml', BOTFILTER_CONFIG)
     restart_nginx()
     write_botfilter_fingerprints(values['old_hashes'])
 

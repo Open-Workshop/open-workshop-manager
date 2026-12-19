@@ -313,6 +313,39 @@ def test_botfilter_activation_and_rollback_preserve_managed_assets(tmp_path, mon
     assert len(restarts) == 2
 
 
+def test_botfilter_browser_assets_and_config_are_added_and_rolled_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(receiver, 'ROOT', tmp_path)
+    monkeypatch.setattr(receiver, 'STATE', tmp_path / 'state')
+    managed = tmp_path / 'state' / 'managed.json'
+    monkeypatch.setattr(receiver, 'BOTFILTER_MANAGED', managed)
+    config = tmp_path / 'botfilter.toml'
+    monkeypatch.setattr(receiver, 'BOTFILTER_CONFIG', config)
+    original_config = 'node_mode = "issuer"\n[crawlers]\n'
+    config.write_text(original_config)
+    release = tmp_path / 'releases' / 'botfilter' / '123-1'
+    (release / 'files').mkdir(parents=True)
+    targets = {name: tmp_path / name for name in receiver.BOTFILTER_BROWSER_ASSETS.values()}
+    for name in targets:
+        (release / 'files' / name).write_text('new-' + name)
+    managed.parent.mkdir()
+    managed.write_text('{}')
+    (release / 'baseline.json').write_text('{}')
+    (release / 'config-baseline').write_text(receiver.file_hash(config))
+    monkeypatch.setattr(receiver, 'botfilter_targets', lambda: targets)
+    monkeypatch.setattr(receiver, 'atomic_copy', lambda source, target: target.write_bytes(source.read_bytes()))
+    monkeypatch.setattr(receiver, 'restart_nginx', lambda: None)
+    commit = 'a' * 64
+    receiver.activate_botfilter('base', '123-1', commit, release)
+    assert config.read_text().endswith(original_config)
+    assert 'browser_check_script = "browser-check.js"' in config.read_text()
+    assert receiver.botfilter_candidate_settings(config.read_text()) == config.read_text()
+    assert all(path.exists() for path in targets.values())
+    receiver.rollback('base', 'botfilter', '123-1', commit)
+    assert config.read_text() == original_config
+    assert not any(path.exists() for path in targets.values())
+    assert json.loads(managed.read_text()) == {}
+
+
 def test_botfilter_restart_loads_new_module_after_config_check(monkeypatch):
     commands = []
     monkeypatch.setattr(receiver, 'run', lambda *args: commands.append(args))

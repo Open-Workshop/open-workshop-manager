@@ -194,6 +194,8 @@ jobs:
           python tests/nginx_cross_server.py
           python tests/nginx_trusted_device.py
           python tests/nginx_funnel.py
+          web/node_modules/.bin/esbuild web/obfuscate.mjs --bundle --platform=node --format=cjs --legal-comments=inline --outfile=web/obfuscate.cjs
+          node web/obfuscate.cjs < web/browser-check.js > /dev/null
       - name: Package immutable releases
         env:
           COMPONENT: ${{ inputs.component }}
@@ -213,6 +215,9 @@ jobs:
               cp source/templates/denied.html "$dir/files/denied.html"
               cp source/assets/challenge.js "$dir/files/challenge.js"
               cp source/examples/policy.lua "$dir/files/policy.lua"
+              cp source/templates/browser-check.html "$dir/files/browser-check.html"
+              cp source/web/browser-check.js "$dir/files/browser-check.js"
+              cp source/web/obfuscate.cjs "$dir/files/obfuscate.cjs"
               tar -C "$dir" -czf "release-$role.tgz" manifest.json bin files
             elif [ "$COMPONENT" = storage ]; then
               mkdir -p "$dir/bin"

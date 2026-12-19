@@ -46,6 +46,9 @@ Botfilter is built against the Nginx version and source checksum in
 `nginx-source.env`. Each host refuses a different installed Nginx version and
 tests the candidate module and managed assets with `nginx -t` before activation.
 The production TOML, GeoIP databases and signing keys stay on the servers.
+The receiver adds the browser-check file settings to the existing TOML on
+activation. The JavaScript source and bundled obfuscator are shipped as separate
+files. Issuer hosts require Node at `/usr/bin/node`; validator hosts do not run it.
 Managed policy, templates and script are updated from the Botfilter repository;
 if one of those files has been changed directly on a server, staging stops so
 the change is not overwritten. Activation tests Nginx again, restarts it to
