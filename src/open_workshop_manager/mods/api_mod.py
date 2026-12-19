@@ -211,7 +211,9 @@ def _raise_unsupported_sort(request: Request, field: str) -> None:
             "field": field,
             "allowed": [
                 "name",
-                "size",
+                "size_direct",
+                "size_torrent",
+                "size_unpacked",
                 "created_at",
                 "file_updated_at",
                 "updated_at",
@@ -440,7 +442,8 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
         "downloads": int(getattr(row, "downloads", 0) or 0),
         "rating": int(getattr(row, "rating", 0) or 0),
         "votes_count": int(getattr(row, "votes_count", 0) or 0),
-        "size": int(getattr(row, "size", 0) or 0),
+        "size_direct": getattr(row, "size_direct", None),
+        "size_torrent": getattr(row, "size_torrent", None),
         "size_unpacked": (
             int(getattr(row, "size_unpacked", 0))
             if getattr(row, "size_unpacked", None) is not None
@@ -811,8 +814,10 @@ async def list_mods(
             "and the mod remains catalog-visible."
         ),
     ),
-    size_min: int | None = Query(default=None, ge=0, description="Minimum archive size in bytes."),
-    size_max: int | None = Query(default=None, ge=0, description="Maximum archive size in bytes."),
+    size_direct_min: int | None = Query(default=None, ge=0, description="Minimum direct download size in bytes."),
+    size_direct_max: int | None = Query(default=None, ge=0, description="Maximum direct download size in bytes."),
+    size_torrent_min: int | None = Query(default=None, ge=0, description="Minimum unique compressed chunk bytes."),
+    size_torrent_max: int | None = Query(default=None, ge=0, description="Maximum unique compressed chunk bytes."),
     size_unpacked_min: int | None = Query(default=None, ge=0, description="Minimum unpacked size in bytes."),
     size_unpacked_max: int | None = Query(default=None, ge=0, description="Maximum unpacked size in bytes."),
     name: str | None = Query(default=None, max_length=LIMITS.mod.name_max, description="Case-insensitive substring filter for the mod name."),
@@ -831,9 +836,15 @@ async def list_mods(
 ):
     include_set = _normalize_include(request, include)
     source_ids = [item for item in (stringify_source_id(value) for value in source_ids) if item is not None]
-    if size_min is not None and size_max is not None and size_min > size_max:
+    if size_direct_min is not None and size_direct_max is not None and size_direct_min > size_direct_max:
         raise standarts.BadRequestError(
             detail="Minimum size cannot exceed maximum size.",
+            instance=str(request.url),
+            code="INVALID_SIZE_RANGE",
+        )
+    if size_torrent_min is not None and size_torrent_max is not None and size_torrent_min > size_torrent_max:
+        raise standarts.BadRequestError(
+            detail="Minimum torrent size cannot exceed maximum torrent size.",
             instance=str(request.url),
             code="INVALID_SIZE_RANGE",
         )
@@ -897,10 +908,14 @@ async def list_mods(
             )
         if name:
             stmt = stmt.where(catalog.Mod.name.ilike(f"%{name}%"))
-        if size_min is not None:
-            stmt = stmt.where(catalog.Mod.size >= size_min)
-        if size_max is not None:
-            stmt = stmt.where(catalog.Mod.size <= size_max)
+        if size_direct_min is not None:
+            stmt = stmt.where(catalog.Mod.size_direct >= size_direct_min)
+        if size_direct_max is not None:
+            stmt = stmt.where(catalog.Mod.size_direct <= size_direct_max)
+        if size_torrent_min is not None:
+            stmt = stmt.where(catalog.Mod.size_torrent >= size_torrent_min)
+        if size_torrent_max is not None:
+            stmt = stmt.where(catalog.Mod.size_torrent <= size_torrent_max)
         if size_unpacked_min is not None:
             stmt = stmt.where(catalog.Mod.size_unpacked >= size_unpacked_min)
         if size_unpacked_max is not None:
@@ -997,7 +1012,7 @@ async def list_mods(
             catalog.Mod.id, catalog.Mod.name, catalog.Mod.source, catalog.Mod.source_id,
             catalog.Mod.git_url, catalog.Mod.game, catalog.Mod.public, catalog.Mod.adult,
             catalog.Mod.condition, catalog.Mod.downloads, catalog.Mod.rating,
-            catalog.Mod.size, catalog.Mod.size_unpacked,
+            catalog.Mod.size_direct, catalog.Mod.size_torrent, catalog.Mod.size_unpacked,
         ]
         if "short_description" in include_set:
             columns.append(catalog.Mod.short_description)
@@ -1018,7 +1033,7 @@ async def list_mods(
             ))
             and all(
                 value is None
-                for value in (size_min, size_max, size_unpacked_min, size_unpacked_max)
+                for value in (size_direct_min, size_direct_max, size_torrent_min, size_torrent_max, size_unpacked_min, size_unpacked_max)
             )
         )
         if indexed_name_search:
@@ -1143,7 +1158,8 @@ async def get_mod_feed(
             if not candidate_ids:
                 return {
                     "count": 0,
-                    "size": {"min": None, "max": None},
+                    "size_direct": {"min": None, "max": None},
+                    "size_torrent": {"min": None, "max": None},
                     "size_unpacked": {"min": None, "max": None},
                     "tag_groups": tag_groups,
                 }
@@ -1158,7 +1174,8 @@ async def get_mod_feed(
             if not allowed_ids:
                 return {
                     "count": 0,
-                    "size": {"min": None, "max": None},
+                    "size_direct": {"min": None, "max": None},
+                    "size_torrent": {"min": None, "max": None},
                     "size_unpacked": {"min": None, "max": None},
                     "tag_groups": tag_groups,
                 }
@@ -1170,20 +1187,26 @@ async def get_mod_feed(
         # Aggregate all bounds in one database scan, without selecting whole mod rows.
         bounds_stmt = stmt.with_only_columns(
             func.count(),
-            func.min(catalog.Mod.size),
-            func.max(catalog.Mod.size),
+            func.min(catalog.Mod.size_direct),
+            func.max(catalog.Mod.size_direct),
+            func.min(catalog.Mod.size_torrent),
+            func.max(catalog.Mod.size_torrent),
             func.min(catalog.Mod.size_unpacked),
             func.max(catalog.Mod.size_unpacked),
         ).order_by(None)
-        mods_count, size_min, size_max, size_unpacked_min, size_unpacked_max = (
+        mods_count, size_direct_min, size_direct_max, size_torrent_min, size_torrent_max, size_unpacked_min, size_unpacked_max = (
             await session.execute(bounds_stmt)
         ).one()
 
     return {
         "count": mods_count,
-        "size": {
-            "min": int(size_min) if size_min is not None else None,
-            "max": int(size_max) if size_max is not None else None,
+        "size_direct": {
+            "min": int(size_direct_min) if size_direct_min is not None else None,
+            "max": int(size_direct_max) if size_direct_max is not None else None,
+        },
+        "size_torrent": {
+            "min": int(size_torrent_min) if size_torrent_min is not None else None,
+            "max": int(size_torrent_max) if size_torrent_max is not None else None,
         },
         "size_unpacked": {
             "min": int(size_unpacked_min) if size_unpacked_min is not None else None,
@@ -1393,7 +1416,8 @@ async def create_mod(
             name=payload.name,
             short_description=payload.short_description,
             description=payload.description,
-            size=0,
+            size_direct=None,
+            size_torrent=None,
             size_unpacked=None,
             condition=1,
             public=payload.public,

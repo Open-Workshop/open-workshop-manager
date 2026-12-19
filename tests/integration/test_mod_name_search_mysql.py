@@ -40,7 +40,7 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
             names = ["Mod Alpha", "another mod", "Мод", "mod_foo", "mod%bar", "Café", "nothing"]
             for index, name in enumerate(names, 1):
                 session.add(catalog.Mod(id=index, name=name, short_description=f"description {index}",
-                                        size=1, rating=0, condition=0, public=0, source="local",
+                                        size_direct=1, size_torrent=1, rating=0, condition=0, public=0, source="local",
                                         downloads=index // 2, game=1 if index <= 4 else 2,
                                         adult=index % 2 == 0))
 

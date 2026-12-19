@@ -392,13 +392,17 @@ async def _handle_archive_completion(
         # queued move failed. Retry with the same stable request ID.
         return _retry_callback()
 
-    final_size_value = _coerce_optional_int(
-        move_payload.get("final_bytes") if isinstance(move_payload, dict) else None
+    direct_size = _coerce_optional_int(
+        move_payload.get("direct_bytes") if isinstance(move_payload, dict) else None
+    )
+    torrent_size = _coerce_optional_int(
+        move_payload.get("torrent_bytes") if isinstance(move_payload, dict) else None
     )
     unpacked_size_value = _coerce_optional_int(
         move_payload.get("unpacked_bytes") if isinstance(move_payload, dict) else None
     )
-    if final_size_value is None or final_size_value == 0 or unpacked_size_value is None:
+    if (direct_size is None or direct_size == 0 or torrent_size is None
+            or torrent_size > direct_size or unpacked_size_value is None):
         logger.warning("archive move returned invalid sizes job_id=%s", job_id)
         return _retry_callback()
 
@@ -428,7 +432,8 @@ async def _handle_archive_completion(
 
         if update_only:
             update_values: dict[str, object] = {
-                "size": final_size_value,
+                "size_direct": direct_size,
+                "size_torrent": torrent_size,
                 "date_update_file": datetime.datetime.now(),
             }
             if unpacked_size_value is not None:
@@ -507,7 +512,8 @@ async def _handle_archive_completion(
 
         update_values = {
             "condition": 0,
-            "size": final_size_value,
+            "size_direct": direct_size,
+            "size_torrent": torrent_size,
         }
         if unpacked_size_value is not None:
             update_values["size_unpacked"] = unpacked_size_value

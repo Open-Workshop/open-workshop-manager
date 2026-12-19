@@ -42,7 +42,7 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
             await session.flush()
             session.add(catalog.Tag(id=1, name="tag", game_id=1))
             for mod_id in (1, 2):
-                session.add(catalog.Mod(id=mod_id, name="draft", size=0, rating=0, condition=1,
+                session.add(catalog.Mod(id=mod_id, name="draft", size_direct=0, size_torrent=0, rating=0, condition=1,
                                         public=0, source="local", downloads=0, adult=False,
                                         date_creation=old, game=1))
             session.add(catalog.UploadJob(id="pending", kind="mod_archive", status="created",

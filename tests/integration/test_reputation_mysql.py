@@ -91,7 +91,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                 account.Account(id=1, username="voter1", registration_date=datetime.datetime.now()),
                 account.Account(id=2, username="voter2", registration_date=datetime.datetime.now()),
                 account.Account(id=3, username="target", registration_date=datetime.datetime.now()),
-                catalog.Mod(id=7, name="Mod", size=0, condition=0, public=0, source="local", downloads=0, adult=False),
+                catalog.Mod(id=7, name="Mod", size_direct=0, size_torrent=0, condition=0, public=0, source="local", downloads=0, adult=False),
                 catalog.Modpack(id=17, name="Pack", condition=0, public=0, source="local", downloads=0, adult=False),
             ])
 
@@ -471,7 +471,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions.begin() as session:
             mod = await session.get(catalog.Mod, 7)
             mod.rating = 1
-            session.add(catalog.Mod(id=8, name="unvoted", size=0, rating=83, condition=0,
+            session.add(catalog.Mod(id=8, name="unvoted", size_direct=0, size_torrent=0, rating=83, condition=0,
                                     public=0, source="local", downloads=0, adult=False))
             session.add(catalog.Modpack(id=18, name="unvoted pack", rating=67, condition=0,
                                        public=0, source="local", downloads=0, adult=False))
@@ -504,7 +504,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
         mismatched = {100, 1098, 1099, 1100, 1104}
         async with self.sessions.begin() as session:
             await session.execute(insert(catalog.Mod), [
-                dict(id=ident, name="mod", size=0, rating=50 if ident in mismatched else 0,
+                dict(id=ident, name="mod", size_direct=0, size_torrent=0, rating=50 if ident in mismatched else 0,
                      condition=0, public=0, source="local", downloads=0, adult=False)
                 for ident in range(100, 1105)
             ])

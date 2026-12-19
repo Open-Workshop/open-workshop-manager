@@ -64,7 +64,7 @@ def db():
                     id=10,
                     name="Mod",
                     game=1,
-                    size=1,
+                    size_direct=1, size_torrent=1,
                     rating=0,
                     condition=0,
                     public=0,

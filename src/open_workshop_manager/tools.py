@@ -853,7 +853,9 @@ def _sort_clause(sort_by: str, mapping: dict[str, object], default: str):
 def sort_mods(sort_by: str, dependents_count_stmt=None):
     mapping = {
         "name": catalog.Mod.name,
-        "size": catalog.Mod.size,
+        "size_direct": catalog.Mod.size_direct,
+        "size_torrent": catalog.Mod.size_torrent,
+        "size_unpacked": catalog.Mod.size_unpacked,
         "created_at": catalog.Mod.date_creation,
         "file_updated_at": catalog.Mod.date_update_file,
         "updated_at": catalog.Mod.date_edit,

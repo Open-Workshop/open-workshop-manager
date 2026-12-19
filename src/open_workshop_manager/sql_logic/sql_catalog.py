@@ -202,7 +202,8 @@ class Mod(Base):  # Таблица "моды"
     short_description: Mapped[str | None] = mapped_column(String(512), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    size: Mapped[int] = mapped_column(BigInteger)
+    size_direct: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    size_torrent: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     size_unpacked: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     rating: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
 
@@ -242,7 +243,7 @@ class Mod(Base):  # Таблица "моды"
 
 
 Index("ix_mods_source_id", Mod.source_id)
-Index("ix_mods_feed_bounds", Mod.condition, Mod.public, Mod.game, Mod.size, Mod.size_unpacked)
+Index("ix_mods_feed_bounds", Mod.condition, Mod.public, Mod.game, Mod.size_direct, Mod.size_torrent, Mod.size_unpacked)
 Index("ix_mods_game_downloads", Mod.condition, Mod.public, Mod.game, Mod.downloads)
 Index(
     "ix_mods_name_search",

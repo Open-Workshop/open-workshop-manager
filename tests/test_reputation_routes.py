@@ -637,7 +637,7 @@ class ReputationRouteTests(unittest.TestCase):
             condition=0,
             downloads=0,
             rating=13,
-            size=0,
+            size_direct=0, size_torrent=0,
             size_unpacked=None,
             date_creation=None,
             date_update_file=None,

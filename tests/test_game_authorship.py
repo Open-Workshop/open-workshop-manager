@@ -85,8 +85,8 @@ class GameAuthorshipTests(unittest.IsolatedAsyncioTestCase):
             session.add_all([
                 catalog.Game(id=1, name="One", type="game", mods_count=0, mods_downloads=0, source="local"),
                 catalog.Game(id=2, name="Two", type="game", mods_count=0, mods_downloads=0, source="local"),
-                catalog.Mod(id=11, name="Mod one", game=1, size=1, condition=0, public=2, source="local", downloads=0, adult=False),
-                catalog.Mod(id=12, name="Mod two", game=2, size=1, condition=0, public=2, source="local", downloads=0, adult=False),
+                catalog.Mod(id=11, name="Mod one", game=1, size_direct=1, size_torrent=1, condition=0, public=2, source="local", downloads=0, adult=False),
+                catalog.Mod(id=12, name="Mod two", game=2, size_direct=1, size_torrent=1, condition=0, public=2, source="local", downloads=0, adult=False),
             ])
             await session.execute(account.game_mod_moderators.insert().values(game_id=1, user_id=1, rights_set_id=10))
         async with self.sessions() as session:

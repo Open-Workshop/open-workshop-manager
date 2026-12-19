@@ -257,7 +257,8 @@ class ModRead(ReadModel):
     )
     current_vote: int | None = None
     downloads: int | None = None
-    size: int | None = None
+    size_direct: int | None = None
+    size_torrent: int | None = None
     size_unpacked: int | None = None
     created_at: datetime.datetime | None = None
     file_updated_at: datetime.datetime | None = None
@@ -498,7 +499,8 @@ class IntRangeRead(ReadModel):
 
 class ModFeedRead(ReadModel):
     count: int
-    size: IntRangeRead
+    size_direct: IntRangeRead
+    size_torrent: IntRangeRead
     size_unpacked: IntRangeRead
     tag_groups: list[TagGroupRead] = Field(default_factory=list)
 

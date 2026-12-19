@@ -96,7 +96,7 @@ class GameDeletionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_game_with_mod_or_modpack_cannot_be_marked_for_deletion(self):
         async with self.sessions.begin() as session:
-            session.add(catalog.Mod(id=10, name="Draft", size=0, condition=1, public=0, source="local", downloads=0, game=1, adult=False))
+            session.add(catalog.Mod(id=10, name="Draft", size_direct=0, size_torrent=0, condition=1, public=0, source="local", downloads=0, game=1, adult=False))
         with self.assertRaises(api_game.standarts.ConflictError) as raised:
             await self.mark_deleting()
         self.assertEqual(raised.exception.problem.code, "GAME_NOT_EMPTY")
@@ -107,7 +107,7 @@ class GameDeletionTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_stops_if_a_mod_appears_after_delete_was_accepted(self):
         await self.mark_deleting()
         async with self.sessions.begin() as session:
-            session.add(catalog.Mod(id=10, name="Draft", size=0, condition=1, public=0, source="local", downloads=0, game=1, adult=False))
+            session.add(catalog.Mod(id=10, name="Draft", size_direct=0, size_torrent=0, condition=1, public=0, source="local", downloads=0, game=1, adult=False))
         storage = AsyncMock(return_value=True)
         await self.run_worker(storage)
         storage.assert_not_awaited()

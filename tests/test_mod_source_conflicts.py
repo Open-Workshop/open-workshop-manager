@@ -107,7 +107,7 @@ def _mod(
         adult=False,
         condition=condition,
         downloads=0,
-        size=0,
+        size_direct=0, size_torrent=0,
         size_unpacked=None,
         date_creation=None,
         date_update_file=None,

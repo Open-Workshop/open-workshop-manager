@@ -79,7 +79,7 @@ class DedupDeleteTests(unittest.TestCase):
 
         class MoveResponse(Response):
             async def text(self):
-                return '{"final_bytes": 1, "unpacked_bytes": 1}'
+                return '{"direct_bytes": 1, "torrent_bytes": 1, "unpacked_bytes": 1}'
 
         class Session:
             def post(self, url, **_kwargs):

@@ -70,7 +70,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.game_id = game.id
             mod = catalog.Mod(
                 name="integration test",
-                size=0,
+                size_direct=0, size_torrent=0,
                 condition=1,
                 public=0,
                 source="local",
@@ -144,7 +144,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             if count == 2:
                 ready.set()
             await asyncio.wait_for(ready.wait(), timeout=10)
-            return 200, {"final_bytes": 321, "unpacked_bytes": 654}, True
+            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
 
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
@@ -208,7 +208,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         async def move(**_kwargs):
             move_started.set()
             await asyncio.wait_for(release.wait(), 5)
-            return 200, {"final_bytes": 321, "unpacked_bytes": 654}, True
+            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
 
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
@@ -242,7 +242,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(
                     return_value=(
                         200,
-                        {"final_bytes": 321, "unpacked_bytes": 654},
+                        {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654},
                         True,
                     )
                 ),

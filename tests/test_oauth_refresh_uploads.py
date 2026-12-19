@@ -1300,7 +1300,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             with self.subTest(first=first):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
-                                      game=None, size=0, size_unpacked=None)
+                                      game=None, size_direct=0, size_torrent=0, size_unpacked=None)
                 row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                                       owner_type="mod", owner_id=7, mode="create")
                 session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
@@ -1313,7 +1313,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 callback = {"job_id": "job-archive", "transfer_kind": "archive", "status": "success",
                             "mod_id": 7, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
                 with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
-                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(side_effect=[first, (200, {"final_bytes": 321, "unpacked_bytes": 654}, True)])), \
+                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(side_effect=[first, (200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)])), \
                      patch.object(api_uploads.mod_events, "enqueue_mod_event", AsyncMock()), \
                      patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
@@ -1324,7 +1324,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
-                    self.assertEqual(mod.size, 321)
+                    self.assertEqual(mod.size_direct, 321)
                     # A different worker can still have an outdated cached job.
                     api_uploads.UPLOAD_JOBS["job-archive"] = api_uploads.UPLOAD_JOBS["job-archive"].model_copy(update={"status": "created"})
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
@@ -1332,12 +1332,12 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     self.assertEqual(row.status, "completed")
 
     def test_archive_move_with_invalid_sizes_is_retried_without_publishing(self) -> None:
-        for result in ({}, {"final_bytes": 0, "unpacked_bytes": 7},
-                       {"final_bytes": 321}, {"final_bytes": 321, "unpacked_bytes": -1}):
+        for result in ({}, {"direct_bytes": 0, "torrent_bytes": 0, "unpacked_bytes": 7},
+                       {"direct_bytes": 321}, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": -1}):
             with self.subTest(result=result):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
-                                      game=None, size=0, size_unpacked=None)
+                                      game=None, size_direct=0, size_torrent=0, size_unpacked=None)
                 row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                                       owner_type="mod", owner_id=7, mode="create",
                                       transfer_url="https://storage.example/transfer/upload",
@@ -1359,7 +1359,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
     def test_dedup_move_conflict_does_not_overwrite_concurrent_success(self) -> None:
         mod = SimpleNamespace(id=7, name="Mod", description=None, public=0,
                               condition=1, source="local", source_id=None,
-                              game=None, size=0, size_unpacked=None)
+                              game=None, size_direct=0, size_torrent=0, size_unpacked=None)
         row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                               owner_type="mod", owner_id=7, mode="create")
         session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
@@ -1528,7 +1528,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             source="steam",
             source_id=99,
             game=1,
-            size=0,
+            size_direct=0, size_torrent=0,
             size_unpacked=None,
         )
         game = SimpleNamespace(id=1, mods_count=3)
@@ -1567,7 +1567,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         ), patch.object(
             api_uploads.tools,
             "storage_job_move",
-            AsyncMock(return_value=(200, {"final_bytes": 321, "unpacked_bytes": 654}, True)),
+            AsyncMock(return_value=(200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)),
         ), patch.object(
             api_uploads.mod_events,
             "enqueue_mod_event",
@@ -1588,7 +1588,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(mod.condition, 0)
-        self.assertEqual(mod.size, 321)
+        self.assertEqual(mod.size_direct, 321)
+        self.assertEqual(mod.size_torrent, 250)
         self.assertEqual(mod.size_unpacked, 654)
         self.assertEqual(game.mods_count, 4)
         self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
@@ -1605,7 +1606,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             source="steam",
             source_id=99,
             game=1,
-            size=0,
+            size_direct=0, size_torrent=0,
             size_unpacked=None,
         )
         conflict_mod = SimpleNamespace(id=8)
@@ -1646,7 +1647,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         ), patch.object(
             api_uploads.tools,
             "storage_job_move",
-            AsyncMock(return_value=(200, {"final_bytes": 321, "unpacked_bytes": 654}, True)),
+            AsyncMock(return_value=(200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)),
         ), patch.object(
             api_uploads.tools,
             "storage_file_delete",
@@ -1783,7 +1784,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             description="Old description",
             source="local",
             source_id=None,
-            size=0,
+            size_direct=0, size_torrent=0,
             size_unpacked=None,
             condition=1,
             public=0,
@@ -1828,7 +1829,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             description="Description",
             source="local",
             source_id=None,
-            size=0,
+            size_direct=0, size_torrent=0,
             size_unpacked=None,
             condition=0,
             public=0,

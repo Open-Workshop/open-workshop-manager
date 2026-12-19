@@ -16,12 +16,13 @@ router = APIRouter()
 )
 async def get_catalog_statistics():
     async with catalog.AsyncSessionLocal() as catalog_session:
-        mods_count, mods_size, mods_size_unpacked = (
+        mods_count, mods_direct_size, mods_torrent_size, mods_size_unpacked = (
             await catalog_session.execute(
                 select(
                     func.count(catalog.Mod.id),
-                    func.coalesce(func.sum(catalog.Mod.size), 0),
-                    func.coalesce(func.sum(func.coalesce(catalog.Mod.size_unpacked, catalog.Mod.size, 0)), 0),
+                    func.coalesce(func.sum(catalog.Mod.size_direct), 0),
+                    func.coalesce(func.sum(catalog.Mod.size_torrent), 0),
+                    func.coalesce(func.sum(catalog.Mod.size_unpacked), 0),
                 ).where(catalog.Mod.condition == 0)
             )
         ).one()
@@ -40,7 +41,8 @@ async def get_catalog_statistics():
     return {
         "mods_count": int(mods_count),
         "users_count": int(users_count),
-        "database_size_bytes": int(mods_size),
+        "database_size_direct_bytes": int(mods_direct_size),
+        "database_size_torrent_bytes": int(mods_torrent_size),
         "database_size_unpacked_bytes": int(mods_size_unpacked),
         "resources_size_bytes": int(resources_size),
     }

@@ -179,7 +179,8 @@ def _mod(
         condition=condition,
         downloads=downloads,
         rating=rating,
-        size=size,
+        size_direct=size,
+        size_torrent=size // 2,
         size_unpacked=size_unpacked,
         date_creation=datetime.datetime(2026, 4, 27, 12, 0, 0),
         date_update_file=datetime.datetime(2026, 4, 27, 12, 5, 0),
@@ -416,7 +417,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(body["items"][0]["source_id"], "11")
         self.assertIn("adult", body["items"][0])
         self.assertFalse(body["items"][0]["adult"])
-        self.assertEqual(body["items"][0]["size"], 150)
+        self.assertEqual(body["items"][0]["size_direct"], 150)
         self.assertEqual(session.commit_count, 0)
         self.assertEqual(session.flush_count, 0)
         self.assertEqual(len(session.scalar_statements), 1)
@@ -811,14 +812,14 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_mod_list_rejects_invalid_size_range(self) -> None:
         response = self.client.get(
             f"{self.main_url}/mods",
-            params={"size_min": 200, "size_max": 100},
+            params={"size_direct_min": 200, "size_direct_max": 100},
         )
 
         self.assertEqual(response.status_code, 400)
         body = response.json()
         self.assertEqual(body["code"], "INVALID_SIZE_RANGE")
         self.assertEqual(body["status"], 400)
-        self.assertTrue(body["instance"].endswith("/mods?size_min=200&size_max=100"))
+        self.assertTrue(body["instance"].endswith("/mods?size_direct_min=200&size_direct_max=100"))
 
     def test_mod_list_rejects_unknown_sort_field(self) -> None:
         response = self.client.get(f"{self.main_url}/mods", params={"sort": "unknown"})
@@ -830,7 +831,7 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_mod_feed_returns_range_bounds(self) -> None:
         session = _RecordingSession(
-            execute_results=[[types.SimpleNamespace(id=5, name="Resolution", game_id=1)], [(17, 1024, 4096, 2048, 8192)]],
+            execute_results=[[types.SimpleNamespace(id=5, name="Resolution", game_id=1)], [(17, 1024, 4096, 512, 2048, 2048, 8192)]],
         )
 
         with patch.object(
@@ -841,7 +842,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["count"], 17)
-        self.assertEqual(body["size"], {"min": 1024, "max": 4096})
+        self.assertEqual(body["size_direct"], {"min": 1024, "max": 4096})
+        self.assertEqual(body["size_torrent"], {"min": 512, "max": 2048})
         self.assertEqual(body["size_unpacked"], {"min": 2048, "max": 8192})
         self.assertEqual(body["tag_groups"], [{"id": 5, "name": "Resolution", "game_id": 1}])
         self.assertEqual(len(session.execute_statements), 2)
@@ -851,7 +853,7 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_mod_feed_can_include_non_public_author_mods(self) -> None:
         session = _RecordingSession(
-            execute_results=[[], [11, 12], [(2, 100, 200, 300, 400)]],
+            execute_results=[[], [11, 12], [(2, 100, 200, 50, 100, 300, 400)]],
         )
         access_mock = AsyncMock(return_value=[11, 12])
 
@@ -873,7 +875,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["count"], 2)
-        self.assertEqual(body["size"], {"min": 100, "max": 200})
+        self.assertEqual(body["size_direct"], {"min": 100, "max": 200})
         self.assertEqual(body["size_unpacked"], {"min": 300, "max": 400})
         self.assertEqual(body["tag_groups"], [])
         self.assertEqual(len(session.execute_statements), 3)
