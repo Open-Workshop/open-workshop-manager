@@ -1685,7 +1685,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         session = _RecordingSession(
             execute_results=[
                 [1],
-                [(1, 2)],
+                [(1, 2), (1, 4)],
                 [(2, 3)],
                 [],
                 [
@@ -1696,7 +1696,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             ],
             get_value=_mod(),
         )
-        access_mods = AsyncMock(return_value=True)
+        access_mods = AsyncMock(side_effect=[True, [2], [3]])
 
         with (
             patch.object(
@@ -1746,7 +1746,11 @@ class ModListSizeFilterTests(unittest.TestCase):
                 ],
             },
         )
-        access_mods.assert_awaited_once()
+        self.assertEqual(
+            [call.kwargs["mods_ids"] for call in access_mods.await_args_list],
+            [[1], [2, 4], [3]],
+        )
+        self.assertTrue(access_mods.await_args_list[1].kwargs["check_mode"])
         self.assertEqual(len(session.execute_statements), 5)
 
     def test_mod_dependency_post_creates_optional_false_by_default(self) -> None:

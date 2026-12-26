@@ -113,12 +113,15 @@ async def _collect_conflicting_edges(
 
 
 async def _collect_dependency_edges(
+    request: Request,
     session,
     mod_ids: list[int],
 ) -> list[tuple[int, int]]:
     dependency_edges: set[tuple[int, int]] = set()
     expanded_ids: set[int] = set()
-    frontier_ids: set[int] = set(mod_ids)
+    visible_ids = set(mod_ids)
+    checked_ids = set(mod_ids)
+    frontier_ids = set(mod_ids)
 
     while frontier_ids:
         batch_ids = [mod_id for mod_id in frontier_ids if mod_id not in expanded_ids]
@@ -136,15 +139,18 @@ async def _collect_dependency_edges(
             )
         )
 
-        next_frontier_ids: set[int] = set()
-        for mod_id, dependency_id in result.all():
-            mod_id = int(mod_id)
-            dependency_id = int(dependency_id)
-            dependency_edges.add((mod_id, dependency_id))
-            if dependency_id not in expanded_ids:
-                next_frontier_ids.add(dependency_id)
+        pairs = [(int(source), int(target)) for source, target in result.all()]
+        unchecked = {target for _, target in pairs} - checked_ids
+        if unchecked:
+            allowed = await tools.access_mods(
+                request=request, mods_ids=sorted(unchecked), check_mode=True
+            )
+            visible_ids.update(allowed)
+            checked_ids.update(unchecked)
 
-        frontier_ids = next_frontier_ids
+        visible_pairs = [(source, target) for source, target in pairs if target in visible_ids]
+        dependency_edges.update(visible_pairs)
+        frontier_ids = {target for _, target in visible_pairs} - expanded_ids
 
     return sorted(dependency_edges)
 
@@ -245,7 +251,7 @@ async def find_mod_set_missing_dependencies(
     async with catalog.AsyncSessionLocal() as session:
         await _ensure_mods_exist(request, session, normalized_mod_ids)
         await tools.access_mods(request=request, mods_ids=normalized_mod_ids)
-        dependency_edges = await _collect_dependency_edges(session, normalized_mod_ids)
+        dependency_edges = await _collect_dependency_edges(request, session, normalized_mod_ids)
         dependency_mod_ids = sorted(
             set(normalized_mod_ids)
             | {source_mod_id for source_mod_id, _ in dependency_edges}
