@@ -237,6 +237,38 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(event.payload)["public"], 2)
         self.assertEqual(await self.snapshot(), ("completed", 0, 1, 0))
 
+    async def test_finalization_counts_the_mods_current_game(self) -> None:
+        move_started, release = asyncio.Event(), asyncio.Event()
+        async with self.sessions.begin() as session:
+            game = catalog.Game(name="moved to", type="test", mods_count=0, source="local")
+            session.add(game)
+            await session.flush()
+            new_game_id = game.id
+
+        async def move(**_kwargs):
+            move_started.set()
+            await asyncio.wait_for(release.wait(), 5)
+            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
+
+        try:
+            with (
+                patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
+                patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
+            ):
+                task = asyncio.create_task(api_uploads._handle_archive_completion(self.request, self.payload, self.job_id))
+                await asyncio.wait_for(move_started.wait(), 5)
+                async with self.sessions.begin() as session:
+                    await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(game=new_game_id))
+                release.set()
+                await asyncio.wait_for(task, 5)
+            self.assertEqual(await self.snapshot(), ("completed", 0, 0, 1))
+            async with self.sessions() as session:
+                self.assertEqual((await session.get(catalog.Game, new_game_id)).mods_count, 1)
+        finally:
+            async with self.sessions.begin() as session:
+                await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(game=self.game_id))
+                await session.execute(delete(catalog.Game).where(catalog.Game.id == new_game_id))
+
     async def test_commit_failure_rolls_back_both_job_and_catalog(self) -> None:
         class FailCommitSession(AsyncSession):
             async def commit(self):

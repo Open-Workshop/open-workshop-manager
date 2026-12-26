@@ -581,6 +581,23 @@ class ModListSizeFilterTests(unittest.TestCase):
                 self.assertIn(f"mods.adult = {expected_sql_value}", count_sql)
                 self.assertIn(f"mods.adult = {expected_sql_value}", list_sql)
 
+    def test_independent_filter_applies_to_count_and_paginated_results(self) -> None:
+        session = _RecordingSession(rows=[_mod()], scalar_values=[21])
+        with patch.object(self.api_mod.catalog, "AsyncSessionLocal", return_value=session):
+            response = self.client.get(
+                f"{self.main_url}/mods",
+                params={"independent": "true", "page": 1, "page_size": 20, "game_id": 1},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["pagination"]["total"], 21)
+        for stmt in (session.scalar_statements[0], session.execute_statements[0]):
+            sql = str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
+            self.assertIn("not (exists", sql)
+            self.assertIn("unity_mods_dependencies.mod_id = mods.id", sql)
+            self.assertIn("mods.game = 1", sql)
+        self.assertNotIn("limit", str(session.scalar_statements[0]).lower())
+        self.assertIn("limit", str(session.execute_statements[0]).lower())
+
     def test_mod_list_treats_bare_dependency_as_any(self) -> None:
         bare_session = _RecordingSession(rows=[_mod()], scalar_values=[1])
         explicit_session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -2356,6 +2373,31 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.execute_statements), 1)
         self.assertTrue(access_modpacks.await_args.kwargs["check_mode"])
 
+    def test_profile_keeps_direct_votes_separate_from_work_ratings(self) -> None:
+        api = self.api_profile
+        row = types.SimpleNamespace(
+            id=3, username="Author", rating=25, votes_count=4,
+        )
+        with (
+            patch.object(api.account, "AsyncSessionLocal", return_value=_RecordingSession(get_value=row)),
+            patch.object(
+                api.account, "check_access",
+                AsyncMock(return_value=types.SimpleNamespace(authenticated=True, owner_id=7)),
+            ),
+            patch.object(
+                api.reputation, "load_profile_content_summary",
+                AsyncMock(return_value=types.SimpleNamespace(rating=90, votes_count=20)),
+            ),
+            patch.object(api.reputation, "current_vote_value", AsyncMock(return_value=-1)) as vote,
+        ):
+            response = self.client.get("/profiles/3", params={"include": ["general", "rating"]})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual((data["general"]["rating"], data["general"]["votes_count"]), (90, 20))
+        self.assertEqual(data["rating"], {"profile_id": 3, "rating": 25, "votes_count": 4, "current_vote": -1})
+        vote.assert_awaited_once()
+        self.assertEqual(vote.await_args.kwargs, {"voter_id": 7, "target_type": "profile", "target_id": 3})
+
     def test_profile_avatar_get_is_get_safe(self) -> None:
         session = _RecordingSession(scalar_values=["local/avatar.webp"])
 
@@ -2748,7 +2790,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         self.assertEqual(
             include_enum("/profiles/{user_id}", "get"),
-            {"general", "rights", "private"},
+            {"general", "rating", "rights", "private"},
         )
 
 

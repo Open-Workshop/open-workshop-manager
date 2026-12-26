@@ -25,6 +25,7 @@ from open_workshop_manager.api_models import (
     ProfileSearchRead,
     ProfileRead,
     ProfileRatingRead,
+    ProfileRatingState,
     ProfileRightsPatch,
     ProfileRightsRead,
     RatingHistoryRead,
@@ -38,8 +39,8 @@ from open_workshop_manager.social.usernames import is_username_conflict
 
 router = APIRouter()
 
-PROFILE_INCLUDE_FIELDS = {"general", "rights", "private"}
-ProfileIncludeField = Literal["general", "rights", "private"]
+PROFILE_INCLUDE_FIELDS = {"general", "rating", "rights", "private"}
+ProfileIncludeField = Literal["general", "rating", "rights", "private"]
 
 
 def _raise_profile_not_found(request: Request) -> None:
@@ -223,7 +224,7 @@ async def list_profiles(
     summary="Get profile",
     description=(
         "Returns a profile by user ID.\n\n"
-        "Use `include` to opt in to the `general`, `private`, and `rights` sections."
+        "Use `include` to opt in to the `general`, `rating`, `private`, and `rights` sections. The rating section contains direct profile votes."
     ),
     status_code=200,
     response_model=ProfileRead,
@@ -253,6 +254,12 @@ async def get_profile(
                 context={"reason_code": access_result.info.meta.reason_code},
             )
 
+    voter_id = None
+    if "rating" in include_set:
+        access_state = await account.check_access(request=request)
+        if access_state and access_state.authenticated:
+            voter_id = access_state.owner_id
+
     async with account.AsyncSessionLocal() as session:
         row = await session.get(account.Account, user_id)
         if row is None:
@@ -265,6 +272,21 @@ async def get_profile(
 
         if "general" in include_set:
             result.general = await _profile_general_payload(session, row, now)
+
+        if "rating" in include_set:
+            current_vote = (
+                await reputation.current_vote_value(
+                    session, voter_id=voter_id, target_type="profile", target_id=user_id
+                )
+                if voter_id is not None
+                else None
+            )
+            result.rating = ProfileRatingState(
+                profile_id=user_id,
+                rating=int(row.rating or 0),
+                votes_count=int(row.votes_count or 0),
+                current_vote=current_vote,
+            )
 
         if "private" in include_set or "rights" in include_set:
             if "private" in include_set:

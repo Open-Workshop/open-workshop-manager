@@ -625,6 +625,12 @@ class ProfileRatingRead(ReadModel):
     )
 
 
+class ProfileRatingState(ProfileRatingRead):
+    current_vote: Literal[-1, 0, 1] | None = Field(
+        default=None, description="The signed-in visitor's latest vote on this profile."
+    )
+
+
 class RatingHistoryRead(ReadModel):
     id: int
     target_type: Literal["mod", "modpack", "profile"]
@@ -736,6 +742,7 @@ class ProfileGeneralRead(ReadModel):
 
 class ProfileRead(ApiModel):
     general: ProfileGeneralRead | None = None
+    rating: ProfileRatingState | None = None
     rights: ProfileRightsRead | None = None
     private: ProfilePrivateRead | None = None
 

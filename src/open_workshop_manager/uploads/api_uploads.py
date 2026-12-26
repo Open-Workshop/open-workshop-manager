@@ -11,11 +11,12 @@ import aiohttp
 import jwt
 from opentelemetry import trace
 from fastapi import APIRouter, Header, Request, Response
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
 
 from open_workshop_manager import mod_events, outbound_http
 from open_workshop_manager import settings as config, standarts, tools
 from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead, stringify_source_id
+from open_workshop_manager.games.mod_counts import adjust_game_mod_count
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
@@ -360,7 +361,6 @@ async def _handle_archive_completion(
         _validate_mod_archive_mode(request, mod=mod, mode=mode)
         mod_source = str(getattr(mod, "source", "local") or "local")
         mod_source_id = stringify_source_id(getattr(mod, "source_id", None))
-        mod_game = getattr(mod, "game", None)
 
     try:
         move_code, move_payload, move_ok = await tools.storage_job_move(
@@ -523,19 +523,9 @@ async def _handle_archive_completion(
         )
         if is_listed(update_values["condition"], mod_public):
             await adjust_author_counts(session, mod_id, 1)
+        mod_game = getattr(mod, "game", None)
         if mod_game is not None:
-            await session.execute(
-                update(catalog.Game)
-                .where(catalog.Game.id == mod_game)
-                .values(
-                    {
-                        catalog.Game.mods_count: func.coalesce(
-                            catalog.Game.mods_count, 0
-                        )
-                        + 1
-                    }
-                )
-            )
+            await adjust_game_mod_count(session, mod_game, 1)
         upload_row.status = "completed"
         await mod_events.enqueue_mod_event(
             session,

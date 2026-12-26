@@ -35,6 +35,7 @@ from open_workshop_manager.api_models import (
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.games.mod_counts import adjust_game_mod_count
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
@@ -728,23 +729,6 @@ def _download_url(mod_id: int) -> str:
     return f"{STORAGE_URL}/download/archive/mods/{mod_id}/main.zip"
 
 
-async def _update_game_mod_count(session, game_id: int, delta: int) -> None:
-    if delta == 0:
-        return
-
-    count_expr = func.coalesce(catalog.Game.mods_count, 0)
-    if delta > 0:
-        count_expr = count_expr + delta
-    else:
-        count_expr = count_expr - abs(delta)
-
-    await session.execute(
-        update(catalog.Game)
-        .where(catalog.Game.id == game_id)
-        .values({catalog.Game.mods_count: count_expr})
-    )
-
-
 @router.get(
     "/mods",
     dependencies=[Depends(tag_language)],
@@ -755,7 +739,7 @@ async def _update_game_mod_count(session, game_id: int, delta: int) -> None:
         "Set `show_not_public=true` together with `author_id` or `user` to include "
         "non-public mods for that author when access allows it and the mod can still "
         "be shown in the catalog.\n\n"
-        "Use filters for IDs, tags, dependency rules, conflict exclusions, source fields, "
+        "Use filters for IDs, tags, independent mods, dependency rules, conflict exclusions, source fields, "
         "game, size ranges, and `include` to opt into extra fields such as `description`, `dates`, `game`, "
         "`tags`, `dependencies`, `conflicts`, `authors`, and `resources`.\n\n"
         "Sorting also supports `rating`, which uses the approval percentage stored in the database.\n\n"
@@ -786,6 +770,9 @@ async def list_mods(
     ids: list[int] = Query(default_factory=list, description="Limit results to these mod IDs."),
     tags: list[int] = Query(default_factory=list, description="Require all of these tag IDs."),
     excluded_tags: list[int] = Query(default_factory=list, description="Exclude any mod that has one of these tags."),
+    independent: bool = Query(
+        False, description="Only return mods without any required or optional dependencies."
+    ),
     dependencies: list[str] = Query(
         default_factory=list,
         description=(
@@ -935,6 +922,13 @@ async def list_mods(
                 )
                 .exists()
             )
+        if independent:
+            stmt = stmt.where(
+                ~select(1)
+                .where(catalog.mods_dependencies.c.mod_id == catalog.Mod.id)
+                .exists()
+            )
+
         dependency_groups = _collect_dependency_filter_groups(
             request,
             field="dependencies",
@@ -1574,9 +1568,9 @@ async def patch_mod(
             )
             if current_game_id != new_game_id:
                 if current_game_id is not None:
-                    await _update_game_mod_count(session, current_game_id, -1)
+                    await adjust_game_mod_count(session, current_game_id, -1)
                 if new_game_id is not None:
-                    await _update_game_mod_count(session, new_game_id, 1)
+                    await adjust_game_mod_count(session, new_game_id, 1)
 
         row.date_edit = datetime.now()
         # Acquire the mod's write lock before assigning the outbox sequence.
@@ -1665,11 +1659,7 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
         await session.execute(delete(catalog.Mod).where(catalog.Mod.id == mod_id))
         mod_game = getattr(mod, "game", None)
         if mod_game is not None and mod.condition == 0:
-            await session.execute(
-                update(catalog.Game)
-                .where(catalog.Game.id == mod_game)
-                .values({catalog.Game.mods_count: func.coalesce(catalog.Game.mods_count, 0) - 1})
-            )
+            await adjust_game_mod_count(session, mod_game, -1)
         await mod_events.enqueue_mod_event(
             session,
             mod_events.MOD_EVENT_DELETED,
