@@ -240,7 +240,9 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
     async def test_finalization_counts_the_mods_current_game(self) -> None:
         move_started, release = asyncio.Event(), asyncio.Event()
         async with self.sessions.begin() as session:
-            game = catalog.Game(name="moved to", type="test", mods_count=0, source="local")
+            game = catalog.Game(
+                name="moved to", type="test", mods_downloads=0, mods_count=0, source="local",
+            )
             session.add(game)
             await session.flush()
             new_game_id = game.id
