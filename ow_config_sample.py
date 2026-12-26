@@ -53,11 +53,6 @@ port_sql = 3306
 access_mods_check_anonymous = ""
 
 
-# Storage
-
-storage_manage_token = ""
-
-
 # Cookies / CORS
 
 # For localhost set COOKIE_DOMAIN = "" (or None) and COOKIE_SECURE = False

@@ -199,8 +199,6 @@ access_mods_check_anonymous = _read_str(
     "ACCESS_MODS_CHECK_ANONYMOUS", "", "access_mods_check_anonymous"
 )
 
-storage_manage_token = _read_str("STORAGE_MANAGE_TOKEN", "", "storage_manage_token")
-
 COOKIE_DOMAIN = _read_str("COOKIE_DOMAIN", ".openworkshop.miskler.ru")
 SameSite = Literal["lax", "strict", "none"]
 

@@ -59,7 +59,6 @@ class HealthzTests(unittest.TestCase):
             patch.object(main.config, "provider_avatar_retry_seconds", return_value=5),
             patch.object(main.config, "provider_avatar_timeout_seconds", return_value=10),
             patch.object(main.config, "storage_callback_retry_seconds", return_value=2),
-            patch.object(main.config, "storage_manage_token", "test-manage-token"),
             patch.object(main.config, "TRANSFER_JWT_SECRET", "test-transfer-secret"),
             patch.object(main.config, "STORAGE_URL", "http://localhost:7070"),
             patch.object(main.config, "STORAGE_INTERNAL_URL", "http://localhost:7071"),

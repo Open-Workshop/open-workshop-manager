@@ -154,8 +154,6 @@ async def _cleanup_expired_upload_jobs_once() -> None:
 
 async def _retire_abandoned_upload_jobs_once() -> None:
     """Retire expired created jobs only after Loader prevents late admission."""
-    if not config.storage_manage_token:
-        return
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
         seconds=CLEANUP_STALE_SECONDS
     )
@@ -376,8 +374,8 @@ async def _start_cleanup_task() -> None:
     config.storage_delete_timeout_seconds()
     config.game_deletion_retry_seconds()
     config.profile_deletion_retry_seconds()
-    if not config.STORAGE_URL or not config.STORAGE_INTERNAL_URL or not config.storage_manage_token or not config.TRANSFER_JWT_SECRET:
-        raise ValueError("STORAGE_URL, STORAGE_INTERNAL_URL, STORAGE_MANAGE_TOKEN and TRANSFER_JWT_SECRET are required")
+    if not config.STORAGE_URL or not config.STORAGE_INTERNAL_URL or not config.TRANSFER_JWT_SECRET:
+        raise ValueError("STORAGE_URL, STORAGE_INTERNAL_URL and TRANSFER_JWT_SECRET are required")
     await outbound_http.start()
     if _cleanup_task is None:
         tracer = trace.get_tracer(__name__)

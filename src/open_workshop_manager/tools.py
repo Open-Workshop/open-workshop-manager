@@ -702,9 +702,6 @@ def _storage_command_headers(operation: str, fields: dict, timeout: int) -> dict
 
 async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     """Use one stable request ID until Loader confirms the queued operation."""
-    if not config.storage_manage_token:
-        logger.error("Deduplicated storage deletion is not configured")
-        return False
     request_id = str(uuid.uuid4())
     timeout_seconds = config.storage_delete_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
@@ -713,14 +710,13 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     if headers is None:
         logger.error("Storage command signing is not configured")
         return False
-    data = {**fields, "token": config.storage_manage_token}
     try:
         async with asyncio.timeout(timeout_seconds):
             async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
                 while True:
                     async with session.post(
                         f"{config.STORAGE_INTERNAL_URL}/transfer/delete",
-                        data=data, headers=headers, timeout=timeout,
+                        data=fields, headers=headers, timeout=timeout,
                     ) as response:
                         if response.status == 200:
                             payload = await response.json()
@@ -758,7 +754,7 @@ async def storage_job_move(
         async with session.post(
             real_url,
             timeout=timeout,
-            data={**fields, "token": config.storage_manage_token},
+            data=fields,
             headers=headers,
         ) as resp:
             body = await resp.text()
@@ -781,7 +777,7 @@ async def storage_retire_abandoned_job(job_id: str) -> bool:
         async with session.post(
             f"{config.STORAGE_INTERNAL_URL}/transfer/abandon",
             timeout=timeout,
-            data={**fields, "token": config.storage_manage_token},
+            data=fields,
             headers=headers,
         ) as response:
             return response.status == 204

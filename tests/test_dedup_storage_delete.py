@@ -41,8 +41,7 @@ class DedupDeleteTests(unittest.TestCase):
         async def scope(**_kwargs):
             yield Session()
 
-        with patch.object(tools.config, "storage_manage_token", "test-secret"), \
-             patch.object(tools.config, "TRANSFER_JWT_SECRET", SECRET), \
+        with patch.object(tools.config, "TRANSFER_JWT_SECRET", SECRET), \
              patch.object(tools.config, "STORAGE_URL", "https://public.example"), \
              patch.object(tools.config, "STORAGE_INTERNAL_URL", "http://private.example"), \
              patch.object(tools.config, "STORAGE_DELETE_TIMEOUT_SECONDS", 10), \
@@ -60,6 +59,7 @@ class DedupDeleteTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][0], "http://private.example/transfer/delete")
         self.assertEqual(calls[0][1]["request_id"], calls[1][1]["request_id"])
+        self.assertEqual(set(calls[0][1]), {"request_id", "type", "path"})
         self.assertEqual(calls[0][2], calls[1][2])
         with patch.object(tools.config, "TRANSFER_JWT_SECRET", SECRET):
             claims = tools.decode_transfer_jwt(

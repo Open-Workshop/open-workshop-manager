@@ -534,7 +534,6 @@ class ModBatchQueryTests(unittest.TestCase):
             return job_id == "abandoned"
         async def check():
             with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), \
-                 patch.object(app_main.config, "storage_manage_token", "test"), \
                  patch.object(app_main.tools, "storage_retire_abandoned_job", side_effect=retire):
                 await app_main._retire_abandoned_upload_jobs_once()
         with self.assertLogs(app_main.logger, level="ERROR"):

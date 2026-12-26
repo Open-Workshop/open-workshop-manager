@@ -567,8 +567,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
     def test_storage_file_delete_timeout_returns_false(self) -> None:
         _DeleteTimeoutSession.last_kwargs = None
         with (
-            patch.object(tools.config, "storage_manage_token", "test-token"),
-            patch.object(tools.config, "TRANSFER_JWT_SECRET", "test-storage-signing-secret"),
+            patch.object(tools.config, "TRANSFER_JWT_SECRET", "test-signing-secret-for-storage-management"),
             patch.object(
                 tools.config,
                 "STORAGE_DELETE_TIMEOUT_SECONDS",
