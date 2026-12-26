@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -124,18 +124,46 @@ class GenreListResponse(ListResponse[GenreRead]):
     pass
 
 
-class TagGroupRead(ReadModel):
+TagLanguage = Literal["ru", "en", "zh"]
+SourceLanguage = Literal["ru", "en", "zh", "all"]
+TagText = Annotated[str, Field(min_length=1, max_length=LIMITS.tag.name_max)]
+
+
+class TagNamesRead(ReadModel):
+    translations: dict[TagLanguage, str] | None = None
+    language: SourceLanguage | None = None
+    original_name: str | None = None
+
+
+class TagNamesWrite(ApiModel):
+    translations: dict[TagLanguage, TagText | None] | None = Field(
+        default=None, description="Only listed languages change. Set a value to null to restore the original."
+    )
+    language: SourceLanguage | None = Field(
+        default=None, description="Source language. The explicit 'all' value reserves a common name in every language."
+    )
+
+    @field_validator("language")
+    @classmethod
+    def validate_language(cls, value):
+        if value is None:
+            raise ValueError("Language cannot be null")
+        return value
+
+
+class TagGroupRead(TagNamesRead):
     id: int
     name: str
     game_id: int
 
 
-class TagGroupCreate(ApiModel):
+class TagGroupCreate(TagNamesWrite):
+    language: SourceLanguage
     name: str = Field(min_length=1, max_length=LIMITS.tag.name_max)
     game_id: int = Field(ge=1)
 
 
-class TagGroupPatch(ApiModel):
+class TagGroupPatch(TagNamesWrite):
     name: str | None = Field(default=None, min_length=1, max_length=LIMITS.tag.name_max)
 
 
@@ -143,7 +171,7 @@ class TagGroupListResponse(ListResponse[TagGroupRead]):
     pass
 
 
-class TagRead(ReadModel):
+class TagRead(TagNamesRead):
     id: int
     name: str
     game_id: int
@@ -151,18 +179,20 @@ class TagRead(ReadModel):
     group: TagGroupRead | None = None
 
 
-class TagCreate(ApiModel):
+class TagCreate(TagNamesWrite):
+    language: SourceLanguage
     name: str = Field(min_length=1, max_length=LIMITS.tag.name_max)
     game_id: int = Field(ge=1)
     group_id: int | None = Field(default=None, ge=1)
 
 
-class TagPatch(ApiModel):
+class TagPatch(TagNamesWrite):
     name: str | None = Field(default=None, min_length=1, max_length=LIMITS.tag.name_max)
     group_id: int | None = Field(default=None, ge=1)
 
 
-class TagMerge(ApiModel):
+class TagMerge(TagNamesWrite):
+    language: SourceLanguage
     tags: list[int] = Field(
         min_length=2, description="Tag IDs to merge into a new tag."
     )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import joinedload
 
@@ -10,6 +10,7 @@ from open_workshop_manager import standarts, tools
 from open_workshop_manager.api_helpers import make_list_response, unique_ints
 from open_workshop_manager.api_models import GenreListResponse, GenreRead, TagListResponse
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import name_filter, tag_language
 from open_workshop_manager.mods.tag_serialization import serialize_tag
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -75,6 +76,7 @@ async def get_game_genres(request: Request, game_id: int) -> dict[str, object]:
 
 @router.get(
     "/games/{game_id}/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Game", "Tag", "Association"],
     summary="List game tags",
     description=(
@@ -121,7 +123,7 @@ async def get_game_tags(
         )
 
         if name:
-            condition = catalog.Tag.name.ilike(f"%{name}%")
+            condition = name_filter(catalog.Tag, name)
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -145,6 +147,7 @@ async def get_game_tags(
 
 @router.get(
     "/mods/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Mod", "Tag", "Association"],
     summary="Map mod tags",
     description="Returns tags grouped by mod ID, optionally filtered to specific tags.",

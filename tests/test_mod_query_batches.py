@@ -59,15 +59,15 @@ class AsyncSessionAdapter:
 class ModBatchQueryTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__,
+        tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__, catalog.TagTranslation.__table__,
                   catalog.mods_tags, catalog.mods_dependencies, catalog.mods_conflicts,
                   catalog.Resource.__table__]
         catalog.Base.metadata.create_all(self.engine, tables=tables)
         with self.engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE mods_and_authors (mod_id INTEGER, user_id INTEGER, owner BOOLEAN)")
             connection.execute(insert(catalog.Game), [dict(id=1, name="Game", type="game", mods_count=2, mods_downloads=0, source="local")])
-            connection.execute(insert(catalog.TagGroup), [dict(id=1, name="Type", game_id=1)])
-            connection.execute(insert(catalog.Tag), [dict(id=1, name="Zulu", group_id=1, game_id=1), dict(id=2, name="Alpha", group_id=None, game_id=1)])
+            connection.execute(insert(catalog.TagGroup), [dict(language="en", id=1, name="Type", game_id=1)])
+            connection.execute(insert(catalog.Tag), [dict(language="en", id=1, name="Zulu", group_id=1, game_id=1), dict(language="en", id=2, name="Alpha", group_id=None, game_id=1)])
             connection.execute(insert(catalog.mods_tags), [dict(mod_id=1, tag_id=1, game_id=1), dict(mod_id=1, tag_id=2, game_id=1), dict(mod_id=2, tag_id=1, game_id=1)])
             connection.execute(insert(catalog.mods_dependencies), [dict(mod_id=1, dependence=4, optional=True), dict(mod_id=1, dependence=3, optional=False)])
             connection.execute(insert(catalog.mods_conflicts), [dict(mod_id=1, conflict=2), dict(mod_id=2, conflict=1), dict(mod_id=1, conflict=3)])
@@ -271,7 +271,7 @@ class ModBatchQueryTests(unittest.TestCase):
                     finally:
                         event.remove(self.engine, "before_cursor_execute", count)
                     self.assertEqual(actual, original)
-                    self.assertEqual(len(statements), 6)
+                    self.assertEqual(len(statements), 8)  # includes two batched label queries
         asyncio.run(check())
 
     def test_game_batch_matches_single_game_results(self):
@@ -281,7 +281,7 @@ class ModBatchQueryTests(unittest.TestCase):
             connection.execute(insert(catalog.Game), [dict(id=2, name="Other", type="game", mods_count=0, mods_downloads=0, source="local")])
             connection.execute(insert(catalog.Genre), [dict(id=1, name="Action")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1)])
-            connection.execute(insert(catalog.Tag), [dict(id=3, name="Zulu", group_id=None, game_id=2)])
+            connection.execute(insert(catalog.Tag), [dict(language="en", id=3, name="Zulu", group_id=None, game_id=2)])
             connection.execute(insert(catalog.Resource), [dict(id=3, type="image", sort_order=0, url="https://example.org/game", owner_type="games", owner_id=1)])
         rows = self.session.execute(select(catalog.Game).order_by(catalog.Game.id)).scalars().all()
         async def check():
@@ -297,7 +297,7 @@ class ModBatchQueryTests(unittest.TestCase):
             finally:
                 event.remove(self.engine, "before_cursor_execute", count)
             self.assertEqual(actual, original)
-            self.assertEqual(len(statements), 3)
+            self.assertEqual(len(statements), 5)  # includes two batched label queries
         asyncio.run(check())
 
     def test_association_maps_batch_filter_and_preserve_access_checks(self):
@@ -316,7 +316,7 @@ class ModBatchQueryTests(unittest.TestCase):
                 self.assertEqual(values, {"items_by_mod_id": {"1": [1], "2": [1]}})
                 access.assert_awaited_once()
                 tags = await api_association_getter.get_mod_tags_map(request, [1, 2], [2], False)
-                self.assertEqual(tags["items_by_mod_id"]["1"], [{"id": 2, "name": "Alpha", "game_id": 1}])
+                self.assertEqual(tags["items_by_mod_id"]["1"], [{"id": 2, "name": "Alpha", "game_id": 1, "language": "en"}])
                 self.assertEqual(tags["items_by_mod_id"]["2"], [])
                 values = await api_association_getter.get_game_genres_map(request, [1, 2, 3], [2], True)
                 self.assertEqual(values, {"items_by_game_id": {"1": [2], "2": [2], "3": []}})

@@ -401,7 +401,8 @@ class ReputationRouteTests(unittest.TestCase):
             get_map={sql_catalog.Modpack: modpack},
             execute_results=[
                 [(17, 21, True)],
-                [(17, 3, "Adventure", 1, None, None), (17, 5, "QoL", 1, None, None)],
+                [(17, types.SimpleNamespace(id=3, name="Adventure", game_id=1)),
+                 (17, types.SimpleNamespace(id=5, name="QoL", game_id=1))],
                 [resource_one, resource_two],
             ],
         )

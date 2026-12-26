@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import and_, delete, func, insert, literal, select
 from sqlalchemy.orm import joinedload
 
@@ -21,7 +21,9 @@ from open_workshop_manager.api_models import (
     TagPatch,
     TagRead,
 )
+from open_workshop_manager.games import deletion
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import NAME_CONFLICT, tag_language, name_filter, read_names, save_names
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
     serialize_tag_group,
@@ -126,7 +128,7 @@ def _tag_is_unused_condition():
 def _serialize_tag_base(tag: catalog.Tag) -> dict[str, object]:
     return {
         "id": int(tag.id),
-        "name": str(tag.name),
+        **read_names(tag),
         "game_id": int(tag.game_id),
     }
 
@@ -243,6 +245,7 @@ async def _copy_tag_associations(
 
 @router.get(
     "/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Tag"],
     summary="List tags",
     description=(
@@ -290,7 +293,7 @@ async def list_tags(
             list_stmt = list_stmt.options(joinedload(catalog.Tag.group))
 
         if name:
-            condition = catalog.Tag.name.ilike(f"%{name}%")
+            condition = name_filter(catalog.Tag, name)
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -328,6 +331,7 @@ async def list_tags(
     response_model_exclude_none=True,
     response_description="Created merged tag resource.",
     responses={
+        409: NAME_CONFLICT,
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
         400: TAG_BAD_REQUEST_RESPONSE,
         403: standarts.FORBIDDEN_RESPONSE_SPEC,
@@ -351,6 +355,7 @@ async def merge_tags(
     await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await deletion.require_active_game(session, game_id, request)
         group = None
         if payload.group_id is not None:
             group = await session.get(catalog.TagGroup, payload.group_id)
@@ -383,9 +388,15 @@ async def merge_tags(
         source_tags = [tags_by_id[tag_id] for tag_id in source_tag_ids]
         if any(source.game_id != game_id for source in source_tags) or (group and group.game_id != game_id):
             raise standarts.ConflictError(detail="Tags and their group must belong to the same game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
-        tag = catalog.Tag(name=payload.title or str(source_tags[0].name), group=group, game_id=game_id)
+        tag = catalog.Tag(
+            name=payload.title or str(source_tags[0].name),
+            language=payload.language,
+            group=group,
+            game_id=game_id,
+        )
         session.add(tag)
         await session.flush()
+        await save_names(session, tag, payload, sources=source_tags)
 
         await _copy_tag_associations(
             session,
@@ -422,6 +433,7 @@ async def merge_tags(
 
 @router.get(
     "/tags/{tag_id}",
+    dependencies=[Depends(tag_language)],
     tags=["Tag"],
     summary="Get tag",
     description="Returns a single tag by ID. Use `include` to opt into `unused` and `group`.",
@@ -460,6 +472,7 @@ async def get_tag(
     response_model_exclude_none=True,
     response_description="Created tag resource.",
     responses={
+        409: NAME_CONFLICT,
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
         403: standarts.FORBIDDEN_RESPONSE_SPEC,
         404: TAG_GROUP_NOT_FOUND_RESPONSE,
@@ -471,8 +484,7 @@ async def create_tag(
     await require_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
-        from open_workshop_manager.games.deletion import require_active_game
-        await require_active_game(session, payload.game_id, request)
+        await deletion.require_active_game(session, payload.game_id, request)
         group = None
         if payload.group_id is not None:
             group = await session.get(catalog.TagGroup, payload.group_id)
@@ -481,9 +493,10 @@ async def create_tag(
             if group.game_id != payload.game_id:
                 raise standarts.ConflictError(detail="Tag group belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
 
-        tag = catalog.Tag(name=payload.name, group=group, game_id=payload.game_id)
+        tag = catalog.Tag(name=payload.name, language=payload.language, group=group, game_id=payload.game_id)
         session.add(tag)
         await session.flush()
+        await save_names(session, tag, payload)
         await session.commit()
         response.headers["Location"] = f"/tags/{tag.id}"
         return _serialize_tag(tag)
@@ -499,6 +512,7 @@ async def create_tag(
     response_model_exclude_none=True,
     response_description="Updated tag resource.",
     responses={
+        409: NAME_CONFLICT,
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
         403: standarts.FORBIDDEN_RESPONSE_SPEC,
         404: TAG_NOT_FOUND_RESPONSE,
@@ -522,6 +536,7 @@ async def patch_tag(
     )
 
     async with catalog.AsyncSessionLocal() as session:
+        await deletion.require_active_game(session, game_id, request)
         tag = await session.get(
             catalog.Tag,
             tag_id,
@@ -543,8 +558,10 @@ async def patch_tag(
                     raise standarts.ConflictError(detail="Tag group belongs to another game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
                 tag.group = group
 
-        for key, value in data.items():
-            setattr(tag, key, value)
+        if "name" in data:
+            tag.name = data["name"]
+        if data.keys() & {"name", "translations", "language"}:
+            await save_names(session, tag, payload)
         await session.commit()
         return _serialize_tag(tag)
 
@@ -566,6 +583,7 @@ async def delete_tag(request: Request, tag_id: int) -> Response:
     await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await deletion.require_active_game(session, game_id, request)
         tag = await session.get(catalog.Tag, tag_id)
         if tag is None:
             _raise_tag_not_found(request)
@@ -577,6 +595,9 @@ async def delete_tag(request: Request, tag_id: int) -> Response:
             catalog.modpacks_tags.delete().where(
                 catalog.modpacks_tags.c.tag_id == tag_id
             )
+        )
+        await session.execute(
+            delete(catalog.TagTranslation).where(catalog.TagTranslation.tag_id == tag_id)
         )
         await session.execute(delete(catalog.Tag).where(catalog.Tag.id == tag_id))
         await session.commit()

@@ -5,19 +5,20 @@ from __future__ import annotations
 from sqlalchemy import inspect
 from sqlalchemy.exc import NoInspectionAvailable
 
+from open_workshop_manager.mods.tag_names import read_names
 from open_workshop_manager.api_models import TagGroupRead, TagRead
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 
 def serialize_tag_group(group: catalog.TagGroup) -> TagGroupRead:
-    return TagGroupRead(id=int(group.id), name=str(group.name), game_id=int(group.game_id))
+    return TagGroupRead(id=int(group.id), game_id=int(group.game_id), **read_names(group))
 
 
 def serialize_tag(tag: catalog.Tag) -> TagRead:
     group = _loaded_group(tag)
     return TagRead(
         id=int(tag.id),
-        name=str(tag.name),
+        **read_names(tag),
         game_id=int(tag.game_id),
         group=serialize_tag_group(group) if group is not None else None,
     )

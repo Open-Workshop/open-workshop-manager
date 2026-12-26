@@ -948,6 +948,24 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(len(session.scalar_statements), 1)
         self.assertEqual(len(session.execute_statements), 2)
 
+    def test_tag_language_is_scoped_to_one_request(self) -> None:
+        group = types.SimpleNamespace(
+            id=5, name="Version", game_id=1, language="en",
+            labels=[types.SimpleNamespace(language="zh", text="版本")],
+        )
+        tag = types.SimpleNamespace(
+            id=123, name="1.6", game_id=1, group=group, language="all", labels=[]
+        )
+        session = _RecordingSession(get_map={(self.api_tag.catalog.Tag, 123): tag})
+        path = f"{self.main_url}/tags/123?include=group"
+        with patch.object(self.api_tag.catalog, "AsyncSessionLocal", return_value=session):
+            translated = self.client.get(path, headers={"X-Tag-Language":"zh"})
+            default = self.client.get(path)
+        self.assertIn("x-tag-language", translated.headers["vary"].lower())
+        self.assertEqual(translated.json()["group"]["name"], "版本")
+        self.assertEqual(translated.json()["group"]["original_name"], "Version")
+        self.assertEqual(default.json()["group"]["name"], "Version")
+
     def test_tag_detail_includes_requested_fields(self) -> None:
         group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         tag = types.SimpleNamespace(id=123, name="1920x1080", game_id=1, group=group)
@@ -997,7 +1015,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.post(
                 f"{self.main_url}/tags",
-                json={"name": "1920x1080", "group_id": 5, "game_id": 1},
+                json={"name": "1920x1080", "language": "all", "group_id": 5, "game_id": 1},
             )
 
         self.assertEqual(response.status_code, 201)
@@ -1005,6 +1023,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             response.json(),
             {
                 "id": 100,
+                "language": "all",
                 "name": "1920x1080",
                 "game_id": 1,
                 "group": {"id": 5, "name": "Resolution", "game_id": 1},
@@ -1047,8 +1066,8 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_merge_tags_creates_new_tag_and_moves_associations(self) -> None:
         group = self.api_tag.catalog.TagGroup(id=9, name="Merged", game_id=1)
         source_tags = [
-            types.SimpleNamespace(id=3, name="Old A", game_id=1),
-            types.SimpleNamespace(id=5, name="Old B", game_id=1),
+            types.SimpleNamespace(id=3, name="Old A", language="en", game_id=1),
+            types.SimpleNamespace(id=5, name="Old B", language="en", game_id=1),
         ]
         session = _RecordingSession(
             execute_results=[source_tags],
@@ -1071,7 +1090,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.post(
                 f"{self.main_url}/tags/merge",
-                json={"tags": [3, 5], "group_id": 9, "title": "Merged Tag"},
+                json={"language": "en", "tags": [3, 5], "group_id": 9, "title": "Merged Tag"},
             )
 
         self.assertEqual(response.status_code, 201)
@@ -1079,6 +1098,7 @@ class ModListSizeFilterTests(unittest.TestCase):
             response.json(),
             {
                 "id": 100,
+                "language": "en",
                 "name": "Merged Tag",
                 "game_id": 1,
                 "group": {"id": 9, "name": "Merged", "game_id": 1},
@@ -1092,13 +1112,13 @@ class ModListSizeFilterTests(unittest.TestCase):
             sum(isinstance(stmt, Insert) for stmt in session.execute_statements), 2
         )
         self.assertEqual(
-            sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 3
+            sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 4
         )
 
     def test_merge_tags_defaults_title_to_first_requested_tag(self) -> None:
         source_tags = [
-            types.SimpleNamespace(id=3, name="Old A", game_id=1),
-            types.SimpleNamespace(id=5, name="Old B", game_id=1),
+            types.SimpleNamespace(id=3, name="Old A", language="en", game_id=1),
+            types.SimpleNamespace(id=5, name="Old B", language="en", game_id=1),
         ]
         session = _RecordingSession(
             execute_results=[source_tags],
@@ -1120,11 +1140,11 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.post(
                 f"{self.main_url}/tags/merge",
-                json={"tags": [5, 3]},
+                json={"language": "en", "tags": [5, 3]},
             )
 
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json(), {"id": 100, "name": "Old B", "game_id": 1})
+        self.assertEqual(response.json(), {"id": 100, "language": "en", "name": "Old B", "game_id": 1})
 
     def test_merge_tags_requires_tag_add_and_delete_rights(self) -> None:
         access_mock = AsyncMock(return_value=_game_tag_access(False))
@@ -1132,7 +1152,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         with patch.object(self.api_tag, "_tag_game_id", AsyncMock(return_value=1)), patch.object(common_tools, "access_game_action", access_mock):
             response = self.client.post(
                 f"{self.main_url}/tags/merge",
-                json={"tags": [3, 5]},
+                json={"language": "en", "tags": [3, 5]},
             )
 
         self.assertEqual(response.status_code, 403)
@@ -1203,7 +1223,7 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_delete_tag_group_rejects_non_empty_group(self) -> None:
         group = types.SimpleNamespace(id=5, name="Resolution", game_id=1)
         session = _RecordingSession(
-            get_map={self.api_tag_group.catalog.TagGroup: group},
+            get_map={self.api_tag_group.catalog.TagGroup: group, self.api_tag_group.catalog.Game: types.SimpleNamespace(condition=0)},
             scalar_values=[123],
         )
 
@@ -1230,7 +1250,8 @@ class ModListSizeFilterTests(unittest.TestCase):
             execute_results=[
                 [_modpack(modpack_id=17, game=2)],
                 [(17, 21, True)],
-                [(17, 3, "Adventure", 2, None, None), (17, 5, "QoL", 2, None, None)],
+                [(17, types.SimpleNamespace(id=3, name="Adventure", game_id=2)),
+                 (17, types.SimpleNamespace(id=5, name="QoL", game_id=2))],
                 [
                     _resource(
                         owner_type="modpacks", owner_id=17, type_="banner", sort_order=0
@@ -2234,10 +2255,10 @@ class ModListSizeFilterTests(unittest.TestCase):
                 compile_kwargs={"literal_binds": True}
             )
         ).lower()
-        self.assertIn("lower(tags.name) like lower('%1920%')", count_sql)
+        self.assertIn("tag_translations.normalized_text like", count_sql)
         self.assertIn("1920", count_sql)
         self.assertIn("in (11, 12)", count_sql)
-        self.assertIn("lower(tags.name) like lower('%1920%')", list_sql)
+        self.assertIn("tag_translations.normalized_text like", list_sql)
         self.assertIn("1920", list_sql)
         self.assertIn("in (11, 12)", list_sql)
 
@@ -2664,7 +2685,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         tag_create = schema["components"]["schemas"]["TagCreate"]
         self.assertIn("group_id", tag_create["properties"])
         tag_merge = schema["components"]["schemas"]["TagMerge"]
-        self.assertEqual(set(tag_merge["properties"]), {"tags", "group_id", "title"})
+        self.assertEqual(set(tag_merge["properties"]), {"tags", "group_id", "title", "translations", "language"})
         tag_patch = schema["components"]["schemas"]["TagPatch"]
         self.assertIn("group_id", tag_patch["properties"])
         self.assertIn("TagGroupRead", schema["components"]["schemas"])

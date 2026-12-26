@@ -62,6 +62,7 @@ async def process_one() -> bool:
             await session.delete(resource)
         if not failed:
             await session.execute(catalog.game_genres.delete().where(catalog.game_genres.c.game_id == game.id))
+            await session.execute(delete(catalog.TagTranslation).where(catalog.TagTranslation.game_id == game.id))
             await session.execute(delete(catalog.Tag).where(catalog.Tag.game_id == game.id))
             await session.execute(delete(catalog.TagGroup).where(catalog.TagGroup.game_id == game.id))
             await session.execute(account.game_and_author.delete().where(account.game_and_author.c.game_id == game.id))

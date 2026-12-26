@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from opentelemetry import trace
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import aliased, joinedload, load_only
@@ -35,6 +35,7 @@ from open_workshop_manager.api_models import (
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
     serialize_tag_group,
@@ -745,6 +746,7 @@ async def _update_game_mod_count(session, game_id: int, delta: int) -> None:
 
 @router.get(
     "/mods",
+    dependencies=[Depends(tag_language)],
     tags=["Mod"],
     summary="List mods",
     description=(
@@ -1099,6 +1101,7 @@ async def list_mods(
 
 @router.get(
     "/mods/feed",
+    dependencies=[Depends(tag_language)],
     tags=["Mod"],
     summary="Contextual size hints for the mod catalog",
     description=(
@@ -1218,6 +1221,7 @@ async def get_mod_feed(
 
 @router.get(
     "/mods/{mod_id}",
+    dependencies=[Depends(tag_language)],
     tags=["Mod"],
     summary="Get mod",
     description=(
@@ -1738,6 +1742,7 @@ async def download_url(request: Request, mod_id: int) -> ModDownloadUrlRead:
 
 @router.get(
     "/mods/{mod_id}/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Mod", "Tag"],
     summary="List mod tags",
     description="Returns all tags attached to a mod.",

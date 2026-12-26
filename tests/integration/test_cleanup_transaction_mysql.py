@@ -25,7 +25,7 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.fail("test requires the local isolated ow_test_txn_atomicity database")
         self.engine = create_async_engine(url)
         self.account_tables = [account.RightsSet.__table__, account.Account.__table__, account.mod_and_author]
-        self.catalog_tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__,
+        self.catalog_tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__, catalog.TagTranslation.__table__,
                                catalog.Mod.__table__, catalog.UploadJob.__table__, catalog.mods_tags,
                                catalog.mods_dependencies, catalog.mods_conflicts]
         async with self.engine.begin() as conn:
@@ -40,7 +40,7 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
             session.add(catalog.Game(id=1, name="game", type="game", source="local",
                                      mods_downloads=0, mods_count=0))
             await session.flush()
-            session.add(catalog.Tag(id=1, name="tag", game_id=1))
+            session.add(catalog.Tag(language="en", id=1, name="tag", game_id=1))
             for mod_id in (1, 2):
                 session.add(catalog.Mod(id=mod_id, name="draft", size_direct=0, size_torrent=0, rating=0, condition=1,
                                         public=0, source="local", downloads=0, adult=False,

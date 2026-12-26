@@ -6,9 +6,13 @@ import datetime
 import re
 from typing import Literal
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, update
 
+from sqlalchemy.orm import joinedload
+
+from open_workshop_manager.mods.tag_names import tag_language
+from open_workshop_manager.mods.tag_serialization import serialize_tag
 from open_workshop_manager import reputation, standarts, tools
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
@@ -29,7 +33,6 @@ from open_workshop_manager.api_models import (
     ModpackModsUpsert,
     RatingVoteUpsert,
     TagListResponse,
-    TagGroupRead,
     ResourceRead,
     TagRead,
     stringify_source_id,
@@ -347,47 +350,16 @@ async def _load_modpack_tags(
     if not modpack_ids:
         return {}
 
-    tag_table = catalog.Tag.__table__
-    group_table = catalog.TagGroup.__table__
     result = await session.execute(
-        select(
-            catalog.modpacks_tags.c.modpack_id,
-            tag_table.c.id,
-            tag_table.c.name,
-            tag_table.c.game_id,
-            group_table.c.id,
-            group_table.c.name,
-        )
-        .select_from(
-            catalog.modpacks_tags.join(
-                tag_table,
-                tag_table.c.id == catalog.modpacks_tags.c.tag_id,
-            ).outerjoin(
-                group_table,
-                group_table.c.id == tag_table.c.group_id,
-            )
-        )
+        select(catalog.modpacks_tags.c.modpack_id, catalog.Tag)
+        .join(catalog.Tag, catalog.Tag.id == catalog.modpacks_tags.c.tag_id)
+        .options(joinedload(catalog.Tag.group))
         .where(catalog.modpacks_tags.c.modpack_id.in_(modpack_ids))
-        .order_by(
-            catalog.modpacks_tags.c.modpack_id.asc(),
-            tag_table.c.name.asc(),
-            tag_table.c.id.asc(),
-        )
+        .order_by(catalog.modpacks_tags.c.modpack_id, catalog.Tag.name, catalog.Tag.id)
     )
-
     tags_by_modpack: dict[int, list[TagRead]] = {modpack_id: [] for modpack_id in modpack_ids}
-    for row in result.all():
-        modpack_id, tag_id, tag_name, tag_game_id, group_id, group_name = row
-        tags_by_modpack.setdefault(int(modpack_id), []).append(
-            TagRead(
-                id=int(tag_id),
-                name=str(tag_name),
-                game_id=int(tag_game_id),
-                group=TagGroupRead(id=int(group_id), name=str(group_name), game_id=int(tag_game_id))
-                if group_id is not None
-                else None,
-            )
-        )
+    for modpack_id, tag in result.all():
+        tags_by_modpack[int(modpack_id)].append(serialize_tag(tag))
     return tags_by_modpack
 
 
@@ -595,6 +567,7 @@ async def _store_modpack_mods(
 
 @router.get(
     "/modpacks",
+    dependencies=[Depends(tag_language)],
     tags=["Modpack"],
     summary="List modpacks",
     description=(
@@ -789,6 +762,7 @@ async def list_modpacks(
 
 @router.get(
     "/modpacks/{modpack_id}",
+    dependencies=[Depends(tag_language)],
     tags=["Modpack"],
     summary="Get modpack",
     description=(
@@ -855,6 +829,7 @@ async def get_modpack_mods(request: Request, modpack_id: int) -> ModpackModsRead
 
 @router.get(
     "/modpacks/{modpack_id}/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Modpack", "Tag"],
     summary="List modpack tags",
     description="Returns all tags attached to a modpack.",

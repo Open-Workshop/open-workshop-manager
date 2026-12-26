@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
@@ -25,6 +25,7 @@ from open_workshop_manager.api_models import (
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import serialize_tag
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager.sql_logic import sql_account as account
@@ -259,6 +260,7 @@ async def _serialize_game_with_includes(
 
 @router.get(
     "/games",
+    dependencies=[Depends(tag_language)],
     tags=["Game"],
     summary="List games",
     description=(
@@ -382,6 +384,7 @@ async def list_games(
 
 @router.get(
     "/games/{game_id}",
+    dependencies=[Depends(tag_language)],
     tags=["Game"],
     summary="Get game",
     description=(

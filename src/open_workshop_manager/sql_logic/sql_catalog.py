@@ -5,6 +5,7 @@ import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -19,7 +20,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
-from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.dialects.mysql import LONGTEXT, VARCHAR
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, foreign, mapped_column, relationship
 
@@ -376,19 +377,49 @@ class Genre(Base):  # Жанры для игр
     name: Mapped[str] = mapped_column(String(128))
 
 
+class TagTranslation(Base):
+    """Index each actual name once, including the original."""
+    __tablename__ = "tag_translations"
+    __table_args__ = (
+        ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"]),
+        ForeignKeyConstraint(["group_id", "game_id"], ["tag_groups.id", "tag_groups.game_id"]),
+        CheckConstraint("language IN ('ru','en','zh','all')", name="ck_translation_language"),
+        CheckConstraint("(tag_id IS NULL) <> (group_id IS NULL)", name="ck_translation_owner"),
+        UniqueConstraint("tag_id", "language", name="uq_translation_tag"),
+        UniqueConstraint("group_id", "language", name="uq_translation_group"),
+        UniqueConstraint("game_id", "language", "normalized_text", name="uq_translation_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tag_id: Mapped[int | None] = mapped_column(Integer)
+    group_id: Mapped[int | None] = mapped_column(Integer)
+    game_id: Mapped[int] = mapped_column(Integer)
+    language: Mapped[str] = mapped_column(String(3))
+    text: Mapped[str] = mapped_column(String(128))
+    normalized_text: Mapped[str] = mapped_column(
+        String(384).with_variant(VARCHAR(384, charset="utf8mb4", collation="utf8mb4_bin"), "mysql")
+    )
+
+
 class TagGroup(Base):
     __tablename__ = "tag_groups"
-    __table_args__ = (UniqueConstraint("id", "game_id", name="uq_tag_groups_id_game"),)
+    __table_args__ = (
+        UniqueConstraint("id", "game_id", name="uq_tag_groups_id_game"),
+        CheckConstraint("language IN ('ru','en','zh','all')", name="ck_tag_groups_language"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128))
+    language: Mapped[str] = mapped_column(String(3), nullable=False)
+    labels: Mapped[list[TagTranslation]] = relationship(viewonly=True, lazy="selectin")
 
 
 class Tag(Base):  # Теги для модов
     __tablename__ = "tags"
     __table_args__ = (
         UniqueConstraint("id", "game_id", name="uq_tags_id_game"),
+        CheckConstraint("language IN ('ru','en','zh','all')", name="ck_tags_language"),
         ForeignKeyConstraint(
             ["group_id", "game_id"], ["tag_groups.id", "tag_groups.game_id"],
             name="fk_tags_group_game",
@@ -398,6 +429,8 @@ class Tag(Base):  # Теги для модов
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(128))
+    language: Mapped[str] = mapped_column(String(3), nullable=False)
+    labels: Mapped[list[TagTranslation]] = relationship(viewonly=True, lazy="selectin")
     group_id: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pydantic import ValidationError
 from fastapi import Response
 from sqlalchemy import create_engine, event, insert, select, update
 from sqlalchemy.exc import IntegrityError
@@ -14,12 +15,14 @@ from tests.test_mod_query_batches import AsyncSessionAdapter
 from open_workshop_manager.api_models import (
     TagCreate,
     TagGroupCreate,
+    TagGroupPatch,
     TagMerge,
     TagPatch,
 )
 from open_workshop_manager.association import api_association_control
 from open_workshop_manager.modpacks import api_modpack
 from open_workshop_manager.mods import api_tag, api_tag_group
+from open_workshop_manager.mods.tag_names import requested_language
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager import standarts, tools
 
@@ -36,7 +39,7 @@ def db():
         catalog.Game.__table__,
         catalog.Mod.__table__,
         catalog.TagGroup.__table__,
-        catalog.Tag.__table__,
+        catalog.Tag.__table__, catalog.TagTranslation.__table__,
         catalog.mods_tags,
         catalog.Modpack.__table__,
         catalog.modpacks_tags,
@@ -119,24 +122,24 @@ def test_game_admin_creates_tags_only_for_authorized_game(db):
             patch.object(tools, "require_access_right", side_effect=require_right),
         ):
             group = await api_tag_group.create_tag_group(
-                Response(), request, TagGroupCreate(name="Type", game_id=1)
+                Response(), request, TagGroupCreate(language="en", name="Type", game_id=1)
             )
             tag = await api_tag.create_tag(
                 Response(),
                 request,
-                TagCreate(name="Adventure", game_id=1, group_id=group.id),
+                TagCreate(language="en", name="Adventure", game_id=1, group_id=group.id),
             )
             assert tag.game_id == 1 and tag.group.game_id == 1
             with pytest.raises(standarts.ForbiddenError):
                 await api_tag.create_tag(
-                    Response(), request, TagCreate(name="No", game_id=2)
+                    Response(), request, TagCreate(language="en", name="No", game_id=2)
                 )
             with pytest.raises(standarts.ConflictError):
                 # The caller can manage game 1, but cannot move a game-2 group into it.
-                db.add(catalog.TagGroup(id=42, name="Other", game_id=2))
+                db.add(catalog.TagGroup(language="en", id=42, name="Other", game_id=2))
                 db.commit()
                 await api_tag.create_tag(
-                    Response(), request, TagCreate(name="No", game_id=1, group_id=42)
+                    Response(), request, TagCreate(language="en", name="No", game_id=1, group_id=42)
                 )
 
     asyncio.run(check())
@@ -148,8 +151,8 @@ def test_cross_game_tag_and_merge_are_rejected(db):
     adapter = AsyncSessionAdapter(db)
     db.add_all(
         [
-            catalog.Tag(id=1, name="First", game_id=1),
-            catalog.Tag(id=2, name="Second", game_id=2),
+            catalog.Tag(language="en", id=1, name="First", game_id=1),
+            catalog.Tag(language="en", id=2, name="Second", game_id=2),
         ]
     )
     db.commit()
@@ -164,7 +167,7 @@ def test_cross_game_tag_and_merge_are_rejected(db):
             patch.object(api_modpack.tools, "access_modpacks", AsyncMock()),
         ):
             with pytest.raises(standarts.ConflictError):
-                await api_tag.merge_tags(Response(), request, TagMerge(tags=[1, 2]))
+                await api_tag.merge_tags(Response(), request, TagMerge(language="en", tags=[1, 2]))
             with pytest.raises(standarts.ConflictError):
                 await api_association_control.add_mod_tag(request, 10, 2)
             with pytest.raises(standarts.ConflictError):
@@ -182,14 +185,14 @@ def test_cross_game_tag_and_merge_are_rejected(db):
 def test_database_rejects_cross_game_references(db):
     db.add_all(
         [
-            catalog.TagGroup(id=42, name="Other", game_id=2),
-            catalog.Tag(id=2, name="Other", game_id=2),
+            catalog.TagGroup(language="en", id=42, name="Other", game_id=2),
+            catalog.Tag(language="en", id=2, name="Other", game_id=2),
         ]
     )
     db.commit()
     with pytest.raises(IntegrityError):
         db.execute(
-            insert(catalog.Tag).values(id=3, name="Bad group", game_id=1, group_id=42)
+            insert(catalog.Tag).values(language="en", id=3, name="Bad group", game_id=1, group_id=42)
         )
     db.rollback()
     with pytest.raises(IntegrityError):
@@ -203,7 +206,7 @@ def test_database_rejects_cross_game_references(db):
 
 
 def test_database_rejects_changing_a_tagged_mod_to_another_game(db):
-    db.add(catalog.Tag(id=1, name="First", game_id=1))
+    db.add(catalog.Tag(language="en", id=1, name="First", game_id=1))
     db.commit()
     db.execute(insert(catalog.mods_tags).values(mod_id=10, tag_id=1, game_id=1))
     db.execute(insert(catalog.modpacks_tags).values(modpack_id=20, tag_id=1, game_id=1))
@@ -221,8 +224,8 @@ def test_database_rejects_changing_a_tagged_mod_to_another_game(db):
 def test_merge_keeps_one_link_for_each_mod_and_modpack(db):
     db.add_all(
         [
-            catalog.Tag(id=1, name="First", game_id=1),
-            catalog.Tag(id=2, name="Second", game_id=1),
+            catalog.Tag(language="en", id=1, name="First", game_id=1),
+            catalog.Tag(language="en", id=2, name="Second", game_id=1),
         ]
     )
     db.commit()
@@ -252,7 +255,7 @@ def test_merge_keeps_one_link_for_each_mod_and_modpack(db):
             patch.object(tools, "require_access_right"),
         ):
             merged = await api_tag.merge_tags(
-                Response(), request, TagMerge(tags=[1, 2])
+                Response(), request, TagMerge(language="en", tags=[1, 2])
             )
         assert db.execute(select(catalog.mods_tags)).all() == [(10, merged.id, 1)]
         assert db.execute(select(catalog.modpacks_tags)).all() == [(20, merged.id, 1)]
@@ -263,7 +266,7 @@ def test_merge_keeps_one_link_for_each_mod_and_modpack(db):
 
 
 def test_ungrouped_tag_creation_and_group_removal_keep_game(db):
-    db.add(catalog.TagGroup(id=42, name="Type", game_id=1))
+    db.add(catalog.TagGroup(language="en", id=42, name="Type", game_id=1))
     db.commit()
     adapter = AsyncSessionAdapter(db)
     request = SimpleNamespace(url="http://test/tags")
@@ -276,10 +279,10 @@ def test_ungrouped_tag_creation_and_group_removal_keep_game(db):
             patch.object(tools, "require_access_right"),
         ):
             plain = await api_tag.create_tag(
-                Response(), request, TagCreate(name="Plain", game_id=1)
+                Response(), request, TagCreate(language="en", name="Plain", game_id=1)
             )
             grouped = await api_tag.create_tag(
-                Response(), request, TagCreate(name="Grouped", game_id=1, group_id=42)
+                Response(), request, TagCreate(language="en", name="Grouped", game_id=1, group_id=42)
             )
             updated = await api_tag.patch_tag(
                 request, grouped.id, TagPatch(group_id=None)
@@ -294,10 +297,10 @@ def test_ungrouped_tag_creation_and_group_removal_keep_game(db):
 def test_game_tag_list_contains_grouped_and_ungrouped(db):
     db.add_all(
         [
-            catalog.TagGroup(id=1, name="Type", game_id=1),
-            catalog.Tag(id=1, name="Grouped", game_id=1, group_id=1),
-            catalog.Tag(id=2, name="Ungrouped", game_id=1),
-            catalog.Tag(id=3, name="Other game", game_id=2),
+            catalog.TagGroup(language="en", id=1, name="Type", game_id=1),
+            catalog.Tag(language="en", id=1, name="Grouped", game_id=1, group_id=1),
+            catalog.Tag(language="en", id=2, name="Ungrouped", game_id=1),
+            catalog.Tag(language="en", id=3, name="Other game", game_id=2),
         ]
     )
     db.commit()
@@ -330,3 +333,178 @@ def test_game_tag_list_contains_grouped_and_ungrouped(db):
         assert [tag.id for tag in ungrouped["items"]] == [2]
 
     asyncio.run(check())
+
+
+def test_create_requires_explicit_language():
+    for model in (TagCreate, TagGroupCreate):
+        for extra in ({}, {"language": None}, {"language": ""}, {"language": "und"}):
+            with pytest.raises(ValidationError):
+                model(game_id=1, name="Test", **extra)
+    with pytest.raises(ValidationError):
+        TagMerge(tags=[1, 2])
+    with pytest.raises(ValidationError):
+        TagPatch(language=None)
+
+
+@pytest.fixture
+def tag_admin(db):
+    with (
+        patch.object(
+            catalog, "AsyncSessionLocal", return_value=AsyncSessionAdapter(db)
+        ),
+        patch.object(api_tag, "require_game_tag_access", AsyncMock()),
+        patch.object(api_tag_group, "require_game_tag_access", AsyncMock()),
+    ):
+        yield SimpleNamespace(url="http://test/tags")
+
+
+@pytest.mark.asyncio
+async def test_tag_group_and_tag_translations_follow_language_and_search(db, tag_admin):
+    request = tag_admin
+    group = await api_tag_group.create_tag_group(
+        Response(),
+        request,
+        TagGroupCreate(
+            name="Version",
+            language="en",
+            game_id=1,
+            translations={"ru": "Версия", "zh": "版本"},
+        ),
+    )
+    tag = await api_tag.create_tag(
+        Response(),
+        request,
+        TagCreate(
+            name="Weapon",
+            language="en",
+            game_id=1,
+            group_id=group.id,
+            translations={"ru": "Оружие", "zh": "武器"},
+        ),
+    )
+    db.expunge_all()
+    token = requested_language.set("ru")
+    try:
+        for query in ("weaPON", "оружие", "武"):
+            found = await api_tag.list_tags(
+                request,
+                page_size=20,
+                page=0,
+                name=query,
+                ids=[],
+                game_id=1,
+                ungrouped=False,
+                include=["group"],
+            )
+            assert len(found["items"]) == 1
+            item = found["items"][0]
+            assert (item.id, item.name, item.original_name) == (
+                tag.id,
+                "Оружие",
+                "Weapon",
+            )
+            assert (item.group.id, item.group.name) == (group.id, "Версия")
+        groups = await api_tag_group.list_tag_groups(
+            request, page_size=5, page=0, name="版本", game_id=1
+        )
+        assert [item["name"] for item in groups["items"]] == ["Версия"]
+    finally:
+        requested_language.reset(token)
+
+    moved = await api_tag.patch_tag(request, tag.id, TagPatch(group_id=None))
+    assert moved.name == "Weapon" and moved.translations == {
+        "ru": "Оружие",
+        "zh": "武器",
+    }
+    updated = await api_tag.patch_tag(
+        request, tag.id, TagPatch(translations={"ru": None})
+    )
+    assert updated.translations == {"zh": "武器"}
+    changed = await api_tag_group.patch_tag_group(
+        request, group.id, TagGroupPatch(translations={"zh": "游戏版本"})
+    )
+    assert changed.translations == {"ru": "Версия", "zh": "游戏版本"}
+    await api_tag_group.delete_tag_group(request, group.id)
+    await api_tag.delete_tag(request, tag.id)
+    assert db.scalars(select(catalog.TagTranslation)).all() == []
+
+
+@pytest.mark.asyncio
+async def test_unique_names_are_checked_on_write_across_kinds_and_all_languages(
+    db, tag_admin
+):
+    async def create(language, name, game=1):
+        return await api_tag.create_tag(
+            Response(), tag_admin, TagCreate(name=name, language=language, game_id=game)
+        )
+
+    first = await create("en", "Straße Café")
+    second = await create("ru", "STRASSE   Café")
+    await create("en", "Straße Café", game=2)
+    assert first.id != second.id
+    for language in ("all", "en"):
+        with pytest.raises(standarts.ConflictError) as error:
+            await api_tag_group.create_tag_group(
+                Response(),
+                tag_admin,
+                TagGroupCreate(
+                    game_id=1, language=language, name="  STRASSE  Cafe\u0301  "
+                ),
+            )
+        assert error.value.problem.code == "TAG_NAME_CONFLICT"
+        assert error.value.problem.context["tag_id"] in (first.id, second.id)
+        db.rollback()
+
+    common = await create("all", "1.6")
+    assert (
+        len(
+            db.scalars(
+                select(catalog.TagTranslation).where(
+                    catalog.TagTranslation.tag_id == common.id
+                )
+            ).all()
+        )
+        == 1
+    )
+    for language in ("ru", "en", "zh", "all"):
+        with pytest.raises(standarts.ConflictError):
+            await create(language, "1.6")
+        db.rollback()
+    with pytest.raises(standarts.ConflictError):
+        await api_tag.patch_tag(
+            tag_admin, first.id, TagPatch(translations={"zh": "1.6"})
+        )
+    db.rollback()
+    found = await api_tag.list_tags(
+        tag_admin,
+        page_size=20,
+        page=0,
+        name="STRASSE",
+        ids=[],
+        game_id=1,
+        ungrouped=False,
+        include=[],
+    )
+    assert {item.id for item in found["items"]} == {first.id, second.id}
+
+
+@pytest.mark.asyncio
+async def test_reclassify_and_merge_keep_manual_translations(db, tag_admin):
+    first = await api_tag.create_tag(
+        Response(), tag_admin, TagCreate(name="Weapon", language="all", game_id=1)
+    )
+    second = await api_tag.create_tag(
+        Response(), tag_admin, TagCreate(name="武器", language="zh", game_id=1)
+    )
+    await api_tag.patch_tag(
+        tag_admin, first.id, TagPatch(language="en", translations={"ru": "Оружие"})
+    )
+    merged = await api_tag.merge_tags(
+        Response(), tag_admin, TagMerge(language="en", tags=[first.id, second.id])
+    )
+    assert merged.translations == {"ru": "Оружие", "zh": "武器"}
+    assert merged.language == "en"
+    assert len(db.scalars(select(catalog.TagTranslation)).all()) == 3
+    shared = await api_tag.patch_tag(tag_admin, merged.id, TagPatch(language="all"))
+    assert not shared.translations and shared.name == "Weapon"
+    assert len(db.scalars(select(catalog.TagTranslation)).all()) == 1

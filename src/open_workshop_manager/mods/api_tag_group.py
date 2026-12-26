@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import joinedload
 
@@ -19,7 +19,9 @@ from open_workshop_manager.api_models import (
     TagGroupRead,
     TagListResponse,
 )
+from open_workshop_manager.games import deletion
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import NAME_CONFLICT, tag_language, name_filter, save_names
 from open_workshop_manager.mods.tag_serialization import serialize_tag, serialize_tag_group
 from open_workshop_manager.mods.tag_permissions import require_game_tag_access
 from open_workshop_manager.sql_logic import sql_catalog as catalog
@@ -81,6 +83,7 @@ async def _group_game_id(request: Request, group_id: int) -> int:
 
 @router.get(
     "/tag-groups",
+    dependencies=[Depends(tag_language)],
     tags=["Tag Group"],
     summary="List tag groups",
     description="Returns a paginated list of tag groups with optional name and game filters.",
@@ -110,7 +113,7 @@ async def list_tag_groups(
         list_stmt = select(catalog.TagGroup)
 
         if name:
-            condition = catalog.TagGroup.name.ilike(f"%{name}%")
+            condition = name_filter(catalog.TagGroup, name)
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -135,6 +138,7 @@ async def list_tag_groups(
 
 @router.get(
     "/tag-groups/{group_id}",
+    dependencies=[Depends(tag_language)],
     tags=["Tag Group"],
     summary="Get tag group",
     description="Returns a single tag group by ID.",
@@ -156,6 +160,7 @@ async def get_tag_group(request: Request, group_id: int) -> TagGroupRead:
 
 @router.get(
     "/tag-groups/{group_id}/tags",
+    dependencies=[Depends(tag_language)],
     tags=["Tag Group", "Tag"],
     summary="List tag group tags",
     description="Returns a paginated list of tags in a tag group.",
@@ -196,7 +201,7 @@ async def list_tag_group_tags(
         )
 
         if name:
-            condition = catalog.Tag.name.ilike(f"%{name}%")
+            condition = name_filter(catalog.Tag, name)
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -232,7 +237,7 @@ async def list_tag_group_tags(
     response_model=TagGroupRead,
     response_model_exclude_none=True,
     response_description="Created tag group resource.",
-    responses={403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC},
+    responses={409: NAME_CONFLICT, 403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC},
 )
 async def create_tag_group(
     response: Response,
@@ -242,11 +247,11 @@ async def create_tag_group(
     await require_game_tag_access(request, payload.game_id)
 
     async with catalog.AsyncSessionLocal() as session:
-        from open_workshop_manager.games.deletion import require_active_game
-        await require_active_game(session, payload.game_id, request)
-        group = catalog.TagGroup(name=payload.name, game_id=payload.game_id)
+        await deletion.require_active_game(session, payload.game_id, request)
+        group = catalog.TagGroup(name=payload.name, language=payload.language, game_id=payload.game_id)
         session.add(group)
         await session.flush()
+        await save_names(session, group, payload)
         await session.commit()
         response.headers["Location"] = f"/tag-groups/{group.id}"
         return serialize_tag_group(group)
@@ -262,6 +267,7 @@ async def create_tag_group(
     response_model_exclude_none=True,
     response_description="Updated tag group resource.",
     responses={
+        409: NAME_CONFLICT,
         403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
         404: TAG_GROUP_NOT_FOUND_RESPONSE,
     },
@@ -284,12 +290,15 @@ async def patch_tag_group(
     )
 
     async with catalog.AsyncSessionLocal() as session:
+        await deletion.require_active_game(session, game_id, request)
         group = await session.get(catalog.TagGroup, group_id)
         if group is None:
             _raise_tag_group_not_found(request)
 
-        for key, value in data.items():
-            setattr(group, key, value)
+        if "name" in data:
+            group.name = data["name"]
+        if data.keys() & {"name", "translations", "language"}:
+            await save_names(session, group, payload)
         await session.commit()
         return serialize_tag_group(group)
 
@@ -311,6 +320,7 @@ async def delete_tag_group(request: Request, group_id: int) -> Response:
     await require_game_tag_access(request, game_id)
 
     async with catalog.AsyncSessionLocal() as session:
+        await deletion.require_active_game(session, game_id, request)
         group = await session.get(catalog.TagGroup, group_id)
         if group is None:
             _raise_tag_group_not_found(request)
@@ -319,6 +329,9 @@ async def delete_tag_group(request: Request, group_id: int) -> Response:
         if tag_id is not None:
             _raise_tag_group_not_empty(request)
 
+        await session.execute(
+            delete(catalog.TagTranslation).where(catalog.TagTranslation.group_id == group_id)
+        )
         await session.execute(delete(catalog.TagGroup).where(catalog.TagGroup.id == group_id))
         await session.commit()
 
