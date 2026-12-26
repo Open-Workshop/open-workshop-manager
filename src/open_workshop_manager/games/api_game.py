@@ -20,13 +20,12 @@ from open_workshop_manager.api_models import (
     GameListResponse,
     GamePatch,
     GameRead,
-    GenreRead,
     ResourceRead,
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.tag_names import tag_language
-from open_workshop_manager.mods.tag_serialization import serialize_tag
+from open_workshop_manager.mods.tag_serialization import serialize_genre, serialize_tag
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager.sql_logic import sql_account as account
 
@@ -236,7 +235,7 @@ async def _serialize_game_with_includes(
                 .order_by(catalog.Genre.name)
             )
         ).scalars().all()
-        payload["genres"] = [GenreRead(id=int(item.id), name=item.name).model_dump(mode="json") for item in genres]
+        payload["genres"] = [serialize_genre(item).model_dump(mode="json", exclude_none=True) for item in genres]
 
     if "tags" in include:
         tags = preloaded["tags"] if preloaded is not None else await _load_game_tags(session, row.id)

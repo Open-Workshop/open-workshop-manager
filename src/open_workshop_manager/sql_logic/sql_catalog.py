@@ -369,12 +369,34 @@ class ProviderAvatarImport(Base):
     next_attempt_at: Mapped[datetime.datetime] = mapped_column(DateTime().with_variant(MySQLDateTime(fsp=6), "mysql"), nullable=False, default=lambda: datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None), index=True)
 
 
-# Теги
-class Genre(Base):  # Жанры для игр
+class GenreTranslation(Base):
+    """Genres are shared by all games, so the name index is global."""
+    __tablename__ = "genre_translations"
+    __table_args__ = (
+        CheckConstraint("language IN ('ru','en','zh','all')", name="ck_genre_translation_language"),
+        UniqueConstraint("genre_id", "language", name="uq_genre_translation_owner"),
+        UniqueConstraint("language", "normalized_text", name="uq_genre_translation_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    genre_id: Mapped[int] = mapped_column(ForeignKey("genres.id", ondelete="CASCADE"))
+    language: Mapped[str] = mapped_column(String(3))
+    text: Mapped[str] = mapped_column(String(128))
+    normalized_text: Mapped[str] = mapped_column(
+        String(384).with_variant(VARCHAR(384, charset="utf8mb4", collation="utf8mb4_bin"), "mysql")
+    )
+
+
+class Genre(Base):
     __tablename__ = "genres"
+    __table_args__ = (
+        CheckConstraint("language IN ('ru','en','zh','all')", name="ck_genres_language"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(128))
+    language: Mapped[str] = mapped_column(String(3), nullable=False)
+    labels: Mapped[list[GenreTranslation]] = relationship(viewonly=True, lazy="selectin")
 
 
 class TagTranslation(Base):

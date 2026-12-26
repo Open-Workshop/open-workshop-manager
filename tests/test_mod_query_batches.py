@@ -119,6 +119,7 @@ class ModBatchQueryTests(unittest.TestCase):
         catalog.Mod.__table__.create(self.engine)
         catalog.Modpack.__table__.create(self.engine)
         catalog.Genre.__table__.create(self.engine)
+        catalog.GenreTranslation.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
         request = SimpleNamespace(url="http://test/games/1")
         access = SimpleNamespace(delete=SimpleNamespace(value=True))
@@ -276,10 +277,11 @@ class ModBatchQueryTests(unittest.TestCase):
 
     def test_game_batch_matches_single_game_results(self):
         catalog.Genre.__table__.create(self.engine)
+        catalog.GenreTranslation.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
         with self.engine.begin() as connection:
             connection.execute(insert(catalog.Game), [dict(id=2, name="Other", type="game", mods_count=0, mods_downloads=0, source="local")])
-            connection.execute(insert(catalog.Genre), [dict(id=1, name="Action")])
+            connection.execute(insert(catalog.Genre), [dict(language="en", id=1, name="Action")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1)])
             connection.execute(insert(catalog.Tag), [dict(language="en", id=3, name="Zulu", group_id=None, game_id=2)])
             connection.execute(insert(catalog.Resource), [dict(id=3, type="image", sort_order=0, url="https://example.org/game", owner_type="games", owner_id=1)])
@@ -297,17 +299,18 @@ class ModBatchQueryTests(unittest.TestCase):
             finally:
                 event.remove(self.engine, "before_cursor_execute", count)
             self.assertEqual(actual, original)
-            self.assertEqual(len(statements), 5)  # includes two batched label queries
+            self.assertEqual(len(statements), 6)  # one label query each for genres, tags and groups
         asyncio.run(check())
 
     def test_association_maps_batch_filter_and_preserve_access_checks(self):
         catalog.Mod.__table__.create(self.engine)
         catalog.Genre.__table__.create(self.engine)
+        catalog.GenreTranslation.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
         with self.engine.begin() as connection:
             for mod_id in (1, 2):
                 connection.exec_driver_sql("INSERT INTO mods (id, name, size_direct, rating, `condition`, public, source, downloads, adult) VALUES (?, 'x', 0, 0, 0, 0, 'local', 0, 0)", (mod_id,))
-            connection.execute(insert(catalog.Genre), [dict(id=1, name="Action"), dict(id=2, name="Strategy")])
+            connection.execute(insert(catalog.Genre), [dict(language="en", id=1, name="Action"), dict(language="en", id=2, name="Strategy")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1), dict(game_id=1, genre_id=2), dict(game_id=2, genre_id=2)])
         async def check():
             request = SimpleNamespace(url="http://test/")
@@ -321,7 +324,7 @@ class ModBatchQueryTests(unittest.TestCase):
                 values = await api_association_getter.get_game_genres_map(request, [1, 2, 3], [2], True)
                 self.assertEqual(values, {"items_by_game_id": {"1": [2], "2": [2], "3": []}})
                 genres = await api_association_getter.get_game_genres_map(request, [1, 2], [1], False)
-                self.assertEqual(genres, {"items_by_game_id": {"1": [{"id": 1, "name": "Action"}], "2": []}})
+                self.assertEqual(genres, {"items_by_game_id": {"1": [{"id": 1, "name": "Action", "language": "en"}], "2": []}})
         asyncio.run(check())
 
     def test_cleanup_batches_only_expired_unfinished_empty_resources(self):
@@ -482,9 +485,10 @@ class ModBatchQueryTests(unittest.TestCase):
 
     def test_static_association_routes_are_not_shadowed_by_id_routes(self):
         catalog.Genre.__table__.create(self.engine)
+        catalog.GenreTranslation.__table__.create(self.engine)
         catalog.game_genres.create(self.engine)
         with self.engine.begin() as connection:
-            connection.execute(insert(catalog.Genre), [dict(id=1, name="Action")])
+            connection.execute(insert(catalog.Genre), [dict(language="en", id=1, name="Action")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1)])
         with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter):
             client = TestClient(app_main.app)

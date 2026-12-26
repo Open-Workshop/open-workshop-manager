@@ -8,10 +8,10 @@ from sqlalchemy.orm import joinedload
 
 from open_workshop_manager import standarts, tools
 from open_workshop_manager.api_helpers import make_list_response, unique_ints
-from open_workshop_manager.api_models import GenreListResponse, GenreRead, TagListResponse
+from open_workshop_manager.api_models import GenreListResponse, TagListResponse
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.tag_names import name_filter, tag_language
-from open_workshop_manager.mods.tag_serialization import serialize_tag
+from open_workshop_manager.mods.tag_serialization import serialize_genre, serialize_tag
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
@@ -38,7 +38,7 @@ def _raise_mod_not_found(request: Request) -> None:
 
 
 def _serialize_genres(rows) -> list[dict[str, object]]:
-    return [GenreRead(id=int(row.id), name=str(row.name)).model_dump(mode="json", exclude_none=True) for row in rows]
+    return [serialize_genre(row).model_dump(mode="json", exclude_none=True) for row in rows]
 
 
 def _serialize_tags(rows) -> list[dict[str, object]]:
@@ -48,6 +48,7 @@ def _serialize_tags(rows) -> list[dict[str, object]]:
 @router.get(
     "/games/{game_id}/genres",
     tags=["Game", "Genre", "Association"],
+    dependencies=[Depends(tag_language)],
     summary="List game genres",
     description="Returns all genres associated with a game.",
     status_code=200,
@@ -206,6 +207,7 @@ async def get_mod_tags_map(
 @router.get(
     "/games/genres",
     tags=["Game", "Genre", "Association"],
+    dependencies=[Depends(tag_language)],
     summary="Map game genres",
     description="Returns genres grouped by game ID, optionally filtered to specific genres.",
     status_code=200,
@@ -240,7 +242,7 @@ async def get_game_genres_map(
         if genre_ids:
             query = query.where(catalog.Genre.id.in_(genre_ids))
         for game_id, genre in (await session.execute(query)).all():
-            item = int(genre) if only_ids else GenreRead(id=int(genre.id), name=str(genre.name)).model_dump(mode="json", exclude_none=True)
+            item = int(genre) if only_ids else serialize_genre(genre).model_dump(mode="json", exclude_none=True)
             result[str(game_id)].append(item)
 
     return {"items_by_game_id": result}

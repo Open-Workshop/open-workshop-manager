@@ -6,8 +6,12 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import NoInspectionAvailable
 
 from open_workshop_manager.mods.tag_names import read_names
-from open_workshop_manager.api_models import TagGroupRead, TagRead
+from open_workshop_manager.api_models import GenreRead, TagGroupRead, TagRead
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+
+
+def serialize_genre(genre: catalog.Genre) -> GenreRead:
+    return GenreRead(id=int(genre.id), **read_names(genre))
 
 
 def serialize_tag_group(group: catalog.TagGroup) -> TagGroupRead:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import delete, func, select
 
 from open_workshop_manager import standarts, tools
@@ -11,8 +11,15 @@ from open_workshop_manager.api_helpers import (
     ensure_non_empty_patch,
     make_list_response,
 )
-from open_workshop_manager.api_models import GenreCreate, GenreListResponse, GenrePatch, GenreRead
+from open_workshop_manager.api_models import (
+    GenreCreate,
+    GenreListResponse,
+    GenrePatch,
+    GenreRead,
+)
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.tag_names import name_filter, save_names, tag_language
+from open_workshop_manager.mods.tag_serialization import serialize_genre
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
@@ -28,8 +35,22 @@ GENRE_NOT_FOUND_RESPONSE = standarts.response_spec(
 )
 
 
-def _serialize_genre(genre: catalog.Genre) -> GenreRead:
-    return GenreRead(id=int(genre.id), name=str(genre.name))
+GENRE_CONFLICT_RESPONSE = standarts.response_spec(
+    standarts.build_problem(
+        409,
+        title="Conflict",
+        code="GENRE_NAME_CONFLICT",
+        detail="This genre name is already in use for this language.",
+    ),
+    "A source name or translation conflicts with another genre.",
+)
+
+
+async def _lock_genres(session):
+    # Shared names must not race with translations even on different genres.
+    await session.execute(
+        select(catalog.Genre.id).order_by(catalog.Genre.id).with_for_update()
+    )
 
 
 async def _ensure_genre_crud_access(request: Request, right_name: str) -> None:
@@ -44,6 +65,7 @@ async def _ensure_genre_crud_access(request: Request, right_name: str) -> None:
 @router.get(
     "/genres",
     tags=["Genre"],
+    dependencies=[Depends(tag_language)],
     summary="List genres",
     description="Returns a paginated list of genres with optional name and ID filters.",
     status_code=200,
@@ -63,16 +85,18 @@ async def list_genres(
     name: str | None = Query(
         default=None,
         max_length=LIMITS.genre.name_max,
-        description="Case-insensitive substring filter for the genre name.",
+        description="Case-insensitive substring filter across all names and translations.",
     ),
-    ids: list[int] = Query(default_factory=list, description="Limit results to these genre IDs."),
+    ids: list[int] = Query(
+        default_factory=list, description="Limit results to these genre IDs."
+    ),
 ):
     async with catalog.AsyncSessionLocal() as session:
         count_stmt = select(func.count()).select_from(catalog.Genre)
-        list_stmt = select(catalog.Genre)
+        list_stmt = select(catalog.Genre).order_by(catalog.Genre.id)
 
         if name:
-            condition = catalog.Genre.name.ilike(f"%{name}%")
+            condition = name_filter(catalog.Genre, name)
             count_stmt = count_stmt.where(condition)
             list_stmt = list_stmt.where(condition)
 
@@ -82,9 +106,13 @@ async def list_genres(
 
         total = int((await session.scalar(count_stmt)) or 0)
         offset = page * page_size
-        rows = (await session.execute(list_stmt.offset(offset).limit(page_size))).scalars().all()
+        rows = (
+            (await session.execute(list_stmt.offset(offset).limit(page_size)))
+            .scalars()
+            .all()
+        )
 
-    items = [_serialize_genre(row) for row in rows]
+    items = [serialize_genre(row) for row in rows]
     return make_list_response(
         [item.model_dump(mode="json", exclude_none=True) for item in items],
         page=page,
@@ -96,6 +124,7 @@ async def list_genres(
 @router.get(
     "/genres/{genre_id}",
     tags=["Genre"],
+    dependencies=[Depends(tag_language)],
     summary="Get genre",
     description="Returns a single genre by ID.",
     status_code=200,
@@ -117,7 +146,7 @@ async def get_genre(request: Request, genre_id: int) -> GenreRead:
             instance=str(request.url),
         )
 
-    return _serialize_genre(genre)
+    return serialize_genre(genre)
 
 
 @router.post(
@@ -129,25 +158,32 @@ async def get_genre(request: Request, genre_id: int) -> GenreRead:
     response_model=GenreRead,
     response_model_exclude_none=True,
     response_description="Created genre resource.",
-    responses={403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC},
+    responses={
+        403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
+        409: GENRE_CONFLICT_RESPONSE,
+    },
 )
-async def create_genre(response: Response, request: Request, payload: GenreCreate) -> GenreRead:
+async def create_genre(
+    response: Response, request: Request, payload: GenreCreate
+) -> GenreRead:
     await _ensure_genre_crud_access(request, "add")
 
     async with catalog.AsyncSessionLocal() as session:
-        genre = catalog.Genre(name=payload.name)
+        await _lock_genres(session)
+        genre = catalog.Genre(name=payload.name, language=payload.language)
         session.add(genre)
         await session.flush()
+        await save_names(session, genre, payload)
         await session.commit()
         response.headers["Location"] = f"/genres/{genre.id}"
-        return _serialize_genre(genre)
+        return serialize_genre(genre)
 
 
 @router.patch(
     "/genres/{genre_id}",
     tags=["Genre"],
     summary="Update genre",
-    description="Updates the genre name. Admin privileges are required.",
+    description="Updates the genre name or translations. Admin privileges are required.",
     status_code=200,
     response_model=GenreRead,
     response_model_exclude_none=True,
@@ -155,6 +191,7 @@ async def create_genre(response: Response, request: Request, payload: GenreCreat
     responses={
         403: standarts.ADMIN_FORBIDDEN_RESPONSE_SPEC,
         404: GENRE_NOT_FOUND_RESPONSE,
+        409: GENRE_CONFLICT_RESPONSE,
     },
 )
 async def patch_genre(
@@ -175,6 +212,7 @@ async def patch_genre(
     )
 
     async with catalog.AsyncSessionLocal() as session:
+        await _lock_genres(session)
         genre = await session.get(catalog.Genre, genre_id)
         if genre is None:
             raise standarts.StandardAPIError(
@@ -185,10 +223,11 @@ async def patch_genre(
                 instance=str(request.url),
             )
 
-        for key, value in data.items():
-            setattr(genre, key, value)
+        if "name" in data:
+            genre.name = payload.name
+        await save_names(session, genre, payload)
         await session.commit()
-        return _serialize_genre(genre)
+        return serialize_genre(genre)
 
 
 @router.delete(
@@ -206,6 +245,7 @@ async def delete_genre(request: Request, genre_id: int) -> Response:
     await _ensure_genre_crud_access(request, "delete")
 
     async with catalog.AsyncSessionLocal() as session:
+        await _lock_genres(session)
         genre = await session.get(catalog.Genre, genre_id)
         if genre is None:
             raise standarts.StandardAPIError(
@@ -217,7 +257,9 @@ async def delete_genre(request: Request, genre_id: int) -> Response:
             )
 
         await session.execute(
-            catalog.game_genres.delete().where(catalog.game_genres.c.genre_id == genre_id)
+            catalog.game_genres.delete().where(
+                catalog.game_genres.c.genre_id == genre_id
+            )
         )
         await session.execute(delete(catalog.Genre).where(catalog.Genre.id == genre_id))
         await session.commit()

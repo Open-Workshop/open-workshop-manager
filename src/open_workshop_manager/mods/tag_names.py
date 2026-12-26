@@ -1,4 +1,4 @@
-"""Game-scoped source names and explicit translations for tags and groups."""
+"""Source names and translations for game-scoped tags and groups and global genres."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from open_workshop_manager import standarts
 from open_workshop_manager.api_models import TagLanguage, TagNamesWrite
-from open_workshop_manager.sql_logic.sql_catalog import Tag, TagGroup, TagTranslation
+from open_workshop_manager.sql_logic.sql_catalog import (
+    Genre,
+    GenreTranslation,
+    Tag,
+    TagGroup,
+    TagTranslation,
+)
 
 LANGUAGES = get_args(TagLanguage)
 requested_language: ContextVar[str | None] = ContextVar("tag_language", default=None)
@@ -23,7 +29,7 @@ async def tag_language(
     response: Response,
     x_tag_language: TagLanguage | None = Header(
         default=None,
-        description="Display tags and groups in this language if translated.",
+        description="Display genres, tags and groups in this language if translated.",
     ),
 ):
     response.headers.add_vary_header("X-Tag-Language")
@@ -50,12 +56,13 @@ def normalize(text: str) -> str:
 
 
 def name_filter(model, query: str):
+    labels = model.labels.property.mapper.class_
     return model.labels.any(
-        TagTranslation.normalized_text.contains(normalize(query), autoescape=True)
+        labels.normalized_text.contains(normalize(query), autoescape=True)
     )
 
 
-def translations(owner: Tag | TagGroup) -> dict[str, str]:
+def translations(owner: Genre | Tag | TagGroup) -> dict[str, str]:
     return {
         row.language: row.text
         for row in getattr(owner, "labels", ())
@@ -63,7 +70,7 @@ def translations(owner: Tag | TagGroup) -> dict[str, str]:
     }
 
 
-def read_names(owner: Tag | TagGroup) -> dict:
+def read_names(owner: Genre | Tag | TagGroup) -> dict:
     names = translations(owner)
     language = requested_language.get()
     fields = {"name": owner.name}
@@ -103,19 +110,20 @@ def _merge_names(sources: list[Tag], overrides: dict, primary: str) -> dict[str,
 
 
 async def save_names(
-    session, owner: Tag | TagGroup, payload: TagNamesWrite, *, sources=None
+    session, owner: Genre | Tag | TagGroup, payload: TagNamesWrite, *, sources=None
 ):
-    """Call under the game's write lock in the same transaction as the owner change."""
+    """Call under the game or genre catalog write lock in the owner transaction."""
+    kind = "GENRE" if isinstance(owner, Genre) else "TAG"
     overrides = payload.translations or {}
     primary = payload.language or owner.language
     if primary == "all" and any(overrides.values()):
         raise standarts.BadRequestError(
-            code="TAG_SHARED_TRANSLATIONS",
+            code=f"{kind}_SHARED_TRANSLATIONS",
             detail="Shared names cannot have translations.",
         )
     if primary in overrides:
         raise standarts.BadRequestError(
-            code="TAG_SOURCE_TRANSLATION",
+            code=f"{kind}_SOURCE_TRANSLATION",
             detail="Edit the original via name, not translations.",
         )
     if primary == "all":
@@ -127,7 +135,7 @@ async def save_names(
         if primary in names and "name" not in payload.model_fields_set:
             raise standarts.ConflictError(
                 detail="This language already has a translation.",
-                code="TAG_SOURCE_CONFLICT",
+                code=f"{kind}_SOURCE_CONFLICT",
             )
         names.pop(primary, None)
         if (
@@ -149,25 +157,32 @@ async def save_names(
     rows = name_rows(primary, owner.name, names)
     if any(not row["normalized_text"] for row in rows):
         raise standarts.BadRequestError(
-            code="TAG_EMPTY_NAME", detail="A name cannot be blank."
+            code=f"{kind}_EMPTY_NAME", detail="A name cannot be blank."
         )
 
-    is_tag = isinstance(owner, Tag)
-    column = TagTranslation.tag_id if is_tag else TagTranslation.group_id
+    if isinstance(owner, Genre):
+        model = GenreTranslation
+        column = model.genre_id
+        scope = {}
+    else:
+        model = TagTranslation
+        column = model.tag_id if isinstance(owner, Tag) else model.group_id
+        scope = {"game_id": owner.game_id}
     replaced = [source.id for source in sources] if sources else [owner.id]
-    # The game lock serializes validation with create, rename, delete and merge.
-    # The unique constraint also covers independent writers.
+    # The lock also protects "all" against concurrent language-specific writes.
     match = await session.scalar(
-        select(TagTranslation)
+        select(model)
+        .filter_by(**scope)
         .where(
-            TagTranslation.game_id == owner.game_id,
             or_(
                 *(
                     and_(
-                        TagTranslation.normalized_text == row["normalized_text"],
-                        True
-                        if row["language"] == "all"
-                        else TagTranslation.language.in_((row["language"], "all")),
+                        model.normalized_text == row["normalized_text"],
+                        (
+                            True
+                            if row["language"] == "all"
+                            else model.language.in_((row["language"], "all"))
+                        ),
                     )
                     for row in rows
                 )
@@ -177,9 +192,15 @@ async def save_names(
         .limit(1)
     )
     if match:
+        if isinstance(owner, Genre):
+            detail = "This genre name is already in use for this language."
+            context = {"genre_id": match.genre_id}
+        else:
+            detail = "This name is already in use for this game and language."
+            context = {"tag_id": match.tag_id, "group_id": match.group_id}
         raise standarts.ConflictError(
-            code="TAG_NAME_CONFLICT",
-            detail="This name is already in use for this game and language.",
+            code=f"{kind}_NAME_CONFLICT",
+            detail=detail,
             context={
                 "language": match.language,
                 "text": next(
@@ -187,22 +208,13 @@ async def save_names(
                     for r in rows
                     if r["normalized_text"] == match.normalized_text
                 ),
-                "tag_id": match.tag_id,
-                "group_id": match.group_id,
+                **context,
             },
         )
 
     if sources or vars(owner).get("labels"):
-        await session.execute(delete(TagTranslation).where(column.in_(replaced)))
-    labels = [
-        TagTranslation(
-            game_id=owner.game_id,
-            tag_id=owner.id if is_tag else None,
-            group_id=None if is_tag else owner.id,
-            **row,
-        )
-        for row in rows
-    ]
+        await session.execute(delete(model).where(column.in_(replaced)))
+    labels = [model(**scope, **{column.key: owner.id}, **row) for row in rows]
     for row in labels:
         session.add(row)
     set_committed_value(owner, "labels", labels)

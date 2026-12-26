@@ -105,25 +105,6 @@ class GameListResponse(ListResponse[GameRead]):
     pass
 
 
-class GenreRead(ReadModel):
-    id: int
-    name: str
-
-
-class GenreCreate(ApiModel):
-    name: str = Field(min_length=1, max_length=LIMITS.genre.name_max)
-
-
-class GenrePatch(ApiModel):
-    name: str | None = Field(
-        default=None, min_length=1, max_length=LIMITS.genre.name_max
-    )
-
-
-class GenreListResponse(ListResponse[GenreRead]):
-    pass
-
-
 TagLanguage = Literal["ru", "en", "zh"]
 SourceLanguage = Literal["ru", "en", "zh", "all"]
 TagText = Annotated[str, Field(min_length=1, max_length=LIMITS.tag.name_max)]
@@ -149,6 +130,26 @@ class TagNamesWrite(ApiModel):
         if value is None:
             raise ValueError("Language cannot be null")
         return value
+
+
+class GenreRead(TagNamesRead):
+    id: int
+    name: str
+
+
+class GenreCreate(TagNamesWrite):
+    language: SourceLanguage
+    name: str = Field(min_length=1, max_length=LIMITS.genre.name_max)
+
+
+class GenrePatch(TagNamesWrite):
+    name: str | None = Field(
+        default=None, min_length=1, max_length=LIMITS.genre.name_max
+    )
+
+
+class GenreListResponse(ListResponse[GenreRead]):
+    pass
 
 
 class TagGroupRead(TagNamesRead):
