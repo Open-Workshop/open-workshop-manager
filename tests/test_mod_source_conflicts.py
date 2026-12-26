@@ -46,7 +46,9 @@ from open_workshop_manager.mods import api_mod
 class _SourceConflictSession:
     def __init__(self, existing_mod: object | None = None) -> None:
         self.existing_mod = existing_mod
+        self.game_source = getattr(existing_mod, "source", "steam")
         self.scalar_statements: list[object] = []
+        self.execute = AsyncMock()
         self.commit_count = 0
         self.flush_count = 0
         self.added: list[object] = []
@@ -69,7 +71,7 @@ class _SourceConflictSession:
 
     async def get(self, *args, **kwargs) -> object | None:
         if args and args[0] is api_mod.catalog.Game:
-            return SimpleNamespace(id=args[1], condition=0)
+            return SimpleNamespace(id=args[1], condition=0, source=self.game_source)
         return self.existing_mod
 
     def add(self, obj) -> None:
@@ -131,7 +133,7 @@ class ModSourceConflictTests(unittest.TestCase):
         session = _SourceConflictSession(existing_mod=_mod(condition=1))
         access_result = SimpleNamespace(
             authenticated=True,
-            owner_id=-1,
+            owner_id=7,
             add=SimpleNamespace(value=True, reason="ok", reason_code="ok"),
             anonymous_add=SimpleNamespace(value=True, reason="ok", reason_code="ok"),
         )
@@ -140,6 +142,11 @@ class ModSourceConflictTests(unittest.TestCase):
             patch.object(api_mod.catalog, "AsyncSessionLocal", return_value=session),
             patch.object(api_mod.tools, "access_mod_add", AsyncMock(return_value=access_result)),
             patch.object(api_mod.tools, "check_game_exists", AsyncMock(return_value=True)),
+            patch.object(
+                api_mod.tools,
+                "access_game_action",
+                AsyncMock(return_value=self.game_access(True)),
+            ),
         ):
             response = self.client.post(
                 "/mods",
@@ -159,8 +166,58 @@ class ModSourceConflictTests(unittest.TestCase):
         sql = str(session.scalar_statements[0].compile(compile_kwargs={"literal_binds": True}))
         self.assertIn("mods.condition = 0", sql)
 
+    @staticmethod
+    def game_access(granted: bool, owner_id: int = 7):
+        return SimpleNamespace(
+            authenticated=True,
+            owner_id=owner_id,
+            edit=SimpleNamespace(
+                title=SimpleNamespace(value=granted, reason="game edit", reason_code="edit")
+            ),
+        )
+
+    def test_mirror_creation_requires_matching_game_and_account_permission(self) -> None:
+        session = _SourceConflictSession()
+        right = SimpleNamespace(value=True, reason="ok", reason_code="ok")
+        account = SimpleNamespace(authenticated=True, owner_id=7, add=right)
+        base_payload = {"name": "New mod", "source_id": "mirror-id", "game_id": 7}
+        with (
+            patch.object(api_mod.catalog, "AsyncSessionLocal", return_value=session),
+            patch.object(api_mod.tools, "check_game_exists", AsyncMock(return_value=True)),
+            patch.object(api_mod.tools, "access_mod_add", AsyncMock(return_value=account)),
+            patch.object(api_mod.tools, "access_game_action", AsyncMock()) as access,
+        ):
+            access.return_value = self.game_access(False)
+            denied = self.client.post("/mods", json={**base_payload, "source": "steam"})
+            self.assertEqual(denied.status_code, 403)
+            access.return_value = self.game_access(True)
+            mismatch = self.client.post("/mods", json={**base_payload, "source": "factorio"})
+            self.assertEqual(mismatch.status_code, 409)
+            self.assertFalse(session.added)
+            created = self.client.post("/mods", json={**base_payload, "source": "steam"})
+            self.assertEqual(created.status_code, 201)
+
+    def test_game_scoped_edit_cannot_rebind_mirrored_mod_without_game_right(self) -> None:
+        mod = _mod(condition=1)
+        session = _SourceConflictSession(existing_mod=mod)
+
+        async def game_access(*, request, game_id):
+            return self.game_access(game_id == 7)
+
+        with (
+            patch.object(api_mod.catalog, "AsyncSessionLocal", return_value=session),
+            patch.object(api_mod.tools, "access_mods", AsyncMock()),
+            patch.object(api_mod.tools, "access_game_action", AsyncMock(side_effect=game_access)),
+        ):
+            response = self.client.patch("/mods/1", json={"game_id": 8})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(mod.game, 7)
+            self.assertEqual(session.commit_count, 0)
+            response = self.client.patch("/mods/1", json={"game_id": 7, "name": "New name"})
+            self.assertEqual(response.status_code, 200)
+
     def test_patch_mod_allows_duplicate_uploading_source(self) -> None:
-        session = _SourceConflictSession(existing_mod=_mod(condition=1))
+        session = _SourceConflictSession(existing_mod=_mod(condition=1, source_id=123))
         access_result = SimpleNamespace(
             authenticated=True,
             edit=SimpleNamespace(
@@ -179,6 +236,11 @@ class ModSourceConflictTests(unittest.TestCase):
             patch.object(api_mod.catalog, "AsyncSessionLocal", return_value=session),
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=access_result)),
             patch.object(api_mod.tools, "check_game_exists", AsyncMock(return_value=True)),
+            patch.object(
+                api_mod.tools,
+                "access_game_action",
+                AsyncMock(return_value=self.game_access(True)),
+            ),
         ):
             response = self.client.patch(
                 "/mods/1",
@@ -227,7 +289,7 @@ class ModSourceConflictTests(unittest.TestCase):
         session = _SourceConflictSession(existing_mod=_mod(condition=1, source="factorio", source_id="dimension-warp"))
         access_result = SimpleNamespace(
             authenticated=True,
-            owner_id=-1,
+            owner_id=7,
             add=SimpleNamespace(value=True, reason="ok", reason_code="ok"),
             anonymous_add=SimpleNamespace(value=True, reason="ok", reason_code="ok"),
         )
@@ -236,6 +298,11 @@ class ModSourceConflictTests(unittest.TestCase):
             patch.object(api_mod.catalog, "AsyncSessionLocal", return_value=session),
             patch.object(api_mod.tools, "access_mod_add", AsyncMock(return_value=access_result)),
             patch.object(api_mod.tools, "check_game_exists", AsyncMock(return_value=True)),
+            patch.object(
+                api_mod.tools,
+                "access_game_action",
+                AsyncMock(return_value=self.game_access(True)),
+            ),
         ):
             response = self.client.post(
                 "/mods",

@@ -1048,15 +1048,8 @@ async def create_modpack(
     payload: ModpackCreate,
 ) -> ModpackRead:
     access_result = await tools.access_modpack_add(request=request)
-    if not access_result.authenticated:
-        raise standarts.UnauthorizedError(instance=str(request.url))
     required_right = access_result.anonymous_add if payload.without_author else access_result.add
-    if not required_right.value:
-        raise standarts.ForbiddenError(
-            detail=required_right.reason,
-            instance=str(request.url),
-            context={"reason_code": required_right.reason_code},
-        )
+    tools.require_access_right(request, access_result, required_right)
 
     candidate_source_id = _normalize_source_id(payload.source_id)
     if payload.game_id is not None and not await tools.check_game_exists(int(payload.game_id)):
@@ -1192,6 +1185,8 @@ async def patch_modpack(
         if row is None:
             _raise_modpack_not_found(request)
         if "game_id" in data and data["game_id"] != row.game:
+            if data["game_id"] is not None:
+                await tools.require_game_edit(request, data["game_id"])
             tag_id = await session.scalar(select(catalog.modpacks_tags.c.tag_id).where(catalog.modpacks_tags.c.modpack_id == modpack_id).limit(1))
             if tag_id is not None:
                 raise standarts.ConflictError(detail="Remove the modpack's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))

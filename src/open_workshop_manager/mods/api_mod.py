@@ -1368,15 +1368,8 @@ async def create_mod(
     payload: ModCreate,
 ) -> ModRead:
     access_result = await tools.access_mod_add(request=request)
-    if not access_result.authenticated:
-        raise standarts.UnauthorizedError(instance=str(request.url))
     required_right = access_result.anonymous_add if payload.without_author else access_result.add
-    if not required_right.value:
-        raise standarts.ForbiddenError(
-            detail=required_right.reason,
-            instance=str(request.url),
-            context={"reason_code": required_right.reason_code},
-        )
+    tools.require_access_right(request, access_result, required_right)
 
     if not await tools.check_game_exists(payload.game_id):
         raise standarts.StandardAPIError(
@@ -1389,7 +1382,15 @@ async def create_mod(
 
     async with catalog.AsyncSessionLocal() as session:
         from open_workshop_manager.games.deletion import require_active_game
-        await require_active_game(session, payload.game_id, request)
+        game = await require_active_game(session, payload.game_id, request)
+        if payload.source != "local":
+            await tools.require_game_edit(request, game.id)
+            if payload.source != game.source:
+                raise standarts.ConflictError(
+                    detail="A mirrored mod must use the source configured for its game.",
+                    code="MOD_GAME_SOURCE_MISMATCH",
+                    instance=str(request.url),
+                )
         candidate_source_id = stringify_source_id(payload.source_id)
         if candidate_source_id is not None and payload.source != "local":
             # Draft mods are allowed to coexist while they are still uploading.
@@ -1509,19 +1510,49 @@ async def patch_mod(
         current_game_id = (
             int(getattr(row, "game", 0)) if getattr(row, "game", None) is not None else None
         )
-        if "game_id" in data and data["game_id"] != current_game_id:
+        target_game_id = data.get("game_id", current_game_id)
+        moving_game = target_game_id != current_game_id
+        existing_source_id = stringify_source_id(row.source_id)
+        candidate_source = data.get("source", row.source)
+        candidate_source_id = stringify_source_id(data.get("source_id", existing_source_id))
+        changing_source = (candidate_source, candidate_source_id) != (row.source, existing_source_id)
+        if target_game_id is not None and (
+            moving_game or (changing_source and candidate_source != "local")
+        ):
+            await tools.require_game_edit(request, target_game_id)
+        if (
+            row.source != "local"
+            and current_game_id is not None
+            and (moving_game or (changing_source and candidate_source == "local"))
+        ):
+            await tools.require_game_edit(request, current_game_id)
+        if (moving_game or changing_source) and target_game_id is None and candidate_source != "local":
+            raise standarts.ConflictError(
+                detail="A mirrored mod must be assigned to its game.",
+                code="MOD_GAME_SOURCE_MISMATCH",
+                instance=str(request.url),
+            )
+        if moving_game:
             tag_id = await session.scalar(select(catalog.mods_tags.c.tag_id).where(catalog.mods_tags.c.mod_id == mod_id).limit(1))
             if tag_id is not None:
                 raise standarts.ConflictError(detail="Remove the mod's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
         row_condition = int(getattr(row, "condition", 0) or 0)
 
-        if "game_id" in data and data["game_id"] is not None:
+        if target_game_id is not None and ("game_id" in data or changing_source):
             from open_workshop_manager.games.deletion import require_active_game
-            await require_active_game(session, int(data["game_id"]), request)
+            game = await require_active_game(session, target_game_id, request)
+            if (
+                (moving_game or changing_source)
+                and candidate_source != "local"
+                and candidate_source != game.source
+            ):
+                raise standarts.ConflictError(
+                    detail="A mirrored mod must use the source configured for its game.",
+                    code="MOD_GAME_SOURCE_MISMATCH",
+                    instance=str(request.url),
+                )
 
-        if "source" in data or "source_id" in data:
-            candidate_source = data.get("source", row.source)
-            candidate_source_id = stringify_source_id(data.get("source_id", row.source_id))
+        if changing_source:
             if candidate_source_id is not None and candidate_source != "local":
                 # Keep uploading drafts flexible; loaded mods still remain unique per source.
                 existing = await session.scalar(

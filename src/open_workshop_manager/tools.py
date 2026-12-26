@@ -94,13 +94,18 @@ def create_transfer_jwt(
     return jwt.encode(claims, secret, algorithm=TRANSFER_JWT_ALG)
 
 
-def decode_transfer_jwt(token: str, audience: str) -> dict | None:
+def decode_transfer_jwt(token: str, *, audience: str, issuer: str) -> dict | None:
     secret = getattr(config, "TRANSFER_JWT_SECRET", None)
     if not secret:
         return None
     try:
         return jwt.decode(
-            token, secret, algorithms=[TRANSFER_JWT_ALG], audience=audience
+            token,
+            secret,
+            algorithms=[TRANSFER_JWT_ALG],
+            audience=audience,
+            issuer=issuer,
+            options={"require": ["exp", "iat", "aud", "iss"]},
         )
     except jwt.PyJWTError:
         return None
@@ -508,6 +513,11 @@ async def access_game_action(
         )
     except access_client.AccessServiceError as exc:
         _raise_access_service_error(str(request.url), exc)
+
+
+async def require_game_edit(request: Request, game_id: int) -> None:
+    access = await access_game_action(request=request, game_id=game_id)
+    require_access_right(request, access, access.edit.title)
 
 
 async def access_profile(

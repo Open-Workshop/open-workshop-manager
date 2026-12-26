@@ -1064,7 +1064,7 @@ async def storage_transfer_completion(
     if not token:
         raise standarts.UnauthorizedError(instance=str(request.url))
 
-    token_data = tools.decode_transfer_jwt(token, audience="manager")
+    token_data = tools.decode_transfer_jwt(token, audience="manager", issuer="storage")
     if not token_data:
         raise standarts.ForbiddenError(
             detail="Access denied",

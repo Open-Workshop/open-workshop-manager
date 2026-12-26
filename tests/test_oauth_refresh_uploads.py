@@ -1271,6 +1271,22 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
             self.assertEqual(response.status_code, 200)
 
+    def test_transfer_completion_requires_storage_issuer(self) -> None:
+        secret = "local-test-secret-for-transfer-metadata"
+        with patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", secret):
+            verify = api_uploads.tools.decode_transfer_jwt
+            for issuer, audience, accepted in (
+                ("storage", "manager", True),
+                ("manager", "manager", False),
+                ("storage", "storage", False),
+            ):
+                with self.subTest(issuer=issuer, audience=audience):
+                    token = api_uploads.tools.create_transfer_jwt(
+                        {"job_id": "test-job"}, audience, 60, issuer
+                    )
+                    result = verify(token, audience="manager", issuer="storage")
+                    self.assertEqual(result is not None, accepted)
+
     def test_completion_without_new_storage_layout_is_rejected(self) -> None:
         callback = {"job_id": "old-job", "transfer_kind": "archive", "status": "success", "mod_id": 7}
         with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
@@ -1860,7 +1876,11 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             api_mod.catalog,
             "AsyncSessionLocal",
             return_value=session,
-        ):
+        ), patch.object(
+            api_mod.tools,
+            "require_game_edit",
+            AsyncMock(),
+        ) as game_access:
             response = self.client.patch(
                 "/mods/7",
                 json={
@@ -1869,6 +1889,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(game_access.await_args.args[1], 2)
         self.assertEqual(mod.game, 2)
         self.assertEqual(old_game.mods_count, 2)
         self.assertEqual(new_game.mods_count, 5)
