@@ -691,6 +691,15 @@ async def storage_file_delete(type: str, path: str) -> bool:
     return await _storage_delete_dedup_file(type, path)
 
 
+def _storage_command_headers(operation: str, fields: dict, timeout: int) -> dict[str, str] | None:
+    token = create_transfer_jwt(
+        {"operation": operation, **fields},
+        audience="storage-management",
+        ttl_seconds=timeout + 30,
+    )
+    return {"Authorization": f"Bearer {token}"} if token else None
+
+
 async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     """Use one stable request ID until Loader confirms the queued operation."""
     if not config.storage_manage_token:
@@ -699,12 +708,20 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     request_id = str(uuid.uuid4())
     timeout_seconds = config.storage_delete_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    data = {"type": storage_type, "path": path, "token": config.storage_manage_token, "request_id": request_id}
+    fields = {"type": storage_type, "path": path, "request_id": request_id}
+    headers = _storage_command_headers("delete", fields, timeout_seconds)
+    if headers is None:
+        logger.error("Storage command signing is not configured")
+        return False
+    data = {**fields, "token": config.storage_manage_token}
     try:
         async with asyncio.timeout(timeout_seconds):
             async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
                 while True:
-                    async with session.post(f"{config.STORAGE_INTERNAL_URL}/transfer/delete", data=data, timeout=timeout) as response:
+                    async with session.post(
+                        f"{config.STORAGE_INTERNAL_URL}/transfer/delete",
+                        data=data, headers=headers, timeout=timeout,
+                    ) as response:
                         if response.status == 200:
                             payload = await response.json()
                             expected_operation = "delete" if storage_type == "archive" else "delete_file"
@@ -732,17 +749,17 @@ async def storage_job_move(
     real_url = f"{config.STORAGE_INTERNAL_URL}/transfer/move"
     timeout_seconds = config.storage_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    fields = {"job_id": job_id, "type": type, "path": path}
+    headers = _storage_command_headers("move", fields, timeout_seconds)
+    if headers is None:
+        return 503, "Storage command signing is not configured", False
 
     async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
         async with session.post(
             real_url,
             timeout=timeout,
-            data={
-                "job_id": job_id,
-                "type": type,
-                "path": path,
-                "token": config.storage_manage_token,
-            },
+            data={**fields, "token": config.storage_manage_token},
+            headers=headers,
         ) as resp:
             body = await resp.text()
             try:
@@ -756,11 +773,16 @@ async def storage_retire_abandoned_job(job_id: str) -> bool:
     """Retire an inactive job in Loader; all uncertain outcomes are retried."""
     timeout_seconds = config.storage_delete_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+    fields = {"job_id": job_id}
+    headers = _storage_command_headers("abandon", fields, timeout_seconds)
+    if headers is None:
+        return False
     async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
         async with session.post(
             f"{config.STORAGE_INTERNAL_URL}/transfer/abandon",
             timeout=timeout,
-            data={"job_id": job_id, "token": config.storage_manage_token},
+            data={**fields, "token": config.storage_manage_token},
+            headers=headers,
         ) as response:
             return response.status == 204
 
