@@ -16,6 +16,7 @@ from sqlalchemy import delete, func, select, update
 from open_workshop_manager import mod_events, outbound_http
 from open_workshop_manager import settings as config, standarts, tools
 from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead, stringify_source_id
+from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -520,6 +521,8 @@ async def _handle_archive_completion(
         await session.execute(
             update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
         )
+        if is_listed(update_values["condition"], mod_public):
+            await adjust_author_counts(session, mod_id, 1)
         if mod_game is not None:
             await session.execute(
                 update(catalog.Game)

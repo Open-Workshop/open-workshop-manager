@@ -15,6 +15,7 @@ from open_workshop_manager.api_models import (
     ModAuthorUpsert,
     ModDependencyUpsert,
 )
+from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -507,7 +508,8 @@ async def put_mod_author(request: Request, mod_id: int, author_id: int, payload:
     access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=payload.owner)
     tools.require_access_right(request, access, access.edit.authors)
     async with account.AsyncSessionLocal() as session:
-        if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
+        if mod is None:
             _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
         user = await session.get(account.Account, author_id)
         if user is None:
@@ -536,11 +538,8 @@ async def put_mod_author(request: Request, mod_id: int, author_id: int, payload:
                     owner=bool(payload.owner),
                 )
             )
-            await session.execute(
-                update(account.Account)
-                .where(account.Account.id == author_id)
-                .values(author_mods=func.coalesce(account.Account.author_mods, 0) + 1)
-            )
+            if is_listed(mod.condition, mod.public):
+                await adjust_author_counts(session, mod_id, 1, author_id=author_id)
         else:
             await session.execute(
                 update(account.mod_and_author)
@@ -565,7 +564,8 @@ async def delete_mod_author(request: Request, mod_id: int, author_id: int):
     access = await tools.access_mod_action(request=request, mod_id=mod_id, author_id=author_id, mode=False)
     tools.require_access_right(request, access, access.edit.authors)
     async with account.AsyncSessionLocal() as session:
-        if await session.get(catalog.Mod, mod_id, with_for_update=True) is None:
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
+        if mod is None:
             _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
         user = await session.get(account.Account, author_id)
         if user is None:
@@ -585,11 +585,8 @@ async def delete_mod_author(request: Request, mod_id: int, author_id: int):
                     account.mod_and_author.c.user_id == author_id,
                 )
             )
-            await session.execute(
-                update(account.Account)
-                .where(account.Account.id == author_id)
-                .values(author_mods=func.coalesce(account.Account.author_mods, 0) - 1)
-            )
+            if is_listed(mod.condition, mod.public):
+                await adjust_author_counts(session, mod_id, -1, author_id=author_id)
 
         await session.commit()
 

@@ -35,6 +35,7 @@ from open_workshop_manager.api_models import (
     stringify_source_id,
 )
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
@@ -1555,6 +1556,8 @@ async def patch_mod(
             if key == "game_id":
                 row.game = int(value) if value is not None else None
             elif key == "public":
+                delta = int(is_listed(row_condition, int(value))) - int(is_listed(row_condition, row.public))
+                await adjust_author_counts(session, mod_id, delta)
                 row.public = int(value)
             elif key == "adult":
                 row.adult = bool(value)
@@ -1654,6 +1657,8 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
             )
         )
         await session.execute(delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == mod_id))
+        if is_listed(mod.condition, mod.public):
+            await adjust_author_counts(session, mod_id, -1)
         await session.execute(
             delete(account.mod_and_author).where(account.mod_and_author.c.mod_id == mod_id)
         )

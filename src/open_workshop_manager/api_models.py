@@ -719,7 +719,7 @@ class ProfileGeneralRead(ReadModel):
     avatar_url: str
     grade: str
     comments: int
-    author_mods: int
+    author_mods: int = Field(description="Published public mods by this user, including co-authored mods.")
     registration_date: datetime.datetime
     rating: int = Field(
         ge=0,

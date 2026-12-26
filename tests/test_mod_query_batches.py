@@ -20,7 +20,8 @@ from open_workshop_manager.app import api_catalog_statistics
 from open_workshop_manager.mods import api_mod
 from open_workshop_manager.games import api_game
 from open_workshop_manager.social import api_profile
-from open_workshop_manager.association import api_association_getter
+from open_workshop_manager.association import api_association_control, api_association_getter
+from open_workshop_manager.uploads import api_uploads
 from open_workshop_manager.sql_logic import sql_account as account, sql_catalog as catalog
 
 
@@ -81,8 +82,79 @@ class ModBatchQueryTests(unittest.TestCase):
         self.session.close()
         self.engine.dispose()
 
+    def test_profile_counts_follow_publication_visibility_authorship_and_deletion(self):
+        for table in (catalog.Mod, catalog.UploadJob, account.Account):
+            table.__table__.create(self.engine)
+        self.session.add_all([
+            account.Account(id=i, username=f"user{i}", registration_date=datetime.datetime.now())
+            for i in (41, 42)
+        ])
+        self.session.add(catalog.Mod(
+            id=1, name="test", condition=1, public=0, source="local", downloads=0, adult=False,
+        ))
+        for mode in ("create", "replace"):
+            self.session.add(catalog.UploadJob(
+                id=mode, kind="mod_archive", status="created", owner_type="mod", owner_id=1,
+                mode=mode, transfer_url="test", ws_url="test",
+            ))
+        self.session.commit()
+
+        def counts(owner, coauthor):
+            self.session.expire_all()
+            self.assertEqual(self.session.get(account.Account, 42).author_mods, owner)
+            self.assertEqual(self.session.get(account.Account, 41).author_mods, coauthor)
+
+        request = SimpleNamespace(url="http://test/mods/1")
+        allowed = SimpleNamespace(value=True)
+        access = SimpleNamespace(authenticated=True, owner_id=42, edit=SimpleNamespace(authors=allowed), delete=allowed)
+        payload = api_association_control.ModAuthorUpsert(owner=False)
+        move = (200, {"direct_bytes": 100, "torrent_bytes": 90, "unpacked_bytes": 125}, True)
+
+        async def upload(mode):
+            event = dict(mod_id=1, status="success", mode=mode, pack_format="zip")
+            response = await api_uploads._handle_archive_completion(request, event, mode)
+            self.assertEqual(response.status_code, 200)
+
+        async def exercise():
+            await api_association_control.put_mod_author(request, 1, 41, payload)
+            counts(0, 0)
+            await upload("create")
+            counts(1, 1)
+            await upload("create")  # redelivery
+            await upload("replace")
+            counts(1, 1)
+            for visibility in (1, 2, 2):
+                await api_mod.patch_mod(request, 1, api_mod.ModPatch(public=visibility))
+                counts(0, 0)
+            await api_association_control.delete_mod_author(request, 1, 41)
+            counts(0, 0)
+            await api_mod.patch_mod(request, 1, api_mod.ModPatch(public=0))
+            counts(1, 0)
+            for _ in range(2):
+                await api_association_control.put_mod_author(request, 1, 41, payload)
+                counts(1, 1)
+            await api_association_control.delete_mod_author(request, 1, 41)
+            counts(1, 0)
+            await api_association_control.put_mod_author(request, 1, 41, payload)
+            await api_mod.delete_mod(request, 1)
+            counts(0, 0)
+
+        with (
+            patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter),
+            patch.object(account, "AsyncSessionLocal", return_value=self.adapter),
+            patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
+            patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=access)),
+            patch.object(api_mod.tools, "storage_job_move", AsyncMock(return_value=move)),
+            patch.object(api_mod.tools, "delete_resources", AsyncMock(return_value=True)),
+            patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
+            patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()),
+            patch.object(api_uploads, "_cache_committed_job_status"),
+        ):
+            asyncio.run(exercise())
+
     def test_deleting_a_draft_does_not_decrement_game_count(self):
         catalog.Mod.__table__.create(self.engine)
+        account.Account.__table__.create(self.engine)
         request = SimpleNamespace(url="http://test/mods/1")
         access = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
 

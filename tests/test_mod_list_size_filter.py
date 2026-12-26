@@ -1830,7 +1830,7 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_mod_authors_put_adds_author(self) -> None:
         catalog_session = _RecordingSession(get_value=_mod())
         account_session = _RecordingSession(
-            get_value=_account(),
+            get_map={self.api_mod.catalog.Mod: _mod(), self.api_mod.account.Account: _account()},
             scalar_values=[None],
             allow_writes=True,
         )
@@ -1869,7 +1869,7 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_mod_authors_put_sets_owner(self) -> None:
         catalog_session = _RecordingSession(get_value=_mod())
         account_session = _RecordingSession(
-            get_value=_account(),
+            get_map={self.api_mod.catalog.Mod: _mod(), self.api_mod.account.Account: _account()},
             scalar_values=[None],
             allow_writes=True,
         )
@@ -1913,7 +1913,7 @@ class ModListSizeFilterTests(unittest.TestCase):
     def test_mod_authors_delete_removes_author(self) -> None:
         catalog_session = _RecordingSession(get_value=_mod())
         account_session = _RecordingSession(
-            get_value=_account(),
+            get_map={self.api_mod.catalog.Mod: _mod(), self.api_mod.account.Account: _account()},
             scalar_values=[True],
             allow_writes=True,
         )

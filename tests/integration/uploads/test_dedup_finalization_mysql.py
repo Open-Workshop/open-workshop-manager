@@ -1,7 +1,7 @@
 """Opt-in transaction tests against a dedicated local MySQL database.
 
 Set OW_MANAGER_UPLOAD_TEST_DATABASE_URL to a loopback MySQL URL whose database
-name ends in ``_test``. The tests create the three required tables if absent
+name ends in ``_test``. The tests create the required tables if absent
 and delete only rows they insert; never point them at real catalog data.
 """
 
@@ -52,7 +52,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.run_sync(
                 lambda sync: account.Base.metadata.create_all(
-                    sync, tables=[account.RightsSet.__table__, account.Account.__table__]
+                    sync, tables=[account.RightsSet.__table__, account.Account.__table__, account.mod_and_author]
                 )
             )
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
@@ -80,6 +80,13 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             session.add(mod)
             await session.flush()
             self.mod_id = mod.id
+            author = account.Account(username=self.job_id[:16], registration_date=datetime.datetime.now())
+            session.add(author)
+            await session.flush()
+            self.author_id = author.id
+            await session.execute(account.mod_and_author.insert().values(
+                user_id=author.id, mod_id=mod.id, owner=True,
+            ))
             session.add(
                 catalog.UploadJob(
                     id=self.job_id,
@@ -116,7 +123,9 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         async with self.sessions() as session:
             await session.execute(delete(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))
+            await session.execute(delete(account.mod_and_author).where(account.mod_and_author.c.mod_id == self.mod_id))
             for model, key in (
+                (account.Account, self.author_id),
                 (catalog.UploadJob, self.job_id),
                 (catalog.Mod, self.mod_id),
                 (catalog.Game, self.game_id),
@@ -132,6 +141,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 (await session.get(catalog.UploadJob, self.job_id)).status,
                 (await session.get(catalog.Mod, self.mod_id)).condition,
                 (await session.get(catalog.Game, self.game_id)).mods_count,
+                (await session.get(account.Account, self.author_id)).author_mods,
             )
 
     async def test_parallel_retries_only_publish_once(self) -> None:
@@ -163,7 +173,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 timeout=15,
             )
         self.assertEqual([r.status_code for r in responses], [200, 200])
-        self.assertEqual(await self.snapshot(), ("completed", 0, 1))
+        self.assertEqual(await self.snapshot(), ("completed", 0, 1, 1))
         async with self.sessions() as session:
             events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
         self.assertEqual([event.event_type for event in events], ["added"])
@@ -225,6 +235,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             event = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalar_one()
         import json
         self.assertEqual(json.loads(event.payload)["public"], 2)
+        self.assertEqual(await self.snapshot(), ("completed", 0, 1, 0))
 
     async def test_commit_failure_rolls_back_both_job_and_catalog(self) -> None:
         class FailCommitSession(AsyncSession):
@@ -253,7 +264,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 await api_uploads._handle_archive_completion(
                     self.request, self.payload, self.job_id
                 )
-        self.assertEqual(await self.snapshot(), ("created", 1, 0))
+        self.assertEqual(await self.snapshot(), ("created", 1, 0, 0))
         async with self.sessions() as session:
             events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
         self.assertEqual(events, [])
