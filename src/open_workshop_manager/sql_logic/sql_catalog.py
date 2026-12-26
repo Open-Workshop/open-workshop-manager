@@ -294,7 +294,7 @@ class Modpack(Base):  # Таблица "модпаки"
     source: Mapped[str] = mapped_column(String(64))
     source_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
-    game: Mapped[int | None] = mapped_column(Integer, ForeignKey("games.id"), nullable=True)
+    game: Mapped[int] = mapped_column(Integer, ForeignKey("games.id"), nullable=False)
     mods: Mapped[list["Mod"]] = relationship(
         "Mod",
         secondary=modpacks_and_mods,

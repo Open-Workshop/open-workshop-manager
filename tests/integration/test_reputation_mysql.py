@@ -92,7 +92,8 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                 account.Account(id=2, username="voter2", registration_date=datetime.datetime.now()),
                 account.Account(id=3, username="target", registration_date=datetime.datetime.now()),
                 catalog.Mod(id=7, name="Mod", size_direct=0, size_torrent=0, condition=0, public=0, source="local", downloads=0, adult=False),
-                catalog.Modpack(id=17, name="Pack", condition=0, public=0, source="local", downloads=0, adult=False),
+                catalog.Game(id=2, name="Game", type="game", mods_downloads=0, mods_count=0, source="local"),
+                catalog.Modpack(id=17, name="Pack", game=2, condition=0, public=0, source="local", downloads=0, adult=False),
             ])
 
     async def asyncTearDown(self):
@@ -473,7 +474,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             mod.rating = 1
             session.add(catalog.Mod(id=8, name="unvoted", size_direct=0, size_torrent=0, rating=83, condition=0,
                                     public=0, source="local", downloads=0, adult=False))
-            session.add(catalog.Modpack(id=18, name="unvoted pack", rating=67, condition=0,
+            session.add(catalog.Modpack(id=18, name="unvoted pack", game=2, rating=67, condition=0,
                                        public=0, source="local", downloads=0, adult=False))
             unvoted_profile = await session.get(account.Account, 2)
             unvoted_profile.rating, unvoted_profile.votes_count = 45, 1

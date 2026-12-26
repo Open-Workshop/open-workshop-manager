@@ -34,18 +34,15 @@ async def _ensure_mods_exist(
     request: Request,
     session,
     mod_ids: list[int],
+    game_id: int | None = None,
 ) -> None:
     if not mod_ids:
         return
 
-    found_ids = set(
-        int(mod_id)
-        for mod_id in (
-            await session.execute(
-                select(catalog.Mod.id).where(catalog.Mod.id.in_(mod_ids))
-            )
-        ).scalars().all()
-    )
+    query = select(catalog.Mod.id).where(catalog.Mod.id.in_(mod_ids))
+    if game_id is not None:
+        query = query.where(catalog.Mod.game == game_id)
+    found_ids = set((await session.execute(query)).scalars().all())
     missing_ids = [mod_id for mod_id in mod_ids if mod_id not in found_ids]
     if missing_ids:
         _raise_mods_not_found(request, missing_ids)
@@ -116,6 +113,7 @@ async def _collect_dependency_edges(
     request: Request,
     session,
     mod_ids: list[int],
+    game_id: int | None,
 ) -> list[tuple[int, int]]:
     dependency_edges: set[tuple[int, int]] = set()
     expanded_ids: set[int] = set()
@@ -129,15 +127,18 @@ async def _collect_dependency_edges(
             break
 
         expanded_ids.update(batch_ids)
-        result = await session.execute(
-            select(
-                catalog.mods_dependencies.c.mod_id,
-                catalog.mods_dependencies.c.dependence,
-            ).where(
-                catalog.mods_dependencies.c.mod_id.in_(batch_ids),
-                catalog.mods_dependencies.c.optional.is_(False),
-            )
+        query = select(
+            catalog.mods_dependencies.c.mod_id,
+            catalog.mods_dependencies.c.dependence,
+        ).where(
+            catalog.mods_dependencies.c.mod_id.in_(batch_ids),
+            catalog.mods_dependencies.c.optional.is_(False),
         )
+        if game_id is not None:
+            query = query.join(
+                catalog.Mod, catalog.Mod.id == catalog.mods_dependencies.c.dependence
+            ).where(catalog.Mod.game == game_id)
+        result = await session.execute(query)
 
         pairs = [(int(source), int(target)) for source, target in result.all()]
         unchecked = {target for _, target in pairs} - checked_ids
@@ -224,7 +225,8 @@ async def find_mod_set_conflicts(
     description=(
         "Returns the dependency graph for the supplied `mods_ids` list. "
         "Nested required dependencies are traversed transitively, and nodes with `selected=false` "
-        "are the mods that still need to be added."
+        "are the mods that still need to be added. If `game_id` is set, all selected mods "
+        "must belong to that game and only dependencies of that game are traversed."
     ),
     status_code=200,
     response_model=ModBuildDependencyGraphRead,
@@ -237,6 +239,7 @@ async def find_mod_set_missing_dependencies(
         default_factory=list,
         description="Mod IDs to analyze for missing required dependencies.",
     ),
+    game_id: int | None = Query(default=None, ge=1, description="Scope the graph to one game."),
 ) -> ModBuildDependencyGraphRead:
     normalized_mod_ids = unique_ints(mods_ids)
     if not normalized_mod_ids:
@@ -249,9 +252,11 @@ async def find_mod_set_missing_dependencies(
         )
 
     async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mods_exist(request, session, normalized_mod_ids)
+        await _ensure_mods_exist(request, session, normalized_mod_ids, game_id)
         await tools.access_mods(request=request, mods_ids=normalized_mod_ids)
-        dependency_edges = await _collect_dependency_edges(request, session, normalized_mod_ids)
+        dependency_edges = await _collect_dependency_edges(
+            request, session, normalized_mod_ids, game_id
+        )
         dependency_mod_ids = sorted(
             set(normalized_mod_ids)
             | {source_mod_id for source_mod_id, _ in dependency_edges}

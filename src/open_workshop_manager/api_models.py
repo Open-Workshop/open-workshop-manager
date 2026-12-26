@@ -4,6 +4,7 @@ import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from open_workshop_manager.limits import LIMITS
 
@@ -319,7 +320,7 @@ class ModpackRead(ReadModel):
         max_length=LIMITS.mod.source_id_max,
         description="Opaque source-specific identifier for the modpack.",
     )
-    game_id: int | None = None
+    game_id: int
     game: GameRead | None = None
     public: int
     adult: bool
@@ -436,7 +437,7 @@ class ModpackCreate(ApiModel):
         max_length=LIMITS.mod.source_id_max,
         description="Opaque source-specific identifier for the modpack.",
     )
-    game_id: int | None = Field(default=None, ge=1)
+    game_id: int = Field(ge=1)
     public: int = Field(default=0, ge=0, le=2)
     adult: bool = False
     without_author: bool = False
@@ -462,7 +463,7 @@ class ModpackPatch(ApiModel):
         max_length=LIMITS.mod.source_id_max,
         description="Opaque source-specific identifier for the modpack.",
     )
-    game_id: int | None = Field(default=None, ge=1)
+    game_id: Annotated[int, Field(ge=1)] | SkipJsonSchema[None] = None
     public: int | None = Field(default=None, ge=0, le=2)
     adult: bool | None = None
 

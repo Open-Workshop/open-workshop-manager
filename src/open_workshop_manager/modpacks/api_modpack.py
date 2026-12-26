@@ -37,6 +37,7 @@ from open_workshop_manager.api_models import (
     TagRead,
     stringify_source_id,
 )
+from open_workshop_manager.games.deletion import require_active_game
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
@@ -101,6 +102,16 @@ MODPACK_CONFLICT_RESPONSE = standarts.response_spec(
         code="MODPACK_SOURCE_ALREADY_EXISTS",
     ),
     "Modpack source already exists.",
+)
+
+MODPACK_GAME_MISMATCH_RESPONSE = standarts.response_spec(
+    standarts.build_problem(
+        409,
+        title="Conflict",
+        detail="All mods in the modpack must belong to its game.",
+        code="MODPACK_MOD_GAME_MISMATCH",
+    ),
+    "A mod belongs to a different game.",
 )
 
 MODPACK_MODS_NOT_FOUND_RESPONSE = standarts.response_spec(
@@ -199,25 +210,24 @@ def _raise_mods_not_found(request: Request, missing_ids: list[int]) -> None:
     )
 
 
-async def _ensure_mods_exist(
+async def _lock_mod_games(
     request: Request,
     session,
     mod_ids: list[int],
-) -> None:
+) -> dict[int, int | None]:
     if not mod_ids:
-        return
-
-    found_ids = set(
-        int(mod_id)
-        for mod_id in (
-            await session.execute(
-                select(catalog.Mod.id).where(catalog.Mod.id.in_(mod_ids))
-            )
-        ).scalars().all()
+        return {}
+    result = await session.execute(
+        select(catalog.Mod.id, catalog.Mod.game)
+        .where(catalog.Mod.id.in_(mod_ids))
+        .order_by(catalog.Mod.id)
+        .with_for_update()
     )
-    missing_ids = [mod_id for mod_id in mod_ids if mod_id not in found_ids]
+    games = {mod_id: game_id for mod_id, game_id in result.all()}
+    missing_ids = [mod_id for mod_id in mod_ids if mod_id not in games]
     if missing_ids:
         _raise_mods_not_found(request, missing_ids)
+    return games
 
 
 async def _ensure_tags_exist(
@@ -463,9 +473,7 @@ def _serialize_modpack_base(
         "description": getattr(row, "description", None),
         "source": str(getattr(row, "source", "") or ""),
         "source_id": _normalize_source_id(getattr(row, "source_id", None)),
-        "game_id": (
-            int(getattr(row, "game", 0)) if getattr(row, "game", None) is not None else None
-        ),
+        "game_id": row.game,
         "public": int(getattr(row, "public", 0) or 0),
         "adult": bool(getattr(row, "adult", False)),
         "rating": int(getattr(row, "rating", 0) or 0),
@@ -938,7 +946,7 @@ async def delete_modpack_tag(request: Request, modpack_id: int, tag_id: int):
     "/modpacks/{modpack_id}/mods",
     tags=["Modpack", "Build"],
     summary="Replace modpack mods",
-    description="Replaces the stored mod list for a modpack.",
+    description="Replaces the stored mod list for a modpack. All mods must belong to its game.",
     status_code=200,
     response_model=ModpackModsRead,
     response_model_exclude_none=True,
@@ -947,6 +955,7 @@ async def delete_modpack_tag(request: Request, modpack_id: int, tag_id: int):
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
         403: standarts.FORBIDDEN_RESPONSE_SPEC,
         404: MODPACK_MODS_NOT_FOUND_RESPONSE,
+        409: MODPACK_GAME_MISMATCH_RESPONSE,
     },
 )
 async def put_modpack_mods(
@@ -960,13 +969,21 @@ async def put_modpack_mods(
     mod_ids = [item.mod_id for item in normalized_items]
 
     async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.Modpack, modpack_id)
+        row = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if row is None:
             _raise_modpack_not_found(request)
 
-        await _ensure_mods_exist(request, session, mod_ids)
+        games = await _lock_mod_games(request, session, mod_ids)
         if mod_ids:
             await tools.access_mods(request=request, mods_ids=mod_ids)
+        mismatches = [mod_id for mod_id, game_id in games.items() if game_id != row.game]
+        if mismatches:
+            raise standarts.ConflictError(
+                detail="All mods in the modpack must belong to its game.",
+                code="MODPACK_MOD_GAME_MISMATCH",
+                instance=str(request.url),
+                context={"game_id": row.game, "mod_ids": mismatches},
+            )
 
         await _store_modpack_mods(session, modpack_id, normalized_items)
         await session.commit()
@@ -1052,19 +1069,8 @@ async def create_modpack(
     tools.require_access_right(request, access_result, required_right)
 
     candidate_source_id = _normalize_source_id(payload.source_id)
-    if payload.game_id is not None and not await tools.check_game_exists(int(payload.game_id)):
-        raise standarts.StandardAPIError(
-            status_code=404,
-            title="Not Found",
-            detail="Game not found.",
-            code="GAME_NOT_FOUND",
-            instance=str(request.url),
-        )
-
     async with catalog.AsyncSessionLocal() as session:
-        if payload.game_id is not None:
-            from open_workshop_manager.games.deletion import require_active_game
-            await require_active_game(session, int(payload.game_id), request)
+        await require_active_game(session, payload.game_id, request)
         if candidate_source_id is not None and payload.source != "local":
             existing = await session.scalar(
                 select(catalog.Modpack.id).where(
@@ -1145,7 +1151,7 @@ async def patch_modpack(
     ensure_fields_not_none(
         request,
         data,
-        ("name", "source", "public", "adult"),
+        ("name", "source", "public", "adult", "game_id"),
         detail="Modpack patch fields cannot be null.",
     )
 
@@ -1171,28 +1177,35 @@ async def patch_modpack(
             instance=str(request.url),
         )
 
-    if "game_id" in data and data["game_id"] is not None and not await tools.check_game_exists(int(data["game_id"])):
-        raise standarts.StandardAPIError(
-            status_code=404,
-            title="Not Found",
-            detail="Game not found.",
-            code="GAME_NOT_FOUND",
-            instance=str(request.url),
-        )
-
     async with catalog.AsyncSessionLocal() as session:
         row = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if row is None:
             _raise_modpack_not_found(request)
         if "game_id" in data and data["game_id"] != row.game:
-            if data["game_id"] is not None:
-                await tools.require_game_edit(request, data["game_id"])
-            tag_id = await session.scalar(select(catalog.modpacks_tags.c.tag_id).where(catalog.modpacks_tags.c.modpack_id == modpack_id).limit(1))
+            await tools.require_game_edit(request, data["game_id"])
+            await require_active_game(session, data["game_id"], request)
+            tag_id = await session.scalar(
+                select(catalog.modpacks_tags.c.tag_id)
+                .where(catalog.modpacks_tags.c.modpack_id == modpack_id)
+                .limit(1)
+            )
             if tag_id is not None:
-                raise standarts.ConflictError(detail="Remove the modpack's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
-        if "game_id" in data and data["game_id"] is not None:
-            from open_workshop_manager.games.deletion import require_active_game
-            await require_active_game(session, int(data["game_id"]), request)
+                raise standarts.ConflictError(
+                    detail="Remove the modpack's tags before changing its game.",
+                    code="TAG_GAME_MISMATCH",
+                    instance=str(request.url),
+                )
+            mod_id = await session.scalar(
+                select(catalog.modpacks_and_mods.c.mod_id)
+                .where(catalog.modpacks_and_mods.c.modpack_id == modpack_id)
+                .limit(1)
+            )
+            if mod_id is not None:
+                raise standarts.ConflictError(
+                    detail="Remove the modpack's mods before changing its game.",
+                    code="MODPACK_GAME_HAS_MODS",
+                    instance=str(request.url),
+                )
 
         current_source = str(getattr(row, "source", "local") or "local")
         current_source_id = _normalize_source_id(getattr(row, "source_id", None))
@@ -1222,7 +1235,7 @@ async def patch_modpack(
 
         for key, value in data.items():
             if key == "game_id":
-                row.game = int(value) if value is not None else None
+                row.game = int(value)
             elif key == "public":
                 row.public = int(value)
             elif key == "adult":

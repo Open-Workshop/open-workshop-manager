@@ -1536,6 +1536,18 @@ async def patch_mod(
             tag_id = await session.scalar(select(catalog.mods_tags.c.tag_id).where(catalog.mods_tags.c.mod_id == mod_id).limit(1))
             if tag_id is not None:
                 raise standarts.ConflictError(detail="Remove the mod's tags before changing its game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
+            modpack_id = await session.scalar(
+                select(catalog.modpacks_and_mods.c.modpack_id)
+                .where(catalog.modpacks_and_mods.c.mod_id == mod_id)
+                .limit(1)
+                .with_for_update()
+            )
+            if modpack_id is not None:
+                raise standarts.ConflictError(
+                    detail="Remove the mod from its modpacks before changing its game.",
+                    code="MOD_GAME_HAS_MODPACKS",
+                    instance=str(request.url),
+                )
         row_condition = int(getattr(row, "condition", 0) or 0)
 
         if target_game_id is not None and ("game_id" in data or changing_source):

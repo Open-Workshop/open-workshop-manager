@@ -1261,6 +1261,75 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(response.json()["code"], "TAG_GROUP_NOT_EMPTY")
         self.assertEqual(session.commit_count, 0)
 
+    def test_create_modpack_requires_a_game(self) -> None:
+        api = self.api_modpack
+        access = types.SimpleNamespace(add=True, owner_id=17)
+        session = _RecordingSession(get_value=types.SimpleNamespace(condition=0), allow_writes=True)
+        with (
+            patch.object(api.tools, "access_modpack_add", AsyncMock(return_value=access)),
+            patch.object(api.tools, "require_access_right"),
+            patch.object(api.catalog, "AsyncSessionLocal", return_value=session),
+        ):
+            for body in ({"name": "Pack"}, {"name": "Pack", "game_id": None}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.client.post("/modpacks", json=body).status_code, 422)
+            self.assertFalse(session.added)
+            response = self.client.post("/modpacks", json={"name": "Pack", "game_id": 1})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["game_id"], 1)
+
+    def test_modpack_cannot_clear_its_game_or_move_with_members(self) -> None:
+        api = self.api_modpack
+        session = _RecordingSession(
+            get_map={
+                api.catalog.Modpack: _modpack(game=1),
+                api.catalog.Game: types.SimpleNamespace(condition=0),
+            },
+            scalar_values=[None, 7],
+        )
+        with (
+            patch.object(api.tools, "access_modpacks", AsyncMock()),
+            patch.object(api.tools, "require_game_edit", AsyncMock()),
+            patch.object(api.catalog, "AsyncSessionLocal", return_value=session),
+        ):
+            response = self.client.patch("/modpacks/17", json={"game_id": None})
+            self.assertEqual(response.status_code, 422)
+            response = self.client.patch("/modpacks/17", json={"game_id": 2})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["code"], "MODPACK_GAME_HAS_MODS")
+
+    def test_modpack_rejects_mods_from_other_games_before_replacing_members(self) -> None:
+        api = self.api_modpack
+        session = _RecordingSession(
+            get_value=_modpack(game=1),
+            execute_results=[[(7, 1), (8, 2), (9, None)]],
+        )
+        with (
+            patch.object(api.tools, "access_modpacks", AsyncMock()),
+            patch.object(api.tools, "access_mods", AsyncMock()),
+            patch.object(api.catalog, "AsyncSessionLocal", return_value=session),
+        ):
+            response = self.client.put(
+                "/modpacks/17/mods",
+                json={"items": [{"mod_id": i} for i in [7, 8, 9]]},
+            )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "MODPACK_MOD_GAME_MISMATCH")
+        self.assertEqual(session.commit_count, 0)
+        self.assertEqual(len(session.execute_statements), 1)
+
+    def test_mod_cannot_change_game_while_in_a_modpack(self) -> None:
+        api = self.api_mod
+        session = _RecordingSession(get_value=_mod(game=1), scalar_values=[None, 17])
+        with (
+            patch.object(api.tools, "access_mods", AsyncMock()),
+            patch.object(api.tools, "require_game_edit", AsyncMock()),
+            patch.object(api.catalog, "AsyncSessionLocal", return_value=session),
+        ):
+            response = self.client.patch("/mods/7", json={"game_id": 2})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "MOD_GAME_HAS_MODPACKS")
+
     def test_modpack_list_filters_by_ids_tags_excluded_tags_sources(self) -> None:
         session = _RecordingSession(
             scalar_values=[1],
