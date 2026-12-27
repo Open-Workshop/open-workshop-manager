@@ -153,7 +153,7 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: 0
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          sudo apt-get update && sudo apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev liblz4-dev libssl-dev libxml2-dev libacl1-dev
           python3 scripts/check_test_targets.py
           python3 scripts/build_storage_dashboard.py --check
           cargo fmt --all -- --check

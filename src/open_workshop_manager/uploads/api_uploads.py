@@ -62,6 +62,7 @@ UPLOAD_REFERENCE_NOT_FOUND_RESPONSE = standarts.response_spec(
 
 VALID_UPLOAD_KINDS = {"mod_archive", "resource_image", "profile_avatar"}
 VALID_UPLOAD_MODES = {"create", "replace"}
+ARCHIVE_FORMATS = frozenset({"zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"})
 VALID_RESOURCE_OWNER_TYPES = {"mods", "games", "modpacks"}
 VALID_IMAGE_CALLBACK_ACTIONS = {"avatar_set", "resource_add", "resource_edit"}
 VALID_IMAGE_STORAGE_TYPES = {"avatar", "resource"}
@@ -334,10 +335,11 @@ async def _handle_archive_completion(
 
     pack_format = str(payload.get("pack_format") or "").strip()
     mode = str(payload.get("mode") or "").strip().lower()
-    if mode not in VALID_UPLOAD_MODES or pack_format != "zip":
+    if mode not in VALID_UPLOAD_MODES or pack_format not in ARCHIVE_FORMATS:
         _invalid_upload_payload(request)
     update_only = mode == "replace"
-    destination_path = f"mods/{mod_id}/main.{pack_format}"
+    # This is a stable object key shared by downloads, replacement and deletion.
+    destination_path = f"mods/{mod_id}/main.zip"
 
     async with catalog.AsyncSessionLocal() as session:
         # Keep the job stable through the corresponding mod check. A
@@ -718,7 +720,7 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         _invalid_upload_payload(request)
     if kind != "resource_image" and payload.resource_sort_order is not None:
         _invalid_upload_payload(request)
-    if kind == "mod_archive" and payload.format not in (None, "zip"):
+    if kind == "mod_archive" and payload.format is not None and payload.format not in ARCHIVE_FORMATS:
         _invalid_upload_payload(request)
 
     job_id = uuid.uuid4().hex

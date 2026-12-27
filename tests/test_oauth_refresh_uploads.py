@@ -840,8 +840,29 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(captured_payload["target_path"], "7.webp")
         access_profile.assert_awaited_once()
 
+    def test_mod_archive_format_is_signed_for_creation_and_replacement(self) -> None:
+        for mode, condition in (("create", 1), ("replace", 0)):
+            for fmt in ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"):
+                mod = SimpleNamespace(id=7, condition=condition, source="local",
+                                      source_id=None, game=None, public=0)
+                session = _MutableSession(get_map={sql_catalog.Mod: mod})
+                with (
+                    self.subTest(mode=mode, fmt=fmt),
+                    patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"),
+                    patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)),
+                    patch.object(api_uploads.tools, "create_transfer_jwt", return_value="token") as sign,
+                    patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session),
+                ):
+                    response = self.client.post("/uploads", json={
+                        "kind": "mod_archive", "owner_type": "mod", "owner_id": 7,
+                        "mode": mode, "format": fmt,
+                    })
+                    self.assertEqual(response.status_code, 201, response.text)
+                    self.assertEqual(sign.call_args.args[0]["pack_format"], fmt)
+                    self.assertEqual(sign.call_args.args[0]["mode"], mode)
+
     def test_mod_upload_rejects_old_repacking_options(self) -> None:
-        for extra, expected in (({"compression_level": 3}, 422), ({"format": "rar"}, 400)):
+        for extra, expected in (({"compression_level": 3}, 422), ({"format": "exe"}, 400), ({"format": "gz"}, 400)):
             with self.subTest(extra=extra), \
                  patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"), \
                  patch.object(api_uploads.tools, "access_mods", AsyncMock()) as access:
@@ -1576,7 +1597,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 "status": "success",
                 "mod_id": 7,
                 "mode": "create",
-                "pack_format": "zip",
+                "pack_format": "tar.zst",
                 "bytes": 123,
                 "unpacked_bytes": 456,
             },
@@ -1584,7 +1605,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             api_uploads.tools,
             "storage_job_move",
             AsyncMock(return_value=(200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)),
-        ), patch.object(
+        ) as move, patch.object(
             api_uploads.mod_events,
             "enqueue_mod_event",
             AsyncMock(return_value=None),
@@ -1603,6 +1624,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
+        move.assert_awaited_once_with(job_id="job-archive", type="archive", path="mods/7/main.zip")
         self.assertEqual(mod.condition, 0)
         self.assertEqual(mod.size_direct, 321)
         self.assertEqual(mod.size_torrent, 250)
