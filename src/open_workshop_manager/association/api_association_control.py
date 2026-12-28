@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Query, Request, Response
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import Table, delete, func, insert, select, update
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_workshop_manager import permissions, standarts, tools
@@ -282,6 +284,35 @@ async def delete_game_genre(request: Request, game_id: int, genre_id: int):
     return Response(status_code=204)
 
 
+async def _write_mod_link(
+    request: Request,
+    mod_id: int,
+    target_id: int,
+    table: Table,
+    target_column: str,
+    **attributes: bool,
+) -> Response:
+    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
+    async with catalog.AsyncSessionLocal() as session:
+        await _ensure_mod_exists(session, request, mod_id)
+        await _ensure_mod_exists(session, request, target_id)
+        target = {target_column: target_id}
+        values = {"mod_id": mod_id, **target, **attributes}
+        if request.method == "PUT":
+            # A conflict has no mutable attributes. Reassigning its target is a no-op.
+            stmt = mysql_insert(table).values(values)
+            await session.execute(stmt.on_duplicate_key_update(attributes or target))
+        else:
+            try:
+                await session.execute(insert(table).values(values))
+            except IntegrityError as exc:
+                if exc.orig.args[:1] != (1062,):
+                    raise
+                _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
+        await session.commit()
+    return Response(status_code=204)
+
+
 @router.post(
     "/mods/{mod_id}/dependencies/{dependency_mod_id}",
     tags=["Association", "Mod"],
@@ -302,51 +333,10 @@ async def upsert_mod_dependency(
     dependency_mod_id: int,
     payload: ModDependencyUpsert | None = None,
 ):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    optional = bool(payload.optional) if payload is not None else False
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
-        await _ensure_mod_exists(session, request, dependency_mod_id)
-        exists = await session.execute(
-            select(catalog.mods_dependencies.c.optional).where(
-                catalog.mods_dependencies.c.mod_id == mod_id,
-                catalog.mods_dependencies.c.dependence == dependency_mod_id,
-            )
-        )
-        existing_row = exists.first()
-        if existing_row is not None:
-            if request.method == "POST":
-                _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
-            current_optional = bool(
-                getattr(
-                    existing_row,
-                    "optional",
-                    existing_row[0] if hasattr(existing_row, "__getitem__") else existing_row,
-                )
-            )
-            if current_optional != optional:
-                await session.execute(
-                    update(catalog.mods_dependencies)
-                    .where(
-                        catalog.mods_dependencies.c.mod_id == mod_id,
-                        catalog.mods_dependencies.c.dependence == dependency_mod_id,
-                    )
-                    .values(optional=optional)
-                )
-            await session.commit()
-            return Response(status_code=204)
-
-        await session.execute(
-            insert(catalog.mods_dependencies).values(
-                mod_id=mod_id,
-                dependence=dependency_mod_id,
-                optional=optional,
-            )
-        )
-        await session.commit()
-
-    return Response(status_code=204)
+    return await _write_mod_link(
+        request, mod_id, dependency_mod_id, catalog.mods_dependencies, "dependence",
+        optional=payload.optional if payload else False,
+    )
 
 
 @router.delete(
@@ -388,31 +378,9 @@ async def delete_mod_dependency(request: Request, mod_id: int, dependency_mod_id
     status_code=204,
 )
 async def upsert_mod_conflict(request: Request, mod_id: int, conflict_mod_id: int):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
-        await _ensure_mod_exists(session, request, conflict_mod_id)
-        exists = await session.execute(
-            select(catalog.mods_conflicts.c.conflict).where(
-                catalog.mods_conflicts.c.mod_id == mod_id,
-                catalog.mods_conflicts.c.conflict == conflict_mod_id,
-            )
-        )
-        if exists.first() is not None:
-            if request.method == "POST":
-                _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
-            return Response(status_code=204)
-
-        await session.execute(
-            insert(catalog.mods_conflicts).values(
-                mod_id=mod_id,
-                conflict=conflict_mod_id,
-            )
-        )
-        await session.commit()
-
-    return Response(status_code=204)
+    return await _write_mod_link(
+        request, mod_id, conflict_mod_id, catalog.mods_conflicts, "conflict",
+    )
 
 
 @router.delete(

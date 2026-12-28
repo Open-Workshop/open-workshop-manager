@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import mysql
 from sqlalchemy.sql.dml import Delete, Insert, Update
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -1853,11 +1854,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("false", insert_sql)
 
     def test_mod_dependency_put_updates_optional_flag(self) -> None:
-        session = _RecordingSession(
-            rows=[types.SimpleNamespace(optional=False)],
-            get_value=_mod(),
-            allow_writes=True,
-        )
+        session = _RecordingSession(get_value=_mod(), allow_writes=True)
         access_mods = AsyncMock(return_value=True)
 
         with (
@@ -1876,18 +1873,13 @@ class ModListSizeFilterTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 204)
-        self.assertEqual(
-            sum(isinstance(stmt, Update) for stmt in session.execute_statements), 1
-        )
-        update_stmt = next(
-            stmt for stmt in session.execute_statements if isinstance(stmt, Update)
-        )
-        update_sql = str(
-            update_stmt.compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        self.assertIn("unity_mods_dependencies", update_sql)
-        self.assertIn("optional", update_sql)
-        self.assertIn("true", update_sql)
+        self.assertEqual(len(session.execute_statements), 1)
+        stmt = session.execute_statements[0]
+        self.assertIsInstance(stmt, Insert)
+        compiled = stmt.compile(dialect=mysql.dialect())
+        self.assertIn("unity_mods_dependencies", str(compiled))
+        self.assertIn("ON DUPLICATE KEY UPDATE optional =", str(compiled))
+        self.assertTrue(compiled.params["optional"])
 
     def test_mod_conflict_post_creates_relation(self) -> None:
         session = _RecordingSession(get_value=_mod(), allow_writes=True)

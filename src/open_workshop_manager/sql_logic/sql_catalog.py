@@ -101,8 +101,8 @@ Index(
 mods_dependencies = Table(
     "unity_mods_dependencies",
     Base.metadata,  # Зависимости мода
-    Column("mod_id", Integer, ForeignKey("mods.id")),
-    Column("dependence", Integer, ForeignKey("mods.id")),
+    Column("mod_id", Integer, ForeignKey("mods.id"), nullable=False),
+    Column("dependence", Integer, ForeignKey("mods.id"), nullable=False),
     Column("optional", Boolean, nullable=False, server_default=text("0")),
     extend_existing=True,
 )
@@ -111,6 +111,7 @@ Index(
     "ix_unity_mods_dependencies_mod_dependence",
     mods_dependencies.c.mod_id,
     mods_dependencies.c.dependence,
+    unique=True,
 )
 Index(
     "ix_unity_mods_dependencies_dependence_mod",
@@ -121,14 +122,15 @@ Index(
 mods_conflicts = Table(
     "unity_mods_conflicts",
     Base.metadata,  # Конфликты мода
-    Column("mod_id", Integer, ForeignKey("mods.id")),
-    Column("conflict", Integer, ForeignKey("mods.id")),
+    Column("mod_id", Integer, ForeignKey("mods.id"), nullable=False),
+    Column("conflict", Integer, ForeignKey("mods.id"), nullable=False),
 )
 
 Index(
     "ix_unity_mods_conflicts_mod_conflict",
     mods_conflicts.c.mod_id,
     mods_conflicts.c.conflict,
+    unique=True,
 )
 Index(
     "ix_unity_mods_conflicts_conflict_mod",
