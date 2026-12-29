@@ -39,8 +39,11 @@ def db():
         catalog.Game.__table__,
         catalog.Mod.__table__,
         catalog.TagGroup.__table__,
-        catalog.Tag.__table__, catalog.TagTranslation.__table__,
+        catalog.Tag.__table__,
+        catalog.TagTranslation.__table__,
         catalog.mods_tags,
+        catalog.build_tags,
+        catalog.relation_tags,
         catalog.Modpack.__table__,
         catalog.modpacks_tags,
     ]

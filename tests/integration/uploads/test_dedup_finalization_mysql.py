@@ -22,6 +22,7 @@ from starlette.requests import Request
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.uploads import api_uploads
+from open_workshop_manager.mods import versions
 
 URL = os.environ.get("OW_MANAGER_UPLOAD_TEST_DATABASE_URL")
 
@@ -44,6 +45,16 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                     tables=[
                         catalog.Game.__table__,
                         catalog.Mod.__table__,
+                        catalog.ModVersion.__table__,
+                        catalog.ModBuild.__table__,
+                        catalog.Modpack.__table__,
+                        catalog.modpacks_and_mods,
+                        catalog.mods_tags,
+                        catalog.TagGroup.__table__,
+                        catalog.Tag.__table__,
+                        catalog.build_tags,
+                        catalog.DependencyGroup.__table__,
+                        catalog.BuildRelation.__table__,
                         catalog.UploadJob.__table__,
                         catalog.Resource.__table__,
                         catalog.ModEventOutbox.__table__,
@@ -80,6 +91,24 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             session.add(mod)
             await session.flush()
             self.mod_id = mod.id
+            version = catalog.ModVersion(
+                mod_id=mod.id, game_id=game.id, name="one", request_id="v1"
+            )
+            session.add(version)
+            await session.flush()
+            build = catalog.ModBuild(
+                version_id=version.id,
+                mod_id=mod.id,
+                game_id=game.id,
+                job_id=self.job_id,
+                filename="x.zip",
+                pack_format="zip",
+                file_ref=self.job_id,
+                request_id="b1",
+            )
+            session.add(build)
+            await session.flush()
+            self.build_id = build.id
             author = account.Account(username=self.job_id[:16], registration_date=datetime.datetime.now())
             session.add(author)
             await session.flush()
@@ -103,6 +132,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.payload = {
             "job_id": self.job_id,
             "mod_id": self.mod_id,
+            "build_id": self.build_id,
             "status": "success",
             "mode": "create",
             "pack_format": "zip",
@@ -159,7 +189,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
             patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
-            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
+            patch.object(versions.mod_events, "_enabled", return_value=True),
         ):
             responses = await asyncio.wait_for(
                 asyncio.gather(
@@ -173,6 +203,20 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 timeout=15,
             )
         self.assertEqual([r.status_code for r in responses], [200, 200])
+        self.assertEqual(await self.snapshot(), ("completed", 1, 0, 0))
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(versions, "require_edit", AsyncMock()),
+            patch.object(versions.mod_events, "_enabled", return_value=True),
+        ):
+            await asyncio.gather(
+                *(
+                    versions.publish(
+                        self.request, self.mod_id, self.build_id, versions.Publish()
+                    )
+                    for _ in range(2)
+                )
+            )
         self.assertEqual(await self.snapshot(), ("completed", 0, 1, 1))
         async with self.sessions() as session:
             events = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalars().all()
@@ -183,7 +227,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
             patch.object(api_uploads.tools, "storage_job_move", move),
-            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
+            patch.object(versions.mod_events, "_enabled", return_value=True),
         ):
             async with self.sessions() as completing:
                 job = await completing.get(
@@ -223,7 +267,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
             patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
-            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
+            patch.object(versions.mod_events, "_enabled", return_value=True),
         ):
             task = asyncio.create_task(api_uploads._handle_archive_completion(self.request, self.payload, self.job_id))
             await asyncio.wait_for(move_started.wait(), 5)
@@ -231,45 +275,30 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(public=2))
             release.set()
             await asyncio.wait_for(task, 5)
+            with patch.object(versions, "require_edit", AsyncMock()):
+                await versions.publish(
+                    self.request, self.mod_id, self.build_id, versions.Publish()
+                )
         async with self.sessions() as session:
             event = (await session.execute(select(catalog.ModEventOutbox).where(catalog.ModEventOutbox.mod_id == self.mod_id))).scalar_one()
         import json
         self.assertEqual(json.loads(event.payload)["public"], 2)
         self.assertEqual(await self.snapshot(), ("completed", 0, 1, 0))
 
-    async def test_finalization_counts_the_mods_current_game(self) -> None:
-        move_started, release = asyncio.Event(), asyncio.Event()
-        async with self.sessions.begin() as session:
-            game = catalog.Game(
-                name="moved to", type="test", mods_downloads=0, mods_count=0, source="local",
+    async def test_game_cannot_change_while_upload_is_staged(self):
+        from open_workshop_manager import standarts
+        from open_workshop_manager.mods import api_mod
+
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(api_mod.tools, "require_game_edit", AsyncMock()),
+            patch.object(api_mod.tools, "access_mods", AsyncMock()),
+            self.assertRaises(standarts.ConflictError) as caught,
+        ):
+            await api_mod.patch_mod(
+                self.request, self.mod_id, api_mod.ModPatch(game_id=self.game_id + 1)
             )
-            session.add(game)
-            await session.flush()
-            new_game_id = game.id
-
-        async def move(**_kwargs):
-            move_started.set()
-            await asyncio.wait_for(release.wait(), 5)
-            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
-
-        try:
-            with (
-                patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
-                patch.object(api_uploads.tools, "storage_job_move", side_effect=move),
-            ):
-                task = asyncio.create_task(api_uploads._handle_archive_completion(self.request, self.payload, self.job_id))
-                await asyncio.wait_for(move_started.wait(), 5)
-                async with self.sessions.begin() as session:
-                    await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(game=new_game_id))
-                release.set()
-                await asyncio.wait_for(task, 5)
-            self.assertEqual(await self.snapshot(), ("completed", 0, 0, 1))
-            async with self.sessions() as session:
-                self.assertEqual((await session.get(catalog.Game, new_game_id)).mods_count, 1)
-        finally:
-            async with self.sessions.begin() as session:
-                await session.execute(update(catalog.Mod).where(catalog.Mod.id == self.mod_id).values(game=self.game_id))
-                await session.execute(delete(catalog.Game).where(catalog.Game.id == new_game_id))
+        self.assertEqual(caught.exception.problem.code, "UPLOAD_PENDING")
 
     async def test_commit_failure_rolls_back_both_job_and_catalog(self) -> None:
         class FailCommitSession(AsyncSession):
@@ -287,12 +316,16 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(
                     return_value=(
                         200,
-                        {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654},
+                        {
+                            "direct_bytes": 321,
+                            "torrent_bytes": 321,
+                            "unpacked_bytes": 654,
+                        },
                         True,
                     )
                 ),
             ),
-            patch.object(api_uploads.mod_events, "_enabled", return_value=True),
+            patch.object(versions.mod_events, "_enabled", return_value=True),
         ):
             with self.assertRaisesRegex(RuntimeError, "simulated commit failure"):
                 await api_uploads._handle_archive_completion(

@@ -25,9 +25,17 @@ class CleanupTransactionMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.fail("test requires the local isolated ow_test_txn_atomicity database")
         self.engine = create_async_engine(url)
         self.account_tables = [account.RightsSet.__table__, account.Account.__table__, account.mod_and_author]
-        self.catalog_tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__, catalog.TagTranslation.__table__,
-                               catalog.Mod.__table__, catalog.UploadJob.__table__, catalog.mods_tags,
-                               catalog.mods_dependencies, catalog.mods_conflicts]
+        self.catalog_tables = [
+            catalog.Game.__table__,
+            catalog.TagGroup.__table__,
+            catalog.Tag.__table__,
+            catalog.TagTranslation.__table__,
+            catalog.Mod.__table__,
+            catalog.UploadJob.__table__,
+            catalog.mods_tags,
+            catalog.ModVersion.__table__,
+            catalog.ModBuild.__table__,
+        ]
         async with self.engine.begin() as conn:
             if await conn.run_sync(lambda sync: inspect(sync).get_table_names()):
                 self.fail("MySQL test database must be empty")

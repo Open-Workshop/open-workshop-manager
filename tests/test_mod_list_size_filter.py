@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy.dialects import mysql
 from sqlalchemy.sql.dml import Delete, Insert, Update
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -375,6 +374,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         app = FastAPI()
         standarts.install_exception_handlers(app)
         app.include_router(cls.api_mod_build.router)
+        app.include_router(cls.api_mod.versions.router)
         app.include_router(cls.api_mod.router)
         app.include_router(cls.api_tag.router)
         app.include_router(cls.api_tag_group.router)
@@ -594,7 +594,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         for stmt in (session.scalar_statements[0], session.execute_statements[0]):
             sql = str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
             self.assertIn("not (exists", sql)
-            self.assertIn("unity_mods_dependencies.mod_id = mods.id", sql)
+            self.assertIn("mod_build_relations.build_id =", sql)
             self.assertIn("mods.game = 1", sql)
         self.assertNotIn("limit", str(session.scalar_statements[0]).lower())
         self.assertIn("limit", str(session.execute_statements[0]).lower())
@@ -656,8 +656,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         ).lower()
         self.assertEqual(bare_count_sql, explicit_count_sql)
         self.assertEqual(bare_list_sql, explicit_list_sql)
-        self.assertIn("mods_dependencies", bare_count_sql)
-        self.assertIn("mods_dependencies", bare_list_sql)
+        self.assertIn("mod_build_relations", bare_count_sql)
+        self.assertIn("mod_build_relations", bare_list_sql)
 
     def test_mod_list_filters_dependencies_by_per_item_modes(self) -> None:
         session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -686,14 +686,14 @@ class ModListSizeFilterTests(unittest.TestCase):
                 compile_kwargs={"literal_binds": True}
             )
         ).lower()
-        self.assertIn("mods_dependencies", count_sql)
-        self.assertIn("mods_dependencies", list_sql)
+        self.assertIn("mod_build_relations", count_sql)
+        self.assertIn("mod_build_relations", list_sql)
         self.assertIn("optional", count_sql)
         self.assertIn("optional", list_sql)
-        self.assertIn("is false", count_sql)
-        self.assertIn("is true", count_sql)
-        self.assertIn("is false", list_sql)
-        self.assertIn("is true", list_sql)
+        self.assertIn("required", count_sql)
+        self.assertIn("optional", count_sql)
+        self.assertIn("required", list_sql)
+        self.assertIn("optional", list_sql)
 
     def test_mod_list_excludes_conflicting_mods(self) -> None:
         session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -722,10 +722,10 @@ class ModListSizeFilterTests(unittest.TestCase):
                 compile_kwargs={"literal_binds": True}
             )
         ).lower()
-        self.assertIn("mods_conflicts", count_sql)
-        self.assertIn("mods_conflicts", list_sql)
-        self.assertIn("conflict", count_sql)
-        self.assertIn("conflict", list_sql)
+        self.assertIn("mod_build_relations", count_sql)
+        self.assertIn("mod_build_relations", list_sql)
+        self.assertIn("blocking", count_sql)
+        self.assertIn("blocking", list_sql)
         self.assertIn("8", count_sql)
         self.assertIn("9", count_sql)
         self.assertIn("8", list_sql)
@@ -788,8 +788,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         ).lower()
         self.assertEqual(bare_count_sql, explicit_count_sql)
         self.assertEqual(bare_list_sql, explicit_list_sql)
-        self.assertIn("mods_dependencies", bare_count_sql)
-        self.assertIn("mods_dependencies", bare_list_sql)
+        self.assertIn("mod_build_relations", bare_count_sql)
+        self.assertIn("mod_build_relations", bare_list_sql)
 
     def test_mod_list_excludes_dependencies_by_per_item_modes(self) -> None:
         session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -818,14 +818,14 @@ class ModListSizeFilterTests(unittest.TestCase):
                 compile_kwargs={"literal_binds": True}
             )
         ).lower()
-        self.assertIn("mods_dependencies", count_sql)
-        self.assertIn("mods_dependencies", list_sql)
+        self.assertIn("mod_build_relations", count_sql)
+        self.assertIn("mod_build_relations", list_sql)
         self.assertIn("optional", count_sql)
         self.assertIn("optional", list_sql)
-        self.assertIn("is false", count_sql)
-        self.assertIn("is true", count_sql)
-        self.assertIn("is false", list_sql)
-        self.assertIn("is true", list_sql)
+        self.assertIn("required", count_sql)
+        self.assertIn("optional", count_sql)
+        self.assertIn("required", list_sql)
+        self.assertIn("optional", list_sql)
 
     def test_mod_list_rejects_invalid_size_range(self) -> None:
         response = self.client.get(
@@ -1312,7 +1312,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         ):
             response = self.client.put(
                 "/modpacks/17/mods",
-                json={"items": [{"mod_id": i} for i in [7, 8, 9]]},
+                json={"items": [{"mod_id": i, "build_id": i} for i in [7, 8, 9]]},
             )
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["code"], "MODPACK_MOD_GAME_MISMATCH")
@@ -1449,465 +1449,9 @@ class ModListSizeFilterTests(unittest.TestCase):
         ).lower()
         self.assertIn("steam", list_sql)
 
-    def test_mod_info_includes_dependency_collection(self) -> None:
-        session = _RecordingSession(
-            rows=[1, 2, 3],
-            get_value=_mod(git_url="https://github.com/Open-Workshop/example-mod"),
-        )
-
-        with patch.object(
-            self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-        ):
-            response = self.client.get(
-                f"{self.main_url}/mods/7",
-                params={"include": ["dependencies"]},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertIn("adult", body)
-        self.assertFalse(body["adult"])
-        self.assertEqual(
-            body["git_url"], "https://github.com/Open-Workshop/example-mod"
-        )
-        self.assertEqual(
-            body["dependencies"],
-            {
-                "count": 3,
-                "items": [
-                    {"mod_id": 1, "optional": False},
-                    {"mod_id": 2, "optional": False},
-                    {"mod_id": 3, "optional": False},
-                ],
-            },
-        )
-        self.assertNotIn("dependencies_count", body)
-        self.assertNotIn("conflicts", body)
-
-    def test_mod_info_includes_conflicts_scope(self) -> None:
-        session = _RecordingSession(rows=[1, 5], get_value=_mod())
-
-        with patch.object(
-            self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-        ):
-            response = self.client.get(
-                f"{self.main_url}/mods/7",
-                params={"include": ["conflicts"], "scope": "incoming"},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body["conflicts"], {"count": 2, "items": [1, 5]})
-        sql = " ".join(
-            str(
-                session.execute_statements[0].compile(
-                    compile_kwargs={"literal_binds": True}
-                )
-            )
-            .lower()
-            .split()
-        )
-        self.assertIn("unity_mods_conflicts.mod_id as mod_id", sql)
-        self.assertIn("unity_mods_conflicts.conflict = 7", sql)
-
-    def test_mod_dependencies_endpoint_returns_count_and_items(self) -> None:
-        session = _RecordingSession(rows=[1, 2, 3], get_value=_mod())
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_mod.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.get(f"{self.main_url}/mods/7/dependencies")
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(
-            body,
-            {
-                "count": 3,
-                "items": [
-                    {"mod_id": 1, "optional": False},
-                    {"mod_id": 2, "optional": False},
-                    {"mod_id": 3, "optional": False},
-                ],
-            },
-        )
-        access_mods.assert_awaited_once()
-
-    def test_mod_dependencies_endpoint_serializes_optional_flags(self) -> None:
-        session = _RecordingSession(
-            rows=[
-                types.SimpleNamespace(dependence=1, optional=True),
-                types.SimpleNamespace(dependence=2, optional=False),
-            ],
-            get_value=_mod(),
-        )
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_mod.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.get(f"{self.main_url}/mods/7/dependencies")
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(
-            body,
-            {
-                "count": 2,
-                "items": [
-                    {"mod_id": 1, "optional": True},
-                    {"mod_id": 2, "optional": False},
-                ],
-            },
-        )
-
-    def test_mod_dependency_delete_removes_relation(self) -> None:
-        session = _RecordingSession(get_value=_mod(), allow_writes=True)
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_association.catalog, "AsyncSessionLocal", return_value=session
-            ) as sessions,
-            patch.object(
-                self.api_association.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.delete(f"{self.main_url}/mods/7/dependencies/13")
-
-        self.assertEqual(response.status_code, 204)
-        sessions.assert_called_once()
-        self.assertEqual(
-            sum(isinstance(stmt, Delete) for stmt in session.execute_statements), 1
-        )
-        delete_stmt = next(
-            stmt for stmt in session.execute_statements if isinstance(stmt, Delete)
-        )
-        delete_sql = str(
-            delete_stmt.compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        self.assertIn("unity_mods_dependencies", delete_sql)
-        self.assertIn("mod_id", delete_sql)
-        self.assertIn("dependence", delete_sql)
-        access_mods.assert_awaited_once()
-
-    def test_mod_conflicts_endpoint_returns_count_and_items(self) -> None:
-        session = _RecordingSession(rows=[1, 5], get_value=_mod())
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_mod.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.get(f"{self.main_url}/mods/7/conflicts")
-
-        self.assertEqual(response.status_code, 200)
-        body = response.json()
-        self.assertEqual(body, {"count": 2, "items": [1, 5]})
-        access_mods.assert_awaited_once()
-
-    def test_mod_conflicts_endpoint_scope_controls_direction(self) -> None:
-        cases = {
-            "outgoing": (
-                "unity_mods_conflicts.conflict as mod_id",
-                "unity_mods_conflicts.mod_id = 7",
-            ),
-            "incoming": (
-                "unity_mods_conflicts.mod_id as mod_id",
-                "unity_mods_conflicts.conflict = 7",
-            ),
-            "all": (
-                "select distinct case when",
-                "unity_mods_conflicts.mod_id = 7 or unity_mods_conflicts.conflict = 7",
-            ),
-        }
-
-        for scope, expected_snippets in cases.items():
-            with self.subTest(scope=scope):
-                session = _RecordingSession(rows=[1, 5], get_value=_mod())
-                access_mods = AsyncMock(return_value=True)
-
-                with (
-                    patch.object(
-                        self.api_mod.catalog, "AsyncSessionLocal", return_value=session
-                    ),
-                    patch.object(
-                        self.api_mod.tools,
-                        "access_mods",
-                        access_mods,
-                    ),
-                ):
-                    response = self.client.get(
-                        f"{self.main_url}/mods/7/conflicts",
-                        params={"scope": scope},
-                    )
-
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json(), {"count": 2, "items": [1, 5]})
-                access_mods.assert_awaited_once()
-                sql = " ".join(
-                    str(
-                        session.execute_statements[0].compile(
-                            compile_kwargs={"literal_binds": True}
-                        )
-                    )
-                    .lower()
-                    .split()
-                )
-                for expected_snippet in expected_snippets:
-                    self.assertIn(expected_snippet, sql)
-
-    def test_mod_build_conflicts_endpoint_returns_conflicting_mod_ids(self) -> None:
-        session = _RecordingSession(
-            execute_results=[
-                [1, 2, 3],
-                [
-                    (1, 2),
-                    (3, 2),
-                ],
-                [
-                    (1, "One"),
-                    (2, "Two"),
-                    (3, "Three"),
-                ],
-            ],
-            get_value=_mod(),
-        )
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_mod_build.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_mod_build.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.get(
-                "/mods/build/conflicts",
-                params=[("mods_ids", 1), ("mods_ids", 2), ("mods_ids", 3)],
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(),
-            {
-                "nodes": [
-                    {
-                        "mod_id": 1,
-                        "mod_name": "One",
-                        "selected": True,
-                    },
-                    {
-                        "mod_id": 2,
-                        "mod_name": "Two",
-                        "selected": True,
-                    },
-                    {
-                        "mod_id": 3,
-                        "mod_name": "Three",
-                        "selected": True,
-                    },
-                ],
-                "edges": [
-                    {
-                        "source_mod_id": 1,
-                        "target_mod_id": 2,
-                    },
-                    {
-                        "source_mod_id": 2,
-                        "target_mod_id": 3,
-                    },
-                ],
-            },
-        )
-        access_mods.assert_awaited_once()
-        self.assertEqual(len(session.execute_statements), 3)
-
-    def test_mod_build_missing_dependencies_endpoint_traverses_required_chain(
-        self,
-    ) -> None:
-        session = _RecordingSession(
-            execute_results=[
-                [1],
-                [(1, 2), (1, 4)],
-                [(2, 3)],
-                [],
-                [
-                    (1, "D"),
-                    (2, "B"),
-                    (3, "A"),
-                ],
-            ],
-            get_value=_mod(),
-        )
-        access_mods = AsyncMock(side_effect=[True, [2], [3]])
-
-        with (
-            patch.object(
-                self.api_mod_build.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_mod_build.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.get(
-                "/mods/build/dependencies/missing",
-                params=[("mods_ids", 1)],
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(),
-            {
-                "nodes": [
-                    {
-                        "mod_id": 1,
-                        "mod_name": "D",
-                        "selected": True,
-                    },
-                    {
-                        "mod_id": 2,
-                        "mod_name": "B",
-                        "selected": False,
-                    },
-                    {
-                        "mod_id": 3,
-                        "mod_name": "A",
-                        "selected": False,
-                    },
-                ],
-                "edges": [
-                    {
-                        "source_mod_id": 1,
-                        "target_mod_id": 2,
-                    },
-                    {
-                        "source_mod_id": 2,
-                        "target_mod_id": 3,
-                    },
-                ],
-            },
-        )
-        self.assertEqual(
-            [call.kwargs["mods_ids"] for call in access_mods.await_args_list],
-            [[1], [2, 4], [3]],
-        )
-        self.assertTrue(access_mods.await_args_list[1].kwargs["check_mode"])
-        self.assertEqual(len(session.execute_statements), 5)
-
-    def test_mod_dependency_post_creates_optional_false_by_default(self) -> None:
-        session = _RecordingSession(get_value=_mod(), allow_writes=True)
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_association.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_association.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.post(f"{self.main_url}/mods/7/dependencies/13")
-
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual(
-            sum(isinstance(stmt, Insert) for stmt in session.execute_statements), 1
-        )
-        insert_stmt = next(
-            stmt for stmt in session.execute_statements if isinstance(stmt, Insert)
-        )
-        insert_sql = str(
-            insert_stmt.compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        self.assertIn("unity_mods_dependencies", insert_sql)
-        self.assertIn("optional", insert_sql)
-        self.assertIn("false", insert_sql)
-
-    def test_mod_dependency_put_updates_optional_flag(self) -> None:
-        session = _RecordingSession(get_value=_mod(), allow_writes=True)
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_association.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_association.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.put(
-                f"{self.main_url}/mods/7/dependencies/13",
-                json={"optional": True},
-            )
-
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual(len(session.execute_statements), 1)
-        stmt = session.execute_statements[0]
-        self.assertIsInstance(stmt, Insert)
-        compiled = stmt.compile(dialect=mysql.dialect())
-        self.assertIn("unity_mods_dependencies", str(compiled))
-        self.assertIn("ON DUPLICATE KEY UPDATE optional =", str(compiled))
-        self.assertTrue(compiled.params["optional"])
-
-    def test_mod_conflict_post_creates_relation(self) -> None:
-        session = _RecordingSession(get_value=_mod(), allow_writes=True)
-        access_mods = AsyncMock(return_value=True)
-
-        with (
-            patch.object(
-                self.api_association.catalog, "AsyncSessionLocal", return_value=session
-            ),
-            patch.object(
-                self.api_association.tools,
-                "access_mods",
-                access_mods,
-            ),
-        ):
-            response = self.client.post(f"{self.main_url}/mods/7/conflicts/13")
-
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual(
-            sum(isinstance(stmt, Insert) for stmt in session.execute_statements), 1
-        )
-        insert_stmt = next(
-            stmt for stmt in session.execute_statements if isinstance(stmt, Insert)
-        )
-        insert_sql = str(
-            insert_stmt.compile(compile_kwargs={"literal_binds": True})
-        ).lower()
-        self.assertIn("unity_mods_conflicts", insert_sql)
+    def test_mod_level_links_were_retired(self):
+        for path in ("/mods/7/dependencies/2", "/mods/7/conflicts/2"):
+            self.assertIn(self.client.put(path).status_code, (404, 405))
 
     def test_mod_authors_put_adds_author(self) -> None:
         catalog_session = _RecordingSession(get_value=_mod())
@@ -2037,7 +1581,11 @@ class ModListSizeFilterTests(unittest.TestCase):
 
     def test_mod_download_url_registers_download_and_returns_storage_url(self) -> None:
         session = _RecordingSession(
-            get_value=_mod(name="Downloadable Mod"), allow_writes=True
+            get_value=_mod(name="Downloadable Mod"),
+            allow_writes=True,
+            scalar_values=[
+                types.SimpleNamespace(file_ref="mods/7/builds/abc", pack_format="zip")
+            ],
         )
         access_mods = AsyncMock(return_value=True)
         publish_event = AsyncMock(return_value=None)
@@ -2053,7 +1601,9 @@ class ModListSizeFilterTests(unittest.TestCase):
             ),
             patch.object(self.api_mod.mod_events, "enqueue_mod_event", publish_event),
         ):
-            response = self.client.post(f"{self.main_url}/mods/7/download-url")
+            response = self.client.post(
+                f"{self.main_url}/mods/7/download-url?build_id=42"
+            )
 
         self.assertEqual(response.status_code, 201)
         body = response.json()
@@ -2062,7 +1612,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(body["filename"], "Downloadable_Mod")
         self.assertEqual(
             body["download_url"],
-            f"{self.storage_url}/download/archive/mods/7/main.zip?filename=Downloadable_Mod",
+            f"{self.storage_url}/download/archive/mods/7/builds/abc?filename=Downloadable_Mod",
         )
         self.assertEqual(session.commit_count, 1)
         self.assertTrue(
@@ -2593,8 +2143,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "dates",
                 "game",
                 "tags",
-                "dependencies",
-                "conflicts",
+                "builds",
                 "authors",
                 "resources",
             },
@@ -2607,8 +2156,7 @@ class ModListSizeFilterTests(unittest.TestCase):
                 "dates",
                 "game",
                 "tags",
-                "dependencies",
-                "conflicts",
+                "builds",
                 "authors",
                 "resources",
             },
@@ -2629,24 +2177,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(
             include_enum("/tags/{tag_id}", "get"), {"unused", "group"}
         )
-        scope_enum = lambda path, method: next(
-            parameter
-            for parameter in schema["paths"][path][method]["parameters"]
-            if parameter["name"] == "scope"
-        )["schema"]["enum"]
-        self.assertEqual(scope_enum("/mods", "get"), ["outgoing", "incoming", "all"])
-        self.assertEqual(
-            scope_enum("/mods/{mod_id}", "get"), ["outgoing", "incoming", "all"]
-        )
-        self.assertEqual(
-            scope_enum("/mods/{mod_id}/conflicts", "get"),
-            ["outgoing", "incoming", "all"],
-        )
         self.assertIn("adult", parameter_names("/mods", "get"))
         self.assertIn("show_not_public", parameter_names("/mods", "get"))
-        self.assertIn("scope", parameter_names("/mods", "get"))
-        self.assertIn("scope", parameter_names("/mods/{mod_id}", "get"))
-        self.assertIn("scope", parameter_names("/mods/{mod_id}/conflicts", "get"))
         self.assertIn("show_not_public", parameter_names("/mods/feed", "get"))
         self.assertIn("author_id", parameter_names("/mods/feed", "get"))
         self.assertIn("user", parameter_names("/mods/feed", "get"))
@@ -2699,7 +2231,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("ModpackModsUpsert", schema["components"]["schemas"])
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModRead"]["properties"]),
-            {"mod_id", "sort_order", "auto_added"},
+            {"mod_id", "build_id", "sort_order", "auto_added"},
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModsRead"]["properties"]),
@@ -2707,25 +2239,16 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModUpsert"]["properties"]),
-            {"mod_id", "auto_added"},
+            {"mod_id", "build_id", "auto_added"},
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModsUpsert"]["properties"]),
             {"items"},
         )
-        build_node_read = schema["components"]["schemas"]["ModBuildNodeRead"]
-        self.assertEqual(
-            set(build_node_read["properties"]),
-            {"mod_id", "mod_name", "selected"},
-        )
-        build_edge_read = schema["components"]["schemas"]["ModBuildEdgeRead"]
-        self.assertEqual(
-            set(build_edge_read["properties"]),
-            {"source_mod_id", "target_mod_id"},
-        )
         self.assertIn("/mods/{mod_id}/rating", schema["paths"])
-        self.assertIn("/mods/build/conflicts", schema["paths"])
-        self.assertIn("/mods/build/dependencies/missing", schema["paths"])
+        self.assertIn("/mods/build/check", schema["paths"])
+        self.assertIn("/mods/{mod_id}/versions", schema["paths"])
+        self.assertIn("/mods/{mod_id}/builds/{build_id}/publish", schema["paths"])
         self.assertIn("/tags", schema["paths"])
         self.assertNotIn("/tags/orphaned", schema["paths"])
         self.assertIn("/tags/merge", schema["paths"])
@@ -2807,22 +2330,6 @@ class ModListSizeFilterTests(unittest.TestCase):
             if parameter["name"] == "dependencies"
         )
         self.assertEqual(dependencies_param["schema"]["items"]["type"], "string")
-        build_conflicts_param = next(
-            parameter
-            for parameter in schema["paths"]["/mods/build/conflicts"]["get"][
-                "parameters"
-            ]
-            if parameter["name"] == "mods_ids"
-        )
-        self.assertEqual(build_conflicts_param["schema"]["items"]["type"], "integer")
-        build_missing_param = next(
-            parameter
-            for parameter in schema["paths"]["/mods/build/dependencies/missing"]["get"][
-                "parameters"
-            ]
-            if parameter["name"] == "mods_ids"
-        )
-        self.assertEqual(build_missing_param["schema"]["items"]["type"], "integer")
         excluded_dependencies_param = next(
             parameter
             for parameter in schema["paths"]["/mods"]["get"]["parameters"]
@@ -2830,28 +2337,6 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         self.assertEqual(
             excluded_dependencies_param["schema"]["items"]["type"], "string"
-        )
-        build_conflict_graph_read = schema["components"]["schemas"][
-            "ModBuildConflictGraphRead"
-        ]
-        self.assertEqual(
-            build_conflict_graph_read["properties"]["nodes"]["items"]["$ref"],
-            "#/components/schemas/ModBuildNodeRead",
-        )
-        self.assertEqual(
-            build_conflict_graph_read["properties"]["edges"]["items"]["$ref"],
-            "#/components/schemas/ModBuildEdgeRead",
-        )
-        build_dependency_graph_read = schema["components"]["schemas"][
-            "ModBuildDependencyGraphRead"
-        ]
-        self.assertEqual(
-            build_dependency_graph_read["properties"]["nodes"]["items"]["$ref"],
-            "#/components/schemas/ModBuildNodeRead",
-        )
-        self.assertEqual(
-            build_dependency_graph_read["properties"]["edges"]["items"]["$ref"],
-            "#/components/schemas/ModBuildEdgeRead",
         )
         self.assertEqual(
             include_enum("/profiles/{user_id}", "get"),

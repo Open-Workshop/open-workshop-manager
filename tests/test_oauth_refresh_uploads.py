@@ -14,8 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, insert
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.dml import Delete, Insert, Update
-
+from sqlalchemy.sql.dml import Delete, Update
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -840,26 +839,21 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(captured_payload["target_path"], "7.webp")
         access_profile.assert_awaited_once()
 
-    def test_mod_archive_format_is_signed_for_creation_and_replacement(self) -> None:
-        for mode, condition in (("create", 1), ("replace", 0)):
-            for fmt in ("zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"):
-                mod = SimpleNamespace(id=7, condition=condition, source="local",
-                                      source_id=None, game=None, public=0)
-                session = _MutableSession(get_map={sql_catalog.Mod: mod})
-                with (
-                    self.subTest(mode=mode, fmt=fmt),
-                    patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"),
-                    patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)),
-                    patch.object(api_uploads.tools, "create_transfer_jwt", return_value="token") as sign,
-                    patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session),
-                ):
-                    response = self.client.post("/uploads", json={
-                        "kind": "mod_archive", "owner_type": "mod", "owner_id": 7,
-                        "mode": mode, "format": fmt,
-                    })
-                    self.assertEqual(response.status_code, 201, response.text)
-                    self.assertEqual(sign.call_args.args[0]["pack_format"], fmt)
-                    self.assertEqual(sign.call_args.args[0]["mode"], mode)
+    def test_existing_mod_file_cannot_be_overwritten(self):
+        with patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"):
+            response = self.client.post(
+                "/uploads",
+                json={
+                    "kind": "mod_archive",
+                    "owner_type": "mod",
+                    "owner_id": 7,
+                    "mode": "replace",
+                    "version_id": 1,
+                    "request_id": "test",
+                    "filename": "x.zip",
+                },
+            )
+        self.assertEqual(response.status_code, 400)
 
     def test_mod_upload_rejects_old_repacking_options(self) -> None:
         for extra, expected in (({"compression_level": 3}, 422), ({"format": "exe"}, 400), ({"format": "gz"}, 400)):
@@ -872,88 +866,6 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 })
                 self.assertEqual(response.status_code, expected)
                 access.assert_not_awaited()
-
-    def test_mod_archive_create_rejects_published_mod(self) -> None:
-        mod = SimpleNamespace(
-            id=7,
-            condition=0,
-            source="local",
-            source_id=None,
-            game=None,
-            name="Published mod",
-            description="Desc",
-            public=0,
-        )
-        session = _MutableSession(get_map={sql_catalog.Mod: mod})
-
-        with patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret", create=True), patch.object(
-            api_uploads.tools,
-            "access_mods",
-            AsyncMock(return_value=True),
-        ), patch.object(
-            api_uploads.tools,
-            "create_transfer_jwt",
-            side_effect=AssertionError("token should not be created"),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ):
-            response = self.client.post(
-                "/uploads",
-                json={
-                    "kind": "mod_archive",
-                    "owner_type": "mod",
-                    "owner_id": 7,
-                    "mode": "create",
-                },
-            )
-
-        self.assertEqual(response.status_code, 412)
-        body = response.json()
-        self.assertEqual(body["code"], "MOD_UPLOAD_MODE_MISMATCH")
-        self.assertEqual(session.commit_count, 0)
-
-    def test_mod_archive_replace_rejects_draft_mod(self) -> None:
-        mod = SimpleNamespace(
-            id=7,
-            condition=1,
-            source="local",
-            source_id=None,
-            game=None,
-            name="Draft mod",
-            description="Desc",
-            public=0,
-        )
-        session = _MutableSession(get_map={sql_catalog.Mod: mod})
-
-        with patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret", create=True), patch.object(
-            api_uploads.tools,
-            "access_mods",
-            AsyncMock(return_value=True),
-        ), patch.object(
-            api_uploads.tools,
-            "create_transfer_jwt",
-            side_effect=AssertionError("token should not be created"),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ):
-            response = self.client.post(
-                "/uploads",
-                json={
-                    "kind": "mod_archive",
-                    "owner_type": "mod",
-                    "owner_id": 7,
-                    "mode": "replace",
-                },
-            )
-
-        self.assertEqual(response.status_code, 412)
-        body = response.json()
-        self.assertEqual(body["code"], "MOD_UPLOAD_MODE_MISMATCH")
-        self.assertEqual(session.commit_count, 0)
 
     def test_get_upload_reads_persisted_row_when_cache_is_empty(self) -> None:
         upload_row = SimpleNamespace(
@@ -971,14 +883,17 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         session = _MutableSession(get_map={sql_catalog.UploadJob: upload_row})
         access_mods = AsyncMock(return_value=True)
 
-        with patch.object(
-            api_uploads.tools,
-            "access_mods",
-            access_mods,
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
+        with (
+            patch.object(
+                api_uploads.versions,
+                "require_edit",
+                access_mods,
+            ),
+            patch.object(
+                api_uploads.catalog,
+                "AsyncSessionLocal",
+                return_value=session,
+            ),
         ):
             response = self.client.get("/uploads/job-db")
 
@@ -988,32 +903,55 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(set(body.keys()), {"status", "expires_at"})
         self.assertEqual(api_uploads.UPLOAD_JOBS["job-db"].status, "created")
         access_mods.assert_awaited_once()
-        self.assertEqual(access_mods.await_args.kwargs["mods_ids"], [7])
-        self.assertTrue(access_mods.await_args.kwargs["edit"])
+        self.assertEqual(access_mods.await_args.args[1:], (7, "new_version"))
 
     def test_renew_upload_credential_revalidates_access_and_preserves_target(self) -> None:
         secret = "test-only-transfer-secret-with-enough-entropy"
         now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
-        old_claims = {"job_id":"abcd1234", "iss":"manager", "aud":"storage", "iat":now-600, "exp":now-300,
-                      "transfer_kind":"archive", "mod_id":7, "mode":"create", "pack_format":"zip"}
+        old_claims = {
+            "job_id": "abcd1234",
+            "iss": "manager",
+            "aud": "storage",
+            "iat": now - 600,
+            "exp": now - 300,
+            "transfer_kind": "archive",
+            "mod_id": 7,
+            "mode": "create",
+            "pack_format": "zip",
+            "target_path": "mods/7/builds/abcd1234",
+            "build_id": 13,
+        }
         expired = api_uploads.jwt.encode(old_claims, secret, algorithm="HS256")
         job = UploadRead(id="abcd1234", kind="mod_archive", status="created", transfer_url=f"https://storage.example/transfer/upload?token={expired}", ws_url="", owner_type="mod", owner_id=7, mode="create")
         access = AsyncMock(return_value=True)
         row = SimpleNamespace(**job.model_dump())
         session = _MutableSession(get_map={sql_catalog.UploadJob: row})
-        with patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)), \
-             patch.object(api_uploads.tools, "access_mods", access), \
-             patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session), \
-             patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", secret), \
-             patch.object(api_uploads.config, "TRANSFER_JWT_TTL_SECONDS", 300), \
-             patch.object(api_uploads.config, "STORAGE_URL", "https://storage.example"):
+        with (
+            patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)),
+            patch.object(api_uploads.versions, "require_edit", access),
+            patch.object(
+                api_uploads.catalog, "AsyncSessionLocal", return_value=session
+            ),
+            patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", secret),
+            patch.object(api_uploads.config, "TRANSFER_JWT_TTL_SECONDS", 300),
+            patch.object(api_uploads.config, "STORAGE_URL", "https://storage.example"),
+        ):
             response = self.client.post("/uploads/abcd1234/credential")
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["transfer_url"].startswith("https://storage.example/transfer/upload?"))
         self.assertTrue(response.json()["ws_url"].startswith("https://storage.example/transfer/ws/"))
         token = api_uploads.parse_qs(api_uploads.urlsplit(response.json()["transfer_url"]).query)["token"][0]
         renewed = api_uploads.jwt.decode(token, secret, algorithms=["HS256"], audience="storage", issuer="manager")
-        for name in ("job_id", "transfer_kind", "mod_id", "mode", "pack_format"):
+        self.assertEqual(response.json()["build_id"], 13)
+        for name in (
+            "job_id",
+            "transfer_kind",
+            "mod_id",
+            "mode",
+            "pack_format",
+            "target_path",
+            "build_id",
+        ):
             self.assertEqual(renewed[name], old_claims[name])
         self.assertGreater(renewed["exp"], now)
         self.assertEqual(session.commit_count, 1)
@@ -1024,16 +962,38 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
         token = api_uploads.jwt.encode({"job_id":"abcd1234", "iss":"manager", "aud":"storage", "exp":now-10}, "wrong-secret-with-enough-entropy", algorithm="HS256")
         job = UploadRead(id="abcd1234", kind="mod_archive", status="created", transfer_url=f"https://storage.example/transfer/upload?token={token}", ws_url="", owner_type="mod", owner_id=7, mode="create")
-        with patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)), \
-             patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)), \
-             patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "test-only-transfer-secret-with-enough-entropy"), \
-             patch.object(api_uploads.config, "TRANSFER_JWT_TTL_SECONDS", 300):
+        with (
+            patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)),
+            patch.object(
+                api_uploads.versions, "require_edit", AsyncMock(return_value=True)
+            ),
+            patch.object(
+                api_uploads.config,
+                "TRANSFER_JWT_SECRET",
+                "test-only-transfer-secret-with-enough-entropy",
+            ),
+            patch.object(api_uploads.config, "TRANSFER_JWT_TTL_SECONDS", 300),
+        ):
             self.assertEqual(self.client.post("/uploads/abcd1234/credential").status_code, 500)
-        with patch.object(api_uploads, "_load_job", AsyncMock(return_value=job.model_copy(update={"status":"completed"}))), \
-             patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)):
+        with (
+            patch.object(
+                api_uploads,
+                "_load_job",
+                AsyncMock(return_value=job.model_copy(update={"status": "completed"})),
+            ),
+            patch.object(
+                api_uploads.versions, "require_edit", AsyncMock(return_value=True)
+            ),
+        ):
             self.assertEqual(self.client.post("/uploads/abcd1234/credential").status_code, 409)
-        with patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)), \
-             patch.object(api_uploads.tools, "access_mods", AsyncMock(side_effect=HTTPException(status_code=403))):
+        with (
+            patch.object(api_uploads, "_load_job", AsyncMock(return_value=job)),
+            patch.object(
+                api_uploads.versions,
+                "require_edit",
+                AsyncMock(side_effect=HTTPException(status_code=403)),
+            ),
+        ):
             self.assertEqual(self.client.post("/uploads/abcd1234/credential").status_code, 403)
 
     def test_get_upload_refreshes_status_changed_by_another_worker(self) -> None:
@@ -1047,8 +1007,14 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         row = SimpleNamespace(**cached.model_dump())
         row.status = "completed"
         session = _MutableSession(get_map={sql_catalog.UploadJob: row})
-        with patch.object(api_uploads.tools, "access_mods", AsyncMock(return_value=True)), \
-             patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+        with (
+            patch.object(
+                api_uploads.versions, "require_edit", AsyncMock(return_value=True)
+            ),
+            patch.object(
+                api_uploads.catalog, "AsyncSessionLocal", return_value=session
+            ),
+        ):
             response = self.client.get("/uploads/job-db")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "completed")
@@ -1273,10 +1239,17 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                          ws_url="wss://storage.example/transfer/ws/job-archive",
                          owner_type="mod", owner_id=7, mode="create")
         api_uploads.UPLOAD_JOBS[job.id] = job
-        row = SimpleNamespace(id=job.id, status="created")
-        session = _MutableSession(get_map={sql_catalog.UploadJob: row})
+        row = SimpleNamespace(
+            id=job.id, status="created", kind=job.kind, owner_type=job.owner_type,
+            owner_id=job.owner_id, mode=job.mode,
+        )
+        build = SimpleNamespace(id=1, status="staging", mod_id=7, pack_format="zip")
+        session = _MutableSession(
+            get_map={sql_catalog.UploadJob: row}, scalar_values=[build, build]
+        )
         callback = {"job_id": job.id, "transfer_kind": "archive", "status": "failed",
-                    "mod_id": 7, "storage_layout": "dedup-v1"}
+                    "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip",
+                    "storage_layout": "dedup-v1"}
         with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
              patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session), \
              patch.object(session, "commit", AsyncMock(side_effect=[RuntimeError("database failure"), None, None])):
@@ -1340,7 +1313,17 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                                       game=None, size_direct=0, size_torrent=0, size_unpacked=None)
                 row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                                       owner_type="mod", owner_id=7, mode="create")
-                session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
+                build = SimpleNamespace(
+                    id=1,
+                    status="staging",
+                    mod_id=7,
+                    pack_format="zip",
+                    file_ref="mods/7/builds/abc",
+                )
+                session = _MutableSession(
+                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
+                    scalar_values=[build, build, build],
+                )
                 api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
                     id="job-archive", kind="mod_archive", status="created",
                     transfer_url="https://storage.example/transfer/upload",
@@ -1348,11 +1331,38 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     owner_type="mod", owner_id=7, mode="create",
                 )
                 callback = {"job_id": "job-archive", "transfer_kind": "archive", "status": "success",
-                            "mod_id": 7, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
-                with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
-                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(side_effect=[first, (200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)])), \
-                     patch.object(api_uploads.mod_events, "enqueue_mod_event", AsyncMock()), \
-                     patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+                            "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
+                with (
+                    patch.object(
+                        api_uploads.tools, "decode_transfer_jwt", return_value=callback
+                    ),
+                    patch.object(
+                        api_uploads.tools,
+                        "storage_job_move",
+                        AsyncMock(
+                            side_effect=[
+                                first,
+                                (
+                                    200,
+                                    {
+                                        "direct_bytes": 321,
+                                        "torrent_bytes": 250,
+                                        "unpacked_bytes": 654,
+                                    },
+                                    True,
+                                ),
+                            ]
+                        ),
+                    ),
+                    patch.object(
+                        api_uploads.versions.mod_events,
+                        "enqueue_mod_event",
+                        AsyncMock(),
+                    ),
+                    patch.object(
+                        api_uploads.catalog, "AsyncSessionLocal", return_value=session
+                    ),
+                ):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                     self.assertEqual(response.status_code, 503)
                     self.assertEqual(response.headers["retry-after"], "2")
@@ -1361,7 +1371,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
-                    self.assertEqual(mod.size_direct, 321)
+                    self.assertEqual(build.size_direct, 321)
+                    self.assertEqual(build.status, "draft")
+                    self.assertEqual(mod.condition, 1)
                     # A different worker can still have an outdated cached job.
                     api_uploads.UPLOAD_JOBS["job-archive"] = api_uploads.UPLOAD_JOBS["job-archive"].model_copy(update={"status": "created"})
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
@@ -1379,14 +1391,38 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                                       owner_type="mod", owner_id=7, mode="create",
                                       transfer_url="https://storage.example/transfer/upload",
                                       ws_url="wss://storage.example/transfer/ws/job-archive")
-                session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
+                build = SimpleNamespace(
+                    id=1,
+                    status="staging",
+                    mod_id=7,
+                    pack_format="zip",
+                    file_ref="mods/7/builds/abc",
+                )
+                session = _MutableSession(
+                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
+                    scalar_values=[build, build, build],
+                )
                 callback = {"job_id": row.id, "transfer_kind": "archive", "status": "success",
-                            "mod_id": 7, "mode": "create", "pack_format": "zip",
+                            "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip",
                             "storage_layout": "dedup-v1", "bytes": 321, "unpacked_bytes": 654}
-                with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
-                     patch.object(api_uploads.tools, "storage_job_move", AsyncMock(return_value=(200, result, True))), \
-                     patch.object(api_uploads.mod_events, "enqueue_mod_event", AsyncMock()) as publish, \
-                     patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
+                with (
+                    patch.object(
+                        api_uploads.tools, "decode_transfer_jwt", return_value=callback
+                    ),
+                    patch.object(
+                        api_uploads.tools,
+                        "storage_job_move",
+                        AsyncMock(return_value=(200, result, True)),
+                    ),
+                    patch.object(
+                        api_uploads.versions.mod_events,
+                        "enqueue_mod_event",
+                        AsyncMock(),
+                    ) as publish,
+                    patch.object(
+                        api_uploads.catalog, "AsyncSessionLocal", return_value=session
+                    ),
+                ):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
                 self.assertEqual(response.status_code, 503)
                 self.assertEqual(row.status, "created")
@@ -1399,14 +1435,24 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                               game=None, size_direct=0, size_torrent=0, size_unpacked=None)
         row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                               owner_type="mod", owner_id=7, mode="create")
-        session = _MutableSession(get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row})
+        build = SimpleNamespace(
+            id=1,
+            status="staging",
+            mod_id=7,
+            pack_format="zip",
+            file_ref="mods/7/builds/abc",
+        )
+        session = _MutableSession(
+            get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
+            scalar_values=[build, build, build],
+        )
         api_uploads.UPLOAD_JOBS[row.id] = UploadRead(
             id=row.id, kind="mod_archive", status="created",
             transfer_url="https://storage.example/upload", ws_url="wss://storage.example/ws",
             owner_type="mod", owner_id=7, mode="create",
         )
         callback = {"job_id": row.id, "transfer_kind": "archive", "status": "success",
-                    "mod_id": 7, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
+                    "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
 
         async def conflicting_move(**_kwargs):
             row.status = "completed"  # Another worker committed first.
@@ -1555,163 +1601,6 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             ("local/mods/42/12.webp", 52, 3, "completed"),
         )
 
-    def test_archive_transfer_completion_updates_mod_and_game(self) -> None:
-        mod = SimpleNamespace(
-            id=7,
-            name="Mod",
-            description="Desc",
-            public=0,
-            condition=1,
-            source="steam",
-            source_id=99,
-            game=1,
-            size_direct=0, size_torrent=0,
-            size_unpacked=None,
-        )
-        game = SimpleNamespace(id=1, mods_count=3)
-        session = _MutableSession(
-            get_map={
-                sql_catalog.Mod: mod,
-                sql_catalog.Game: game,
-                sql_catalog.UploadJob: SimpleNamespace(id="job-archive", status="created", kind="mod_archive", owner_type="mod", owner_id=7, mode="create"),
-            }
-        )
-        api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
-            id="job-archive",
-            kind="mod_archive",
-            status="created",
-            transfer_url="https://storage.example/transfer/upload",
-            ws_url="wss://storage.example/transfer/ws/job-archive",
-            owner_type="mod",
-            owner_id=7,
-            mode="create",
-        )
-
-        with patch.object(
-            api_uploads.tools,
-            "decode_transfer_jwt",
-            return_value={
-                "job_id": "job-archive",
-                "transfer_kind": "archive",
-                "storage_layout": "dedup-v1",
-                "status": "success",
-                "mod_id": 7,
-                "mode": "create",
-                "pack_format": "tar.zst",
-                "bytes": 123,
-                "unpacked_bytes": 456,
-            },
-        ), patch.object(
-            api_uploads.tools,
-            "storage_job_move",
-            AsyncMock(return_value=(200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)),
-        ) as move, patch.object(
-            api_uploads.mod_events,
-            "enqueue_mod_event",
-            AsyncMock(return_value=None),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ), patch.object(
-            api_uploads.account,
-            "AsyncSessionLocal",
-            return_value=session,
-        ):
-            response = self.client.post(
-                "/internal/storage/transfer-completions",
-                headers={"Authorization": "Bearer callback-token"},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        move.assert_awaited_once_with(job_id="job-archive", type="archive", path="mods/7/main.zip")
-        self.assertEqual(mod.condition, 0)
-        self.assertEqual(mod.size_direct, 321)
-        self.assertEqual(mod.size_torrent, 250)
-        self.assertEqual(mod.size_unpacked, 654)
-        self.assertEqual(game.mods_count, 4)
-        self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "completed")
-        self.assertEqual(session.commit_count, 1)
-        self.assertTrue(any(isinstance(stmt, Update) for stmt in session.execute_statements))
-
-    def test_archive_transfer_completion_deletes_conflicting_archive(self) -> None:
-        mod = SimpleNamespace(
-            id=7,
-            name="Mod",
-            description="Desc",
-            public=0,
-            condition=1,
-            source="steam",
-            source_id=99,
-            game=1,
-            size_direct=0, size_torrent=0,
-            size_unpacked=None,
-        )
-        conflict_mod = SimpleNamespace(id=8)
-        session = _MutableSession(
-            scalar_values=[conflict_mod.id],
-            get_map={
-                sql_catalog.Mod: mod,
-                sql_catalog.UploadJob: SimpleNamespace(id="job-archive", status="created", kind="mod_archive", owner_type="mod", owner_id=7, mode="create"),
-            },
-        )
-        api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
-            id="job-archive",
-            kind="mod_archive",
-            status="created",
-            transfer_url="https://storage.example/transfer/upload",
-            ws_url="wss://storage.example/transfer/ws/job-archive",
-            owner_type="mod",
-            owner_id=7,
-            mode="create",
-        )
-
-        storage_delete = AsyncMock(return_value=True)
-
-        with patch.object(
-            api_uploads.tools,
-            "decode_transfer_jwt",
-            return_value={
-                "job_id": "job-archive",
-                "transfer_kind": "archive",
-                "storage_layout": "dedup-v1",
-                "status": "success",
-                "mod_id": 7,
-                "pack_format": "zip",
-                "mode": "create",
-                "bytes": 123,
-                "unpacked_bytes": 456,
-            },
-        ), patch.object(
-            api_uploads.tools,
-            "storage_job_move",
-            AsyncMock(return_value=(200, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": 654}, True)),
-        ), patch.object(
-            api_uploads.tools,
-            "storage_file_delete",
-            storage_delete,
-        ), patch.object(
-            api_uploads.mod_events,
-            "enqueue_mod_event",
-            AsyncMock(return_value=None),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ), patch.object(
-            api_uploads.account,
-            "AsyncSessionLocal",
-            return_value=session,
-        ):
-            response = self.client.post(
-                "/internal/storage/transfer-completions",
-                headers={"Authorization": "Bearer callback-token"},
-            )
-
-        self.assertEqual(response.status_code, 412)
-        storage_delete.assert_awaited_once_with(type="archive", path="mods/7/main.zip")
-        self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "failed")
-
     def test_archive_transfer_completion_is_idempotent_when_job_completed(self) -> None:
         upload_row = SimpleNamespace(
             id="job-archive",
@@ -1727,32 +1616,38 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         )
         session = _MutableSession(get_map={sql_catalog.UploadJob: upload_row})
 
-        with patch.object(
-            api_uploads.tools,
-            "decode_transfer_jwt",
-            return_value={
-                "job_id": "job-archive",
-                "transfer_kind": "archive",
-                "storage_layout": "dedup-v1",
-                "status": "success",
-                "mod_id": 7,
-            },
-        ), patch.object(
-            api_uploads.tools,
-            "storage_job_move",
-            AsyncMock(side_effect=AssertionError("move should not be called")),
-        ), patch.object(
-            api_uploads.mod_events,
-            "enqueue_mod_event",
-            AsyncMock(return_value=None),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ), patch.object(
-            api_uploads.account,
-            "AsyncSessionLocal",
-            return_value=session,
+        with (
+            patch.object(
+                api_uploads.tools,
+                "decode_transfer_jwt",
+                return_value={
+                    "job_id": "job-archive",
+                    "transfer_kind": "archive",
+                    "storage_layout": "dedup-v1",
+                    "status": "success",
+                    "mod_id": 7,
+                },
+            ),
+            patch.object(
+                api_uploads.tools,
+                "storage_job_move",
+                AsyncMock(side_effect=AssertionError("move should not be called")),
+            ),
+            patch.object(
+                api_uploads.versions.mod_events,
+                "enqueue_mod_event",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(
+                api_uploads.catalog,
+                "AsyncSessionLocal",
+                return_value=session,
+            ),
+            patch.object(
+                api_uploads.account,
+                "AsyncSessionLocal",
+                return_value=session,
+            ),
         ):
             response = self.client.post(
                 "/internal/storage/transfer-completions",
@@ -1778,32 +1673,38 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         )
         session = _MutableSession(get_map={sql_catalog.UploadJob: upload_row})
 
-        with patch.object(
-            api_uploads.tools,
-            "decode_transfer_jwt",
-            return_value={
-                "job_id": "job-archive",
-                "transfer_kind": "archive",
-                "storage_layout": "dedup-v1",
-                "status": "success",
-                "mod_id": 7,
-            },
-        ), patch.object(
-            api_uploads.tools,
-            "storage_job_move",
-            AsyncMock(side_effect=AssertionError("move should not be called")),
-        ), patch.object(
-            api_uploads.mod_events,
-            "enqueue_mod_event",
-            AsyncMock(return_value=None),
-        ), patch.object(
-            api_uploads.catalog,
-            "AsyncSessionLocal",
-            return_value=session,
-        ), patch.object(
-            api_uploads.account,
-            "AsyncSessionLocal",
-            return_value=session,
+        with (
+            patch.object(
+                api_uploads.tools,
+                "decode_transfer_jwt",
+                return_value={
+                    "job_id": "job-archive",
+                    "transfer_kind": "archive",
+                    "storage_layout": "dedup-v1",
+                    "status": "success",
+                    "mod_id": 7,
+                },
+            ),
+            patch.object(
+                api_uploads.tools,
+                "storage_job_move",
+                AsyncMock(side_effect=AssertionError("move should not be called")),
+            ),
+            patch.object(
+                api_uploads.versions.mod_events,
+                "enqueue_mod_event",
+                AsyncMock(return_value=None),
+            ),
+            patch.object(
+                api_uploads.catalog,
+                "AsyncSessionLocal",
+                return_value=session,
+            ),
+            patch.object(
+                api_uploads.account,
+                "AsyncSessionLocal",
+                return_value=session,
+            ),
         ):
             response = self.client.post(
                 "/internal/storage/transfer-completions",

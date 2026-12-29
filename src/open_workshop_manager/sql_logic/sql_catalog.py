@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     and_,
+    inspect,
     text,
 )
 from sqlalchemy.dialects.mysql import DATETIME as MySQLDateTime
@@ -98,52 +99,200 @@ Index(
     modpacks_tags.c.modpack_id,
 )
 
-mods_dependencies = Table(
-    "unity_mods_dependencies",
-    Base.metadata,  # Зависимости мода
-    Column("mod_id", Integer, ForeignKey("mods.id"), nullable=False),
-    Column("dependence", Integer, ForeignKey("mods.id"), nullable=False),
-    Column("optional", Boolean, nullable=False, server_default=text("0")),
-    extend_existing=True,
+
+class ModVersion(Base):
+    __tablename__ = "mod_versions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["mod_id", "game_id"],
+            ["mods.id", "mods.game"],
+            ondelete="CASCADE",
+            onupdate="CASCADE",
+        ),
+        UniqueConstraint("mod_id", "version_order"),
+        UniqueConstraint("mod_id", "id"),
+        UniqueConstraint("id", "mod_id", "game_id"),
+        UniqueConstraint("mod_id", "request_id"),
+        CheckConstraint(
+            "(status = 'draft' AND version_order IS NULL) OR "
+            "(status IN ('published','withdrawn') AND version_order IS NOT NULL AND version_order > 0)"
+        ),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    mod_id: Mapped[int]
+    game_id: Mapped[int]
+    name: Mapped[str] = mapped_column(String(128))
+    request_id: Mapped[str] = mapped_column(String(64))
+    version_order: Mapped[int | None]
+    status: Mapped[str] = mapped_column(String(16), default="draft")
+    published_at: Mapped[datetime.datetime | None]
+
+
+class ModBuild(Base):
+    __tablename__ = "mod_builds"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["version_id", "mod_id", "game_id"],
+            ["mod_versions.id", "mod_versions.mod_id", "mod_versions.game_id"],
+            ondelete="CASCADE",
+            onupdate="CASCADE",
+        ),
+        UniqueConstraint("id", "mod_id"),
+        UniqueConstraint("id", "game_id"),
+        UniqueConstraint("id", "mod_id", "game_id"),
+        UniqueConstraint("mod_id", "request_id"),
+        Index("ix_build_version_status", "version_id", "status"),
+        CheckConstraint("status IN ('staging','draft','published','withdrawn')"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version_id: Mapped[int]
+    mod_id: Mapped[int]
+    game_id: Mapped[int]
+    request_id: Mapped[str] = mapped_column(String(64))
+    job_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    file_ref: Mapped[str] = mapped_column(String(255), unique=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    pack_format: Mapped[str] = mapped_column(String(16))
+    content_hash: Mapped[str | None] = mapped_column(String(128))
+    size_direct: Mapped[int | None] = mapped_column(BigInteger)
+    size_torrent: Mapped[int | None] = mapped_column(BigInteger)
+    size_unpacked: Mapped[int | None] = mapped_column(BigInteger)
+    supersedes_id: Mapped[int | None] = mapped_column(
+        ForeignKey("mod_builds.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(String(16), default="staging")
+    published_at: Mapped[datetime.datetime | None]
+
+
+build_tags = Table(
+    "mod_build_tags",
+    Base.metadata,
+    Column("build_id", Integer, primary_key=True),
+    Column("tag_id", Integer, primary_key=True),
+    Column("game_id", Integer, nullable=False),
+    ForeignKeyConstraint(
+        ["build_id", "game_id"],
+        ["mod_builds.id", "mod_builds.game_id"],
+        ondelete="CASCADE",
+    ),
+    ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"]),
+    Index("ix_build_tags_reverse", "tag_id", "build_id"),
 )
 
-Index(
-    "ix_unity_mods_dependencies_mod_dependence",
-    mods_dependencies.c.mod_id,
-    mods_dependencies.c.dependence,
-    unique=True,
-)
-Index(
-    "ix_unity_mods_dependencies_dependence_mod",
-    mods_dependencies.c.dependence,
-    mods_dependencies.c.mod_id,
+
+class DependencyGroup(Base):
+    __tablename__ = "mod_build_dependency_groups"
+    __table_args__ = (UniqueConstraint("id", "build_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    build_id: Mapped[int] = mapped_column(
+        ForeignKey("mod_builds.id", ondelete="CASCADE")
+    )
+
+
+class BuildRelation(Base):
+    __tablename__ = "mod_build_relations"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["build_id", "mod_id", "game_id"],
+            ["mod_builds.id", "mod_builds.mod_id", "mod_builds.game_id"],
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(["target_mod_id", "game_id"], ["mods.id", "mods.game"]),
+        ForeignKeyConstraint(
+            ["target_build_id", "target_mod_id"], ["mod_builds.id", "mod_builds.mod_id"]
+        ),
+        ForeignKeyConstraint(
+            ["target_mod_id", "lower_version_id"],
+            ["mod_versions.mod_id", "mod_versions.id"],
+        ),
+        ForeignKeyConstraint(
+            ["target_mod_id", "upper_version_id"],
+            ["mod_versions.mod_id", "mod_versions.id"],
+        ),
+        ForeignKeyConstraint(
+            ["any_of_group_id", "build_id"],
+            ["mod_build_dependency_groups.id", "mod_build_dependency_groups.build_id"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("id", "game_id"),
+        CheckConstraint("mod_id <> target_mod_id"),
+        CheckConstraint("kind IN ('required','optional','conflict')"),
+        CheckConstraint("any_of_group_id IS NULL OR kind='required'"),
+        CheckConstraint(
+            "(kind='conflict' AND severity IS NOT NULL AND severity IN ('blocking','unstable')) "
+            "OR (kind<>'conflict' AND severity IS NULL)"
+        ),
+        CheckConstraint(
+            "(target_load_order IS NULL AND order_strength IS NULL) OR "
+            "(kind <> 'conflict' AND target_load_order IS NOT NULL AND order_strength IS NOT NULL "
+            "AND target_load_order IN ('before','after') AND order_strength IN ('required','recommended'))"
+        ),
+        CheckConstraint(
+            "target_build_id IS NULL OR (lower_version_id IS NULL AND upper_version_id IS NULL)"
+        ),
+        Index("ix_build_rel_target", "target_mod_id", "kind", "mod_id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    build_id: Mapped[int]
+    mod_id: Mapped[int]
+    game_id: Mapped[int]
+    target_mod_id: Mapped[int]
+    target_build_id: Mapped[int | None]
+    kind: Mapped[str] = mapped_column(String(16))
+    severity: Mapped[str | None] = mapped_column(String(16))
+    any_of_group_id: Mapped[int | None]
+    lower_version_id: Mapped[int | None]
+    upper_version_id: Mapped[int | None]
+    lower_inclusive: Mapped[bool] = mapped_column(
+        default=False, server_default=text("0")
+    )
+    upper_inclusive: Mapped[bool] = mapped_column(
+        default=False, server_default=text("0")
+    )
+    target_load_order: Mapped[str | None] = mapped_column(String(16))
+    order_strength: Mapped[str | None] = mapped_column(String(16))
+
+
+relation_tags = Table(
+    "mod_build_relation_tags",
+    Base.metadata,
+    Column("relation_id", Integer, primary_key=True),
+    Column("tag_id", Integer, primary_key=True),
+    Column("game_id", Integer, nullable=False),
+    ForeignKeyConstraint(
+        ["relation_id", "game_id"],
+        ["mod_build_relations.id", "mod_build_relations.game_id"],
+        ondelete="CASCADE",
+    ),
+    ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"]),
 )
 
-mods_conflicts = Table(
-    "unity_mods_conflicts",
-    Base.metadata,  # Конфликты мода
-    Column("mod_id", Integer, ForeignKey("mods.id"), nullable=False),
-    Column("conflict", Integer, ForeignKey("mods.id"), nullable=False),
-)
 
-Index(
-    "ix_unity_mods_conflicts_mod_conflict",
-    mods_conflicts.c.mod_id,
-    mods_conflicts.c.conflict,
-    unique=True,
-)
-Index(
-    "ix_unity_mods_conflicts_conflict_mod",
-    mods_conflicts.c.conflict,
-    mods_conflicts.c.mod_id,
-)
+class ModpackBuildDraft(Base):
+    __tablename__ = "modpack_build_drafts"
+    modpack_id: Mapped[int] = mapped_column(
+        ForeignKey("modpacks.id", ondelete="CASCADE"), primary_key=True
+    )
+    items: Mapped[str] = mapped_column(Text().with_variant(LONGTEXT, "mysql"))
+
 
 modpacks_and_mods = Table(
     "modpacks_and_mods",
     Base.metadata,
-    Column("modpack_id", Integer, ForeignKey("modpacks.id", ondelete="CASCADE"), nullable=False),
-    Column("mod_id", Integer, ForeignKey("mods.id", ondelete="CASCADE"), nullable=False),
+    Column(
+        "modpack_id",
+        Integer,
+        ForeignKey("modpacks.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column(
+        "mod_id", Integer, ForeignKey("mods.id", ondelete="CASCADE"), nullable=False
+    ),
     Column("sort_order", Integer, nullable=False, server_default=text("0")),
+    Column("build_id", Integer, nullable=False),
+    ForeignKeyConstraint(
+        ["build_id", "mod_id"], ["mod_builds.id", "mod_builds.mod_id"]
+    ),
     Column("auto_added", Boolean, nullable=False, server_default=text("0")),
 )
 
@@ -225,22 +374,6 @@ class Mod(Base):  # Таблица "моды"
     downloads: Mapped[int] = mapped_column(BigInteger)
 
     tags: Mapped[list["Tag"]] = relationship("Tag", secondary=mods_tags, backref="mods")
-    dependencies: Mapped[list["Mod"]] = relationship(
-        "Mod",
-        secondary=mods_dependencies,
-        primaryjoin=(mods_dependencies.c.mod_id == id),
-        secondaryjoin=(mods_dependencies.c.dependence == id),
-        backref="mods",
-        foreign_keys=[mods_dependencies.c.mod_id, mods_dependencies.c.dependence],
-    )
-    conflicts: Mapped[list["Mod"]] = relationship(
-        "Mod",
-        secondary=mods_conflicts,
-        primaryjoin=(mods_conflicts.c.mod_id == id),
-        secondaryjoin=(mods_conflicts.c.conflict == id),
-        backref="conflicted_by",
-        foreign_keys=[mods_conflicts.c.mod_id, mods_conflicts.c.conflict],
-    )
     game: Mapped[int | None] = mapped_column(Integer, ForeignKey("games.id"))
     adult: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
@@ -472,6 +605,28 @@ class Tag(Base):  # Теги для модов
 Index("ix_tags_group_id_name_id", Tag.group_id, Tag.name, Tag.id)
 
 
+def _initialize_catalog(connection):
+    tables = set(inspect(connection).get_table_names())
+    if (
+        "unity_mods_dependencies" in tables
+        or "unity_mods_conflicts" in tables
+        or "pack_builds_next" in tables
+        or "modpacks_and_mods_backup" in tables
+        or (
+            "modpacks_and_mods" in tables
+            and "build_id"
+            not in {
+                col["name"]
+                for col in inspect(connection).get_columns("modpacks_and_mods")
+            }
+        )
+    ):
+        raise RuntimeError(
+            "Run and verify the offline mod_versions migration before starting Manager."
+        )
+    Base.metadata.create_all(connection)
+
+
 async def init_models() -> None:
     async with async_engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+        await connection.run_sync(_initialize_catalog)

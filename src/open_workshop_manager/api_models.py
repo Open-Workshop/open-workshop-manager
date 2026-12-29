@@ -260,6 +260,52 @@ class ResourceListResponse(ListResponse[ResourceRead | str]):
     pass
 
 
+class BuildRelationRead(ReadModel):
+    id: int
+    build_id: int
+    target_mod_id: int
+    kind: Literal["required", "optional", "conflict"]
+    target_build_id: int | None = None
+    any_of_group_id: int | None = None
+    lower_version_id: int | None = None
+    upper_version_id: int | None = None
+    lower_inclusive: bool
+    upper_inclusive: bool
+    severity: Literal["blocking", "unstable"] | None = None
+    target_load_order: Literal["before", "after"] | None = None
+    order_strength: Literal["required", "recommended"] | None = None
+    target_build_tag_ids: list[int]
+    warning: Literal["PRIVATE_TARGET"] | None = None
+
+
+class HiddenBuildTarget(ReadModel):
+    warning: Literal["INACCESSIBLE_TARGET"]
+
+
+class BuildRead(ReadModel):
+    id: int
+    version_id: int
+    mod_id: int
+    filename: str
+    status: Literal["staging", "draft", "published", "withdrawn"]
+    pack_format: str
+    content_hash: str | None = None
+    size_direct: int | None = None
+    size_torrent: int | None = None
+    size_unpacked: int | None = None
+    published_at: datetime.datetime | None = None
+    supersedes_id: int | None = None
+
+
+class BuildDetail(BuildRead):
+    tag_ids: list[int]
+    relations: list[BuildRelationRead | HiddenBuildTarget]
+
+
+class CardBuild(BuildDetail):
+    version_name: str
+
+
 class ModRead(ReadModel):
     id: int
     name: str
@@ -295,11 +341,9 @@ class ModRead(ReadModel):
     created_at: datetime.datetime | None = None
     file_updated_at: datetime.datetime | None = None
     updated_at: datetime.datetime | None = None
-    file: dict[str, Any] | str | None = None
     game: GameRead | None = None
     tags: list[TagRead] | None = None
-    dependencies: ModDependencyCollectionRead | None = None
-    conflicts: IntCollectionRead | None = None
+    builds: list[CardBuild] | None = None
     authors: dict[int, dict[str, bool]] | None = None
     resources: list[ResourceRead] | None = None
 
@@ -350,6 +394,7 @@ class ModpackRead(ReadModel):
 
 
 class ModpackModRead(ReadModel):
+    build_id: int
     mod_id: int
     sort_order: int = 0
     auto_added: bool = False
@@ -361,12 +406,13 @@ class ModpackModsRead(ReadModel):
 
 
 class ModpackModUpsert(ApiModel):
+    build_id: int = Field(ge=1)
     mod_id: int = Field(ge=1)
     auto_added: bool = False
 
 
 class ModpackModsUpsert(ApiModel):
-    items: list[ModpackModUpsert] = Field(default_factory=list)
+    items: list[ModpackModUpsert] = Field(default_factory=list, max_length=512)
 
 
 class ModCreate(ApiModel):
@@ -506,20 +552,6 @@ class GameModeratorRead(ReadModel):
     permissions_override: str | None = None
 
 
-class ModDependencyRead(ReadModel):
-    mod_id: int
-    optional: bool = False
-
-
-class ModDependencyCollectionRead(ReadModel):
-    count: int
-    items: list[ModDependencyRead]
-
-
-class ModDependencyUpsert(ApiModel):
-    optional: bool = False
-
-
 class ModListResponse(ListResponse[ModRead]):
     pass
 
@@ -539,56 +571,6 @@ class ModFeedRead(ReadModel):
 
 class IntListResponse(ListResponse[int]):
     pass
-
-
-class IntCollectionRead(ReadModel):
-    count: int
-    items: list[int]
-
-
-class ModBuildNodeRead(ReadModel):
-    mod_id: int
-    mod_name: str
-    selected: bool
-
-
-class ModBuildEdgeRead(ReadModel):
-    source_mod_id: int
-    target_mod_id: int
-
-
-class ModBuildConflictGraphRead(ReadModel):
-    nodes: list[ModBuildNodeRead]
-    edges: list[ModBuildEdgeRead]
-
-
-class ModBuildDependencyGraphRead(ReadModel):
-    nodes: list[ModBuildNodeRead]
-    edges: list[ModBuildEdgeRead]
-
-
-class ModBuildConflictRead(ReadModel):
-    mod_id: int
-    mod_name: str
-    conflict_mod_id: int
-    conflict_mod_name: str
-
-
-class ModBuildConflictListRead(ReadModel):
-    count: int
-    items: list[ModBuildConflictRead]
-
-
-class ModBuildMissingDependencyRead(ReadModel):
-    mod_id: int
-    mod_name: str
-    dependency_mod_id: int
-    dependency_mod_name: str
-
-
-class ModBuildMissingDependencyListRead(ReadModel):
-    count: int
-    items: list[ModBuildMissingDependencyRead]
 
 
 ModRead.model_rebuild()
@@ -650,12 +632,14 @@ class RatingHistoryListResponse(ListResponse[RatingHistoryRead]):
 
 class ModDownloadUrlRead(ApiModel):
     mod_id: int
+    build_id: int
     download_url: str
     filename: str
     expires_at: datetime.datetime | None = None
 
 
 class UploadRead(ReadModel):
+    build_id: int | None = None
     id: str
     kind: str
     status: str
@@ -674,6 +658,12 @@ class UploadStatusRead(ReadModel):
 
 
 class UploadCreate(ApiModel):
+    version_id: int | None = Field(default=None, ge=1)
+    supersedes_id: int | None = Field(default=None, ge=1)
+    filename: str | None = Field(
+        default=None, min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$"
+    )
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     kind: Literal["mod_archive", "resource_image", "profile_avatar"]
     owner_type: Literal["mod", "resource", "profile"]
     owner_id: int | None = Field(default=None, ge=1)

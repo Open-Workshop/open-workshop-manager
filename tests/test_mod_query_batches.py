@@ -60,9 +60,20 @@ class AsyncSessionAdapter:
 class ModBatchQueryTests(unittest.TestCase):
     def setUp(self):
         self.engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        tables = [catalog.Game.__table__, catalog.TagGroup.__table__, catalog.Tag.__table__, catalog.TagTranslation.__table__,
-                  catalog.mods_tags, catalog.mods_dependencies, catalog.mods_conflicts,
-                  catalog.Resource.__table__]
+        tables = [
+            catalog.Game.__table__,
+            catalog.TagGroup.__table__,
+            catalog.Tag.__table__,
+            catalog.TagTranslation.__table__,
+            catalog.mods_tags,
+            catalog.ModVersion.__table__,
+            catalog.ModBuild.__table__,
+            catalog.BuildRelation.__table__,
+            catalog.build_tags,
+            catalog.relation_tags,
+            catalog.modpacks_and_mods,
+            catalog.Resource.__table__,
+        ]
         catalog.Base.metadata.create_all(self.engine, tables=tables)
         with self.engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE mods_and_authors (mod_id INTEGER, user_id INTEGER, owner BOOLEAN)")
@@ -70,8 +81,6 @@ class ModBatchQueryTests(unittest.TestCase):
             connection.execute(insert(catalog.TagGroup), [dict(language="en", id=1, name="Type", game_id=1)])
             connection.execute(insert(catalog.Tag), [dict(language="en", id=1, name="Zulu", group_id=1, game_id=1), dict(language="en", id=2, name="Alpha", group_id=None, game_id=1)])
             connection.execute(insert(catalog.mods_tags), [dict(mod_id=1, tag_id=1, game_id=1), dict(mod_id=1, tag_id=2, game_id=1), dict(mod_id=2, tag_id=1, game_id=1)])
-            connection.execute(insert(catalog.mods_dependencies), [dict(mod_id=1, dependence=4, optional=True), dict(mod_id=1, dependence=3, optional=False)])
-            connection.execute(insert(catalog.mods_conflicts), [dict(mod_id=1, conflict=2), dict(mod_id=2, conflict=1), dict(mod_id=1, conflict=3)])
             connection.execute(insert(account.mod_and_author), [dict(mod_id=1, user_id=42, owner=True), dict(mod_id=2, user_id=41, owner=False)])
             connection.execute(insert(catalog.Resource), [dict(id=1, type="image", sort_order=1, url="https://example.org/1", owner_type="mods", owner_id=1), dict(id=2, type="image", sort_order=0, url="https://example.org/2", owner_type="mods", owner_id=1)])
         self.session = Session(self.engine)
@@ -89,14 +98,46 @@ class ModBatchQueryTests(unittest.TestCase):
             account.Account(id=i, username=f"user{i}", registration_date=datetime.datetime.now())
             for i in (41, 42)
         ])
-        self.session.add(catalog.Mod(
-            id=1, name="test", condition=1, public=0, source="local", downloads=0, adult=False,
-        ))
-        for mode in ("create", "replace"):
-            self.session.add(catalog.UploadJob(
-                id=mode, kind="mod_archive", status="created", owner_type="mod", owner_id=1,
-                mode=mode, transfer_url="test", ws_url="test",
-            ))
+        self.session.add(
+            catalog.Mod(
+                id=1,
+                game=1,
+                name="test",
+                condition=1,
+                public=0,
+                source="local",
+                downloads=0,
+                adult=False,
+            )
+        )
+        self.session.add(
+            catalog.ModVersion(id=1, mod_id=1, game_id=1, name="v1", request_id="v1")
+        )
+        self.session.add(
+            catalog.ModBuild(
+                id=1,
+                mod_id=1,
+                version_id=1,
+                game_id=1,
+                request_id="file",
+                job_id="create",
+                file_ref="mods/1/builds/create",
+                filename="m.zip",
+                pack_format="zip",
+            )
+        )
+        self.session.add(
+            catalog.UploadJob(
+                id="create",
+                kind="mod_archive",
+                status="created",
+                owner_type="mod",
+                owner_id=1,
+                mode="create",
+                transfer_url="test",
+                ws_url="test",
+            )
+        )
         self.session.commit()
 
         def counts(owner, coauthor):
@@ -111,7 +152,9 @@ class ModBatchQueryTests(unittest.TestCase):
         move = (200, {"direct_bytes": 100, "torrent_bytes": 90, "unpacked_bytes": 125}, True)
 
         async def upload(mode):
-            event = dict(mod_id=1, status="success", mode=mode, pack_format="zip")
+            event = dict(
+                mod_id=1, build_id=1, status="success", mode=mode, pack_format="zip"
+            )
             response = await api_uploads._handle_archive_completion(request, event, mode)
             self.assertEqual(response.status_code, 200)
 
@@ -119,10 +162,13 @@ class ModBatchQueryTests(unittest.TestCase):
             await api_association_control.put_mod_author(request, 1, 41, payload)
             counts(0, 0)
             await upload("create")
+            counts(0, 0)
+            from open_workshop_manager.mods import versions
+
+            with patch.object(versions, "require_edit", AsyncMock()):
+                await versions.publish(request, 1, 1, versions.Publish())
             counts(1, 1)
             await upload("create")  # redelivery
-            await upload("replace")
-            counts(1, 1)
             for visibility in (1, 2, 2):
                 await api_mod.patch_mod(request, 1, api_mod.ModPatch(public=visibility))
                 counts(0, 0)
@@ -153,6 +199,7 @@ class ModBatchQueryTests(unittest.TestCase):
             asyncio.run(exercise())
 
     def test_deleting_a_draft_does_not_decrement_game_count(self):
+        catalog.UploadJob.__table__.create(self.engine)
         catalog.Mod.__table__.create(self.engine)
         account.Account.__table__.create(self.engine)
         request = SimpleNamespace(url="http://test/mods/1")
@@ -328,24 +375,90 @@ class ModBatchQueryTests(unittest.TestCase):
         self.assertIsNotNone(self.session.get(account.ProfileDeletion, 7))
         self.assertEqual(self.session.execute(select(account.blocked_account_creation)).all(), [])
 
-    def test_batch_matches_single_mod_results_for_all_conflict_scopes(self):
+    def test_batch_matches_single_mod_results_for_builds(self):
+        catalog.Mod.__table__.create(self.engine)
+        for mid in (1, 2):
+            self.session.add(
+                catalog.Mod(
+                    id=mid, game=1, condition=0, public=0, name="Example",
+                    source="local", downloads=0,
+                )
+            )
+            self.session.add(
+                catalog.ModVersion(
+                    id=mid,
+                    mod_id=mid,
+                    game_id=1,
+                    name="v",
+                    request_id="v",
+                    status="published",
+                    version_order=1,
+                )
+            )
+            self.session.add(
+                catalog.ModBuild(
+                    id=mid,
+                    mod_id=mid,
+                    version_id=mid,
+                    game_id=1,
+                    request_id="b",
+                    file_ref=f"mods/{mid}/builds/test",
+                    filename="m.zip",
+                    pack_format="zip",
+                    status="published",
+                )
+            )
+        self.session.add(
+            catalog.BuildRelation(
+                id=1, build_id=1, game_id=1, mod_id=1, target_mod_id=2, kind="optional"
+            )
+        )
+        self.session.commit()
         async def check():
-            includes = {"game", "tags", "dependencies", "conflicts", "authors", "resources", "dates", "description"}
-            for scope in ("all", "incoming", "outgoing"):
-                with self.subTest(scope=scope):
-                    original = [(await api_mod._serialize_mod_with_includes(self.adapter, None, row, includes, scope)).model_dump(mode="json", exclude_none=True) for row in self.rows]
-                    statements = []
-                    def count(*args):
-                        statements.append(args[2])
-                    event.listen(self.engine, "before_cursor_execute", count)
-                    try:
-                        data = await api_mod._load_mod_includes_batch(self.adapter, self.rows, includes, scope)
-                        actual = [(await api_mod._serialize_mod_with_includes(self.adapter, None, row, includes, scope, preloaded=data[row.id])).model_dump(mode="json", exclude_none=True) for row in self.rows]
-                    finally:
-                        event.remove(self.engine, "before_cursor_execute", count)
-                    self.assertEqual(actual, original)
-                    self.assertEqual(len(statements), 8)  # includes two batched label queries
-        asyncio.run(check())
+            includes = {
+                "game",
+                "tags",
+                "builds",
+                "authors",
+                "resources",
+                "dates",
+                "description",
+            }
+            original = [
+                (
+                    await api_mod._serialize_mod_with_includes(
+                        self.adapter, None, row, includes
+                    )
+                ).model_dump(mode="json", exclude_none=True)
+                for row in self.rows
+            ]
+            statements = []
+
+            def count(*args):
+                statements.append(args[2])
+
+            event.listen(self.engine, "before_cursor_execute", count)
+            try:
+                data = await api_mod._load_mod_includes_batch(
+                    self.adapter, self.rows, includes, None
+                )
+                actual = [
+                    (
+                        await api_mod._serialize_mod_with_includes(
+                            self.adapter, None, row, includes, preloaded=data[row.id]
+                        )
+                    ).model_dump(mode="json", exclude_none=True)
+                    for row in self.rows
+                ]
+            finally:
+                event.remove(self.engine, "before_cursor_execute", count)
+            self.assertEqual(actual, original)
+            self.assertEqual(actual[0]["builds"][0]["relations"][0]["target_mod_id"], 2)
+            self.assertEqual(
+                len(statements), 10
+            )  # includes batched file tags, rules and rule tags
+        with patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=[2])):
+            asyncio.run(check())
 
     def test_game_batch_matches_single_game_results(self):
         catalog.Genre.__table__.create(self.engine)

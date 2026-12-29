@@ -7,17 +7,14 @@ import logging
 import uuid
 from urllib.parse import parse_qs, quote, urlsplit
 
-import aiohttp
 import jwt
 from opentelemetry import trace
 from fastapi import APIRouter, Header, Request, Response
-from sqlalchemy import delete, select, update
+from sqlalchemy import select
 
-from open_workshop_manager import mod_events, outbound_http
 from open_workshop_manager import settings as config, standarts, tools
-from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead, stringify_source_id
-from open_workshop_manager.games.mod_counts import adjust_game_mod_count
-from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
+from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead
+from open_workshop_manager.mods import versions
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -62,7 +59,9 @@ UPLOAD_REFERENCE_NOT_FOUND_RESPONSE = standarts.response_spec(
 
 VALID_UPLOAD_KINDS = {"mod_archive", "resource_image", "profile_avatar"}
 VALID_UPLOAD_MODES = {"create", "replace"}
-ARCHIVE_FORMATS = frozenset({"zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"})
+ARCHIVE_FORMATS = frozenset(
+    {"jar", "zip", "7z", "rar", "tar", "tar.gz", "tar.xz", "tar.zst"}
+)
 VALID_RESOURCE_OWNER_TYPES = {"mods", "games", "modpacks"}
 VALID_IMAGE_CALLBACK_ACTIONS = {"avatar_set", "resource_add", "resource_edit"}
 VALID_IMAGE_STORAGE_TYPES = {"avatar", "resource"}
@@ -143,19 +142,6 @@ async def _load_job(job_id: str, *, fresh: bool = False) -> UploadRead | None:
     return job
 
 
-async def _update_job_status(job_id: str, status: str) -> None:
-    job = UPLOAD_JOBS.get(job_id)
-    if job is not None:
-        UPLOAD_JOBS[job_id] = job.model_copy(update={"status": status})
-
-    async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.UploadJob, job_id)
-        if row is None:
-            return
-        row.status = status
-        await session.commit()
-
-
 async def _update_job_status_durable(job_id: str, status: str) -> bool:
     """Publish the cached status only after the database has committed it."""
     async with catalog.AsyncSessionLocal() as session:
@@ -199,34 +185,7 @@ def _coerce_optional_int(value: object | None) -> int | None:
 
 
 async def _require_mod_access(request: Request, mod_id: int) -> None:
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-
-
-def _validate_mod_archive_mode(
-    request: Request,
-    *,
-    mod: catalog.Mod,
-    mode: str,
-) -> None:
-    condition = int(getattr(mod, "condition", 0) or 0)
-    if mode == "create" and condition == 0:
-        raise standarts.PreconditionFailedError(
-            detail="Create mode is allowed only for draft mods.",
-            instance=str(request.url),
-            code="MOD_UPLOAD_MODE_MISMATCH",
-            context={"mode": mode, "condition": condition, "expected_condition": "draft"},
-        )
-    if mode == "replace" and condition != 0:
-        raise standarts.PreconditionFailedError(
-            detail="Replace mode is allowed only for published mods.",
-            instance=str(request.url),
-            code="MOD_UPLOAD_MODE_MISMATCH",
-            context={
-                "mode": mode,
-                "condition": condition,
-                "expected_condition": "published",
-            },
-        )
+    await versions.require_edit(request, mod_id, "new_version")
 
 
 async def _require_profile_avatar_access(request: Request, profile_id: int) -> None:
@@ -327,20 +286,10 @@ async def _handle_archive_completion(
         _invalid_upload_payload(request)
 
     status = str(payload.get("status") or "").strip().lower()
-    if status != "success":
-        logger.warning("transfer failed job_id=%s status=%s", job_id, status or "-")
-        if not await _update_job_status_durable(job_id, "failed"):
-            return Response(status_code=200)
-        return Response(status_code=202, content="Transfer failed")
-
     pack_format = str(payload.get("pack_format") or "").strip()
     mode = str(payload.get("mode") or "").strip().lower()
-    if mode not in VALID_UPLOAD_MODES or pack_format not in ARCHIVE_FORMATS:
+    if mode != "create" or pack_format not in ARCHIVE_FORMATS:
         _invalid_upload_payload(request)
-    update_only = mode == "replace"
-    # This is a stable object key shared by downloads, replacement and deletion.
-    destination_path = f"mods/{mod_id}/main.zip"
-
     async with catalog.AsyncSessionLocal() as session:
         # Keep the job stable through the corresponding mod check. A
         # different callback may otherwise finish between the two reads.
@@ -354,15 +303,23 @@ async def _handle_archive_completion(
             return Response(status_code=409)
         if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
             return Response(status_code=409)
-        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
-        if mod is None:
-            raise standarts.NotFoundError(
-                detail="Mod not found",
-                instance=str(request.url),
-            )
-        _validate_mod_archive_mode(request, mod=mod, mode=mode)
-        mod_source = str(getattr(mod, "source", "local") or "local")
-        mod_source_id = stringify_source_id(getattr(mod, "source_id", None))
+        build = await session.scalar(
+            select(catalog.ModBuild).where(catalog.ModBuild.job_id == job_id)
+        )
+        if (
+            not build
+            or build.mod_id != mod_id
+            or build.pack_format != pack_format
+            or build.status != "staging"
+            or payload.get("build_id") != build.id
+        ):
+            return Response(status_code=409)
+        if status != "success":
+            upload_row.status = "failed"
+            await session.commit()
+            _cache_committed_job_status(job_id, "failed")
+            return Response(status_code=202, content="Transfer failed")
+        destination_path = build.file_ref
 
     try:
         move_code, move_payload, move_ok = await tools.storage_job_move(
@@ -422,121 +379,26 @@ async def _handle_archive_completion(
             return Response(status_code=409)
         if upload_row.kind != "mod_archive" or upload_row.owner_type != "mod" or upload_row.owner_id != mod_id or upload_row.mode != mode:
             return Response(status_code=409)
-        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
-        if mod is None:
-            raise standarts.NotFoundError(
-                detail="Mod not found",
-                instance=str(request.url),
-            )
-        _validate_mod_archive_mode(request, mod=mod, mode=mode)
-        mod_name = str(getattr(mod, "name", "") or "")
-        mod_description = getattr(mod, "description", None)
-        mod_public = int(getattr(mod, "public", 0) or 0)
-
-        if update_only:
-            update_values: dict[str, object] = {
-                "size_direct": direct_size,
-                "size_torrent": torrent_size,
-                "date_update_file": datetime.datetime.now(),
-            }
-            if unpacked_size_value is not None:
-                update_values["size_unpacked"] = unpacked_size_value
-            await session.execute(
-                update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
-            )
-            upload_row.status = "completed"
-            await mod_events.enqueue_mod_event(
-                session,
-                mod_events.MOD_EVENT_CHANGED,
-                mod_id,
-                mod_name,
-                mod_description,
-                mod_public,
-            )
-            await session.commit()
-            _cache_committed_job_status(job_id, "completed")
-            return Response(status_code=200)
-
-        if mod_source != "local" and mod_source_id is not None:
-            source_conflict = await session.scalar(
-                select(catalog.Mod.id).where(
-                    catalog.Mod.id != mod_id,
-                    catalog.Mod.condition == 0,
-                    catalog.Mod.source == mod_source,
-                    catalog.Mod.source_id == mod_source_id,
-                )
-            )
-            if source_conflict:
-                logger.warning(
-                    "transfer finalize conflict job_id=%s mod_id=%s source=%s source_id=%s conflict_mod_id=%s",
-                    job_id,
-                    mod_id,
-                    mod_source,
-                    mod_source_id,
-                    source_conflict,
-                )
-                if not await tools.storage_file_delete(type="archive", path=destination_path):
-                    logger.warning(
-                        "transfer finalize conflict cleanup failed job_id=%s path=%s",
-                        job_id,
-                        destination_path,
-                    )
-                await session.execute(
-                    delete(catalog.mods_dependencies).where(
-                        (catalog.mods_dependencies.c.mod_id == mod_id)
-                        | (catalog.mods_dependencies.c.dependence == mod_id)
-                    )
-                )
-                await session.execute(
-                    delete(catalog.mods_conflicts).where(
-                        (catalog.mods_conflicts.c.mod_id == mod_id)
-                        | (catalog.mods_conflicts.c.conflict == mod_id)
-                    )
-                )
-                await session.execute(
-                    delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == mod_id)
-                )
-                await session.execute(delete(catalog.Mod).where(catalog.Mod.id == mod_id))
-                await session.commit()
-
-                async with account.AsyncSessionLocal() as asession:
-                    await asession.execute(
-                        delete(account.mod_and_author).where(
-                            account.mod_and_author.c.mod_id == mod_id
-                        )
-                    )
-                    await asession.commit()
-
-                await _update_job_status(job_id, "failed")
-                raise standarts.PreconditionFailedError(
-                    detail="Такая source-связка уже существует!",
-                    instance=str(request.url),
-                )
-
-        update_values = {
-            "condition": 0,
-            "size_direct": direct_size,
-            "size_torrent": torrent_size,
-        }
-        if unpacked_size_value is not None:
-            update_values["size_unpacked"] = unpacked_size_value
-        await session.execute(
-            update(catalog.Mod).where(catalog.Mod.id == mod_id).values(**update_values)
+        build = await session.scalar(
+            select(catalog.ModBuild)
+            .where(catalog.ModBuild.job_id == job_id)
+            .with_for_update()
         )
-        if is_listed(update_values["condition"], mod_public):
-            await adjust_author_counts(session, mod_id, 1)
-        mod_game = getattr(mod, "game", None)
-        if mod_game is not None:
-            await adjust_game_mod_count(session, mod_game, 1)
+        if not build or build.file_ref != destination_path or build.status != "staging":
+            return Response(status_code=409)
+        digest = move_payload.get("content_hash")
+        if build.pack_format == "jar" and not digest:
+            return _retry_callback()
+        if digest is not None and (
+            not isinstance(digest, str) or not digest.strip() or len(digest) > 128
+        ):
+            return _retry_callback()
+        build.content_hash = digest
+        build.size_direct = direct_size
+        build.size_torrent = torrent_size
+        build.size_unpacked = unpacked_size_value
+        build.status = "draft"
         upload_row.status = "completed"
-        await mod_events.enqueue_mod_event(
-            session,
-            mod_events.MOD_EVENT_ADDED,
-            mod_id,
-            mod_name,
-            mod_description,
-            mod_public,
-        )
         await session.commit()
         _cache_committed_job_status(job_id, "completed")
 
@@ -687,7 +549,7 @@ async def _handle_dedup_image_completion(
     description=(
         "Creates a temporary upload job and returns Storage transfer URLs.\n\n"
         "Supported kinds:\n"
-        "- `mod_archive`\n"
+        "- `mod_archive` requires `mode=create`, `version_id`, `filename` and `request_id`. Each new job creates an immutable build.\n"
         "- `resource_image`\n"
         "- `profile_avatar`\n\n"
         "Supported modes:\n"
@@ -720,6 +582,16 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         _invalid_upload_payload(request)
     if kind != "resource_image" and payload.resource_sort_order is not None:
         _invalid_upload_payload(request)
+    if kind != "mod_archive" and any(
+        v is not None
+        for v in (
+            payload.version_id,
+            payload.supersedes_id,
+            payload.request_id,
+            payload.filename,
+        )
+    ):
+        _invalid_upload_payload(request)
     if kind == "mod_archive" and payload.format is not None and payload.format not in ARCHIVE_FORMATS:
         _invalid_upload_payload(request)
 
@@ -733,48 +605,107 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
     response.headers["Location"] = f"/uploads/{job_id}"
 
     if kind == "mod_archive":
-        if payload.owner_type != "mod" or payload.owner_id is None:
+        if (
+            payload.owner_type != "mod"
+            or not payload.owner_id
+            or mode != "create"
+            or not payload.version_id
+            or not payload.request_id
+            or not payload.filename
+            or payload.filename.strip() in ("", ".", "..")
+            or (
+                payload.format == "jar"
+                and not payload.filename.lower().endswith(".jar")
+            )
+        ):
             _invalid_upload_payload(request)
         await _require_mod_access(request, payload.owner_id)
-
         async with catalog.AsyncSessionLocal() as session:
-            mod = await session.get(catalog.Mod, payload.owner_id, with_for_update=True)
-            if mod is None:
-                _raise_not_found(request, "MOD_NOT_FOUND", "Mod not found.")
-            _validate_mod_archive_mode(request, mod=mod, mode=mode)
-
-        token = tools.create_transfer_jwt(
-            {
-                **_transfer_payload(job_id),
-                "transfer_kind": "archive",
-                "mod_id": payload.owner_id,
-                "pack_format": payload.format or "zip",
-                "update_only": mode == "replace",
-                "mode": mode,
-            },
-            audience="storage",
-            ttl_seconds=ttl_seconds,
-        )
-        if not token:
-            raise standarts.InternalServerError(
-                detail="JWT secret missing.",
-                instance=str(request.url),
-                code="STORAGE_UNAVAILABLE",
+            mod = await versions.lock_mod(session, payload.owner_id)
+            version = await versions.owned(
+                session, catalog.ModVersion, payload.version_id, mod.id
             )
-
-        transfer_url, ws_url = _make_transfer_urls(job_id, token)
-        job = UploadRead(
-            id=job_id,
-            kind=kind,
-            status="created",
-            transfer_url=transfer_url,
-            ws_url=ws_url,
-            expires_at=expires_at,
-            owner_type=payload.owner_type,
-            owner_id=payload.owner_id,
-            mode=mode,
-        )
-        async with catalog.AsyncSessionLocal() as session:
+            if version.status == "withdrawn":
+                versions.invalid("Version withdrawn.")
+            fmt = payload.format or "zip"
+            existing = await session.scalar(
+                select(catalog.ModBuild).where(
+                    catalog.ModBuild.mod_id == mod.id,
+                    catalog.ModBuild.request_id == payload.request_id,
+                )
+            )
+            if existing:
+                if (
+                    existing.version_id != version.id
+                    or existing.filename != payload.filename
+                    or existing.supersedes_id != payload.supersedes_id
+                    or existing.pack_format != fmt
+                ):
+                    versions.invalid("Request key already in use.")
+                original = (
+                    await session.get(catalog.UploadJob, existing.job_id)
+                    if existing.job_id
+                    else None
+                )
+                if not original:
+                    versions.invalid("Upload expired.", "UPLOAD_EXPIRED")
+                response.headers["Location"] = f"/uploads/{original.id}"
+                return UploadRead.model_validate(original).model_copy(
+                    update={"build_id": existing.id}
+                )
+            if payload.supersedes_id:
+                previous = await versions.owned(
+                    session, catalog.ModBuild, payload.supersedes_id, mod.id
+                )
+                if previous.version_id != version.id or previous.status not in (
+                    "published",
+                    "withdrawn",
+                ):
+                    versions.invalid("Correction must belong to this version.")
+            build = catalog.ModBuild(
+                version_id=version.id,
+                mod_id=mod.id,
+                game_id=mod.game,
+                request_id=payload.request_id,
+                job_id=job_id,
+                filename=payload.filename,
+                pack_format=fmt,
+                supersedes_id=payload.supersedes_id,
+                file_ref=f"mods/{mod.id}/builds/{job_id}",
+            )
+            session.add(build)
+            await session.flush()
+            token = tools.create_transfer_jwt(
+                {
+                    **_transfer_payload(job_id),
+                    "transfer_kind": "archive",
+                    "mod_id": mod.id,
+                    "build_id": build.id,
+                    "target_path": build.file_ref,
+                    "pack_format": fmt,
+                    "update_only": False,
+                    "mode": mode,
+                },
+                audience="storage",
+                ttl_seconds=ttl_seconds,
+            )
+            if not token:
+                raise standarts.InternalServerError(
+                    code="STORAGE_UNAVAILABLE", detail="Storage signing unavailable."
+                )
+            transfer_url, ws_url = _make_transfer_urls(job_id, token)
+            job = UploadRead(
+                id=job_id,
+                kind=kind,
+                status="created",
+                transfer_url=transfer_url,
+                ws_url=ws_url,
+                expires_at=expires_at,
+                owner_type="mod",
+                owner_id=mod.id,
+                mode=mode,
+                build_id=build.id,
+            )
             session.add(_upload_row(job))
             await session.commit()
         return _store_job(job)
@@ -1027,6 +958,13 @@ async def renew_upload_credential(request: Request, upload_id: str) -> UploadRea
         if len(old_tokens) != 1:
             raise ValueError("missing transfer credential")
         old = jwt.decode(old_tokens[0], secret, algorithms=[tools.TRANSFER_JWT_ALG], audience="storage", issuer="manager", options={"verify_exp": False})
+        if job.kind == "mod_archive":
+            if (
+                not old.get("build_id")
+                or old.get("target_path") != f"mods/{job.owner_id}/builds/{job.id}"
+            ):
+                raise ValueError("missing build target")
+            job = job.model_copy(update={"build_id": old["build_id"]})
         if old.get("job_id") != job.id:
             raise ValueError("credential job mismatch")
         claims = {key: value for key, value in old.items() if key not in {"aud", "iss", "iat", "exp", "nbf"}}
@@ -1045,9 +983,18 @@ async def renew_upload_credential(request: Request, upload_id: str) -> UploadRea
         if row.status != "created" or row.transfer_url != job.transfer_url:
             raise standarts.StandardAPIError(status_code=409, title="Conflict", detail="Upload changed while renewing.", code="UPLOAD_NOT_PENDING", instance=str(request.url))
         row.expires_at = expires_at
+        row.transfer_url = transfer_url
+        row.ws_url = ws_url
         await session.commit()
-    _store_job(job.model_copy(update={"expires_at": expires_at}))
-    return job.model_copy(update={"transfer_url": transfer_url, "ws_url": ws_url, "expires_at": expires_at})
+    return _store_job(
+        job.model_copy(
+            update={
+                "transfer_url": transfer_url,
+                "ws_url": ws_url,
+                "expires_at": expires_at,
+            }
+        )
+    )
 
 
 @router.post(

@@ -218,7 +218,41 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             rows = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
         self.assertEqual([json.loads(row.payload)["rating"] for row in rows], [100, 50])
 
+    async def _publish_file(self):
+        async with self.sessions.begin() as session:
+            mod = await session.get(catalog.Mod, 7)
+            mod.game = 2
+            mod.size_direct = 10
+            await session.flush()
+            session.add(
+                catalog.ModVersion(
+                    id=8,
+                    mod_id=7,
+                    game_id=2,
+                    request_id="r",
+                    name="first",
+                    status="published",
+                    version_order=1,
+                )
+            )
+            await session.flush()
+            session.add(
+                catalog.ModBuild(
+                    id=9,
+                    mod_id=7,
+                    game_id=2,
+                    version_id=8,
+                    request_id="b",
+                    file_ref="mods/7/builds/test",
+                    filename="file.zip",
+                    pack_format="zip",
+                    size_direct=10,
+                    status="published",
+                )
+            )
+
     async def test_mod_change_download_and_delete_enqueue_in_same_transactions(self):
+        await self._publish_file()
         request = SimpleNamespace(url="http://local.test/")
         rights = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
         with (
@@ -230,7 +264,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_mod.mod_events, "_enabled", return_value=True),
         ):
             await api_mod.patch_mod(request, 7, api_mod.ModPatch(name="Updated"))
-            await api_mod._register_download(request, 7)
+            await api_mod._register_download(request, 7, 9)
             await api_mod.delete_mod(request, 7)
         async with self.sessions() as session:
             events = (await session.execute(select(catalog.ModEventOutbox).order_by(catalog.ModEventOutbox.id))).scalars().all()
@@ -290,6 +324,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(events[-1].payload)["public"], 2)
 
     async def test_download_event_does_not_restore_stale_visibility(self):
+        await self._publish_file()
         first_read, release = asyncio.Event(), asyncio.Event()
         sessions = self.sessions
         count = 0
@@ -323,7 +358,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
             patch.object(api_mod.mod_events, "_enabled", return_value=True),
         ):
-            download = asyncio.create_task(api_mod._register_download(request, 7))
+            download = asyncio.create_task(api_mod._register_download(request, 7, 9))
             await asyncio.wait_for(first_read.wait(), 5)
             change = asyncio.create_task(api_mod.patch_mod(request, 7, api_mod.ModPatch(public=2)))
             try:
@@ -358,16 +393,27 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
         ):
             deleting = asyncio.create_task(api_mod.delete_mod(request, 7))
             await asyncio.wait_for(resource_delete_started.wait(), 5)
-            async with self.sessions.begin() as session:
-                mod = await session.get(catalog.Mod, 7)
-                mod.public = 2
-            release.set()
+            async def concurrent_change():
+                async with self.sessions.begin() as session:
+                    mod = await session.get(catalog.Mod, 7, with_for_update=True)
+                    if mod is not None:
+                        mod.public = 2
+                    return mod is not None
+
+            change = asyncio.create_task(concurrent_change())
+            try:
+                await asyncio.sleep(0.1)
+                self.assertFalse(change.done())
+            finally:
+                release.set()
             await asyncio.wait_for(deleting, 5)
+            self.assertFalse(await change)
         async with self.sessions() as session:
             event = (await session.execute(select(catalog.ModEventOutbox))).scalar_one()
-        self.assertEqual(json.loads(event.payload)["public"], 2)
+        self.assertEqual(json.loads(event.payload)["public"], 0)
 
-    async def test_download_event_preserves_draft_condition(self):
+    async def test_draft_is_not_counted_as_a_download(self):
+        await self._publish_file()
         async with self.sessions.begin() as session:
             mod = await session.get(catalog.Mod, 7)
             mod.condition = 1
@@ -376,10 +422,13 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_mod.tools, "access_mods", AsyncMock(return_value=True)),
             patch.object(api_mod.mod_events, "_enabled", return_value=True),
         ):
-            await api_mod._register_download(SimpleNamespace(url="http://local.test/"), 7)
+            with self.assertRaises(api_mod.standarts.NotFoundError):
+                await api_mod._register_download(
+                    SimpleNamespace(url="http://local.test/"), 7, 9
+                )
         async with self.sessions() as session:
-            event = (await session.execute(select(catalog.ModEventOutbox))).scalar_one()
-        self.assertEqual(json.loads(event.payload)["condition"], 1)
+            self.assertIsNone(await session.scalar(select(catalog.ModEventOutbox)))
+            self.assertEqual((await session.get(catalog.Mod, 7)).downloads, 0)
 
     async def test_rating_event_preserves_draft_condition(self):
         async with self.sessions.begin() as session:

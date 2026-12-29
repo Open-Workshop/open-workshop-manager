@@ -1,0 +1,203 @@
+"""Offline one-time MySQL 8 migration. See migration_scripts/README.md."""
+
+from __future__ import annotations
+
+import argparse
+import os
+
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import make_url
+
+from open_workshop_manager.sql_logic import sql_catalog as db
+
+TABLES = [
+    db.ModVersion.__table__,
+    db.ModBuild.__table__,
+    db.build_tags,
+    db.DependencyGroup.__table__,
+    db.BuildRelation.__table__,
+    db.relation_tags,
+    db.ModpackBuildDraft.__table__,
+]
+LINKS = ("unity_mods_dependencies", "unity_mods_conflicts")
+OLD = "modpacks_and_mods"
+SOURCE = (*LINKS, OLD)
+# Existing archive keys are retained as immutable file references.
+READY = "`condition`=0 AND size_direct>0 AND game IS NOT NULL"
+
+
+def count(c, sql):
+    return c.exec_driver_sql(sql).scalar_one()
+
+
+def preflight(c):
+    names = set(inspect(c).get_table_names())
+    if (
+        not set(SOURCE) <= names
+        or any(t.name in names for t in TABLES)
+        or any(name + "_backup" in names for name in SOURCE)
+        or "pack_builds_next" in names
+    ):
+        raise RuntimeError(
+            "Unexpected catalog schema. Check the migration state before running."
+        )
+    checks = {
+        "pending uploads": "SELECT COUNT(*) FROM upload_jobs WHERE kind='mod_archive' AND status='created'",
+        "published mods missing file/game": "SELECT COUNT(*) FROM mods WHERE `condition`=0 AND (game IS NULL OR COALESCE(size_direct,0)<=0)",
+        "invalid members": """SELECT COUNT(*) FROM modpacks_and_mods a LEFT JOIN mods m ON a.mod_id=m.id
+            LEFT JOIN modpacks p ON p.id=a.modpack_id WHERE m.id IS NULL OR p.id IS NULL
+            OR m.`condition`<>0 OR p.game IS NULL OR p.game<>m.game""",
+    }
+    for table, target in zip(LINKS, ("dependence", "conflict")):
+        checks[
+            table
+        ] = f"""SELECT COUNT(*) FROM {table} l LEFT JOIN mods a ON l.mod_id=a.id
+            LEFT JOIN mods b ON l.{target}=b.id WHERE a.id IS NULL OR b.id IS NULL OR a.id=b.id
+            OR a.game<>b.game OR a.`condition`<>0 OR b.`condition`<>0"""
+    for table, fields in zip(
+        SOURCE, ("mod_id,dependence", "mod_id,conflict", "modpack_id,mod_id")
+    ):
+        checks[table + " duplicates"] = (
+            f"SELECT COUNT(*) FROM (SELECT {fields} FROM {table} GROUP BY {fields} HAVING COUNT(*)>1) d"
+        )
+    for label, q in checks.items():
+        bad = count(c, q)
+        if bad:
+            raise RuntimeError(f"{label}: {bad}. Resolve before migration.")
+    return {
+        "versions": count(c, "SELECT COUNT(*) FROM mods WHERE " + READY),
+        "relations": sum(count(c, f"SELECT COUNT(*) FROM {name}") for name in LINKS),
+        "members": count(c, "SELECT COUNT(*) FROM modpacks_and_mods"),
+    }
+
+
+def verify(c, *, swapped):
+    """Match every old key, file and link before switching or discarding backups."""
+    suffix = "_backup" if swapped else ""
+    members = OLD if swapped else "pack_builds_next"
+    dependencies, conflicts, packs = (t + suffix for t in SOURCE)
+    ready = f"(SELECT * FROM mods WHERE {READY})"
+    for table, source in (
+        ("mod_versions", ready + " m"),
+        ("mod_builds", ready + " m"),
+        (
+            "mod_build_relations",
+            f"(SELECT mod_id FROM {dependencies} UNION ALL SELECT mod_id FROM {conflicts}) r",
+        ),
+        (members, packs),
+    ):
+        if count(c, f"SELECT COUNT(*) FROM {table}") != count(
+            c, f"SELECT COUNT(*) FROM {source}"
+        ):
+            raise RuntimeError(f"Mismatch in {table}")
+    checks = {
+        "files": f"""SELECT COUNT(*) FROM {ready} m
+            LEFT JOIN mod_versions v ON v.id=m.id AND v.mod_id=m.id
+            LEFT JOIN mod_builds b ON b.id=m.id AND b.version_id=v.id AND b.mod_id=m.id
+            WHERE v.id IS NULL OR b.id IS NULL OR v.version_order<>1
+            OR v.status<>'published' OR b.status<>'published'
+            OR BINARY b.file_ref<>BINARY CONCAT('mods/',m.id,'/main.zip')
+            OR NOT (m.size_direct <=> b.size_direct AND m.size_torrent <=> b.size_torrent
+                    AND m.size_unpacked <=> b.size_unpacked)""",
+        "dependencies": f"""SELECT COUNT(*) FROM {dependencies} d
+            LEFT JOIN mod_build_relations r ON r.build_id=d.mod_id AND r.target_mod_id=d.dependence
+            AND r.kind=IF(d.optional,'optional','required') WHERE r.id IS NULL""",
+        "conflicts": f"""SELECT COUNT(*) FROM {conflicts} d
+            LEFT JOIN mod_build_relations r ON r.build_id=d.mod_id AND r.target_mod_id=d.conflict
+            AND r.kind='conflict' AND r.severity='blocking' WHERE r.id IS NULL""",
+        "members": f"""SELECT COUNT(*) FROM {packs} a LEFT JOIN {members} b
+            ON a.modpack_id=b.modpack_id AND a.mod_id=b.mod_id
+            WHERE b.build_id IS NULL OR b.build_id<>a.mod_id
+            OR NOT (a.sort_order <=> b.sort_order AND a.auto_added <=> b.auto_added)""",
+    }
+    for label, sql in checks.items():
+        if count(c, sql):
+            raise RuntimeError(f"Migration mismatch: {label}")
+
+
+def migrate(c, *, apply=False):
+    expected = preflight(c)
+    if not apply:
+        return expected
+    for table in TABLES:
+        table.create(c)
+    # CREATE LIKE does not copy foreign keys. Add them explicitly before the swap.
+    c.exec_driver_sql("CREATE TABLE pack_builds_next LIKE modpacks_and_mods")
+    c.exec_driver_sql("""ALTER TABLE pack_builds_next ADD build_id INT NOT NULL,
+        ADD FOREIGN KEY (mod_id) REFERENCES mods(id) ON DELETE CASCADE,
+        ADD FOREIGN KEY (modpack_id) REFERENCES modpacks(id) ON DELETE CASCADE,
+        ADD FOREIGN KEY (build_id,mod_id) REFERENCES mod_builds(id,mod_id)""")
+    c.exec_driver_sql("""INSERT INTO mod_versions
+        (id,mod_id,game_id,name,request_id,version_order,status,published_at)
+        SELECT id,id,game,'Без номера','migration',1,'published',COALESCE(date_update_file,date_creation)
+        FROM mods WHERE """ + READY)
+    c.exec_driver_sql("""INSERT INTO mod_builds
+        (id,mod_id,version_id,game_id,request_id,file_ref,filename,pack_format,status,published_at,
+         size_direct,size_torrent,size_unpacked)
+        SELECT id,id,id,game,'migration',CONCAT('mods/',id,'/main.zip'),'main.zip','unknown','published',
+               COALESCE(date_update_file,date_creation),size_direct,size_torrent,size_unpacked
+        FROM mods WHERE """ + READY)
+    c.exec_driver_sql(
+        """INSERT INTO mod_build_relations (build_id,mod_id,game_id,target_mod_id,kind,severity)
+        SELECT d.mod_id,d.mod_id,m.game,d.dependence,IF(d.optional,'optional','required'),NULL
+        FROM unity_mods_dependencies d JOIN mods m ON d.mod_id=m.id
+        UNION ALL SELECT d.mod_id,d.mod_id,m.game,d.conflict,'conflict','blocking'
+        FROM unity_mods_conflicts d JOIN mods m ON d.mod_id=m.id"""
+    )
+    c.exec_driver_sql(
+        """INSERT INTO pack_builds_next(modpack_id,mod_id,sort_order,auto_added,build_id)
+        SELECT modpack_id,mod_id,sort_order,auto_added,mod_id FROM modpacks_and_mods"""
+    )
+    verify(c, swapped=False)
+    c.commit()
+    c.exec_driver_sql(
+        "RENAME TABLE "
+        + ", ".join(
+            [f"{t} TO {t}_backup" for t in SOURCE]
+            + ["pack_builds_next TO modpacks_and_mods"]
+        )
+    )
+    return expected
+
+
+def finalize(c):
+    """Remove backup tables only after validation and an external backup."""
+    names = set(inspect(c).get_table_names())
+    if (
+        not all(t + "_backup" in names for t in SOURCE)
+        or not all(t.name in names for t in TABLES)
+        or "build_id" not in {col["name"] for col in inspect(c).get_columns(OLD)}
+    ):
+        raise RuntimeError("Expected a complete migration with backup tables.")
+    verify(c, swapped=True)
+    c.exec_driver_sql("DROP TABLE " + ", ".join(t + "_backup" for t in SOURCE))
+
+
+def rollback(c):
+    names = set(inspect(c).get_table_names())
+    if all(t + "_backup" in names for t in SOURCE):
+        c.exec_driver_sql(
+            "RENAME TABLE modpacks_and_mods TO pack_builds_next, "
+            + ", ".join(f"{t}_backup TO {t}" for t in SOURCE)
+        )
+    elif not set(SOURCE) <= names or "build_id" in [
+        col["name"] for col in inspect(c).get_columns(OLD)
+    ]:
+        raise RuntimeError("No matching rollback state.")
+    c.exec_driver_sql("DROP TABLE IF EXISTS pack_builds_next")
+    for table in reversed(TABLES):
+        table.drop(c, checkfirst=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("check", "apply", "rollback", "finalize"))
+    args = parser.parse_args()
+    url = make_url(os.environ["OW_OFFLINE_CATALOG_URL"]).set(drivername="mysql+pymysql")
+    with create_engine(url).connect() as conn:
+        if args.action == "rollback":
+            rollback(conn)
+        elif args.action == "finalize":
+            finalize(conn)
+        else:
+            print(migrate(conn, apply=args.action == "apply"))

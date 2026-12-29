@@ -1,22 +1,17 @@
 """MySQL coverage for unique directed mod relations and the one-time migration."""
 
-import asyncio
 import datetime
 import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from open_workshop_manager import standarts
-from open_workshop_manager.api_models import ModDependencyUpsert
-from open_workshop_manager.association import api_association_control as links
-from open_workshop_manager.mods import api_mod
+from sqlalchemy import MetaData, Table, Column, Integer, Boolean, Index
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 URL = os.environ.get("OW_TRANSACTION_TEST_MYSQL_URL")
@@ -37,12 +32,34 @@ class ModLinksMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.fail("requires the local isolated ow_test_txn_atomicity database")
         self.engine = create_async_engine(url)
         self.addAsyncCleanup(self.engine.dispose)
-        self.tables = [
-            catalog.Game.__table__,
-            catalog.Mod.__table__,
-            catalog.mods_dependencies,
-            catalog.mods_conflicts,
-        ]
+        # Historical input for the 20261228 migration, independent of the current ORM.
+        legacy = MetaData()
+        deps = Table(
+            "unity_mods_dependencies",
+            legacy,
+            Column("mod_id", Integer, nullable=False),
+            Column("dependence", Integer, nullable=False),
+            Column("optional", Boolean, nullable=False),
+            Index(
+                "ix_unity_mods_dependencies_mod_dependence",
+                "mod_id",
+                "dependence",
+                unique=True,
+            ),
+        )
+        conflicts = Table(
+            "unity_mods_conflicts",
+            legacy,
+            Column("mod_id", Integer, nullable=False),
+            Column("conflict", Integer, nullable=False),
+            Index(
+                "ix_unity_mods_conflicts_mod_conflict",
+                "mod_id",
+                "conflict",
+                unique=True,
+            ),
+        )
+        self.tables = [catalog.Game.__table__, catalog.Mod.__table__, deps, conflicts]
         async with self.engine.begin() as conn:
             if await conn.run_sync(lambda c: inspect(c).get_table_names()):
                 self.fail("test database must be empty")
@@ -167,41 +184,3 @@ class ModLinksMySQLTests(unittest.IsolatedAsyncioTestCase):
             await self.migrate()
         self.assertEqual(err.exception.orig.args[0], 1062)
         self.assertEqual(await self.rows(), before)
-
-    async def test_concurrent_post_and_put(self):
-        async def create(handler):
-            try:
-                return (await handler(self.post, 1, 2)).status_code
-            except standarts.StandardAPIError as exc:
-                self.assertEqual(exc.problem.code, "ASSOCIATION_ALREADY_EXISTS")
-                return exc.problem.status
-
-        with (
-            patch.object(catalog, "AsyncSessionLocal", self.sessions),
-            patch.object(links.tools, "access_mods", AsyncMock(return_value=True)),
-        ):
-            for handler in (links.upsert_mod_dependency, links.upsert_mod_conflict):
-                statuses = await asyncio.gather(*(create(handler) for _ in range(6)))
-                self.assertEqual(sorted(statuses), [204] + [409] * 5)
-                results = await asyncio.gather(
-                    *(handler(self.put, 1, 3) for _ in range(6))
-                )
-                self.assertTrue(all(r.status_code == 204 for r in results))
-            await links.upsert_mod_dependency(
-                self.put, 1, 2, ModDependencyUpsert(optional=True)
-            )
-            self.assertEqual(await create(links.upsert_mod_dependency), 409)
-            deps = await api_mod.get_mod_dependencies(self.put, 1)
-            self.assertEqual(
-                deps,
-                {
-                    "count": 2,
-                    "items": [
-                        {"mod_id": 2, "optional": True},
-                        {"mod_id": 3, "optional": False},
-                    ],
-                },
-            )
-            self.assertEqual(
-                await self.rows(), ([(1, 2, 1), (1, 3, 0)], [(1, 2), (1, 3)])
-            )

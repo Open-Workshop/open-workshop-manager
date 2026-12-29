@@ -463,19 +463,26 @@ class ReputationRouteTests(unittest.TestCase):
         )
         catalog_session = _RatingSession(
             get_map={sql_catalog.Modpack: modpack},
-            execute_results=[[(17, 11, 0, False), (17, 7, 1, True)]],
+            execute_results=[[(17, 11, 111, 0, False), (17, 7, 107, 1, True)]],
         )
 
-        with patch.object(api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session):
+        with patch.object(
+            api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session
+        ), patch.object(
+            api_modpack, "visible_targets", AsyncMock(return_value={7, 11})
+        ):
             response = self.client.get("/modpacks/17/mods")
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["modpack_id"], 17)
-        self.assertEqual(body["items"], [
-            {"mod_id": 11, "sort_order": 0, "auto_added": False},
-            {"mod_id": 7, "sort_order": 1, "auto_added": True},
-        ])
+        self.assertEqual(
+            body["items"],
+            [
+                {"mod_id": 11, "build_id": 111, "sort_order": 0, "auto_added": False},
+                {"mod_id": 7, "build_id": 107, "sort_order": 1, "auto_added": True},
+            ],
+        )
 
     def test_put_modpack_tag_adds_association(self) -> None:
         modpack = SimpleNamespace(
@@ -532,7 +539,7 @@ class ReputationRouteTests(unittest.TestCase):
             get_map={sql_catalog.Modpack: modpack},
             execute_results=[
                 [(11, 1), (7, 1)],
-                [(17, 7, 0, False), (17, 11, 1, True)],
+                [(17, 7, 107, 0, False), (17, 11, 111, 1, True)],
             ],
         )
         access_result = SimpleNamespace(
@@ -541,16 +548,37 @@ class ReputationRouteTests(unittest.TestCase):
         )
 
         with (
-            patch.object(api_modpack.tools, "access_modpacks", AsyncMock(return_value=access_result)),
-            patch.object(api_modpack.tools, "access_mods", AsyncMock(return_value=True)),
-            patch.object(api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session),
+            patch.object(
+                api_modpack.tools,
+                "access_modpacks",
+                AsyncMock(return_value=access_result),
+            ),
+            patch.object(
+                api_modpack.tools, "access_mods", AsyncMock(return_value=True)
+            ),
+            patch.object(
+                api_modpack,
+                "check",
+                AsyncMock(
+                    return_value={
+                        "status": "ok",
+                        "nodes": [
+                            {"mod_id": 7, "build_id": 107},
+                            {"mod_id": 11, "build_id": 111},
+                        ],
+                    }
+                ),
+            ),
+            patch.object(
+                api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session
+            ),
         ):
             response = self.client.put(
                 "/modpacks/17/mods",
                 json={
                     "items": [
-                        {"mod_id": 7, "auto_added": False},
-                        {"mod_id": 11, "auto_added": True},
+                        {"mod_id": 7, "build_id": 107, "auto_added": False},
+                        {"mod_id": 11, "build_id": 111, "auto_added": True},
                     ]
                 },
             )
@@ -558,10 +586,13 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["modpack_id"], 17)
-        self.assertEqual(body["items"], [
-            {"mod_id": 7, "sort_order": 0, "auto_added": False},
-            {"mod_id": 11, "sort_order": 1, "auto_added": True},
-        ])
+        self.assertEqual(
+            body["items"],
+            [
+                {"mod_id": 7, "build_id": 107, "sort_order": 0, "auto_added": False},
+                {"mod_id": 11, "build_id": 111, "sort_order": 1, "auto_added": True},
+            ],
+        )
         self.assertEqual(catalog_session.commit_count, 1)
         self.assertEqual(access_result.authenticated, True)
 

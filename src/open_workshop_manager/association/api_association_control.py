@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Query, Request, Response
-from sqlalchemy import Table, delete, func, insert, select, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from open_workshop_manager import permissions, standarts, tools
@@ -15,7 +13,6 @@ from open_workshop_manager.api_models import (
     GameModeratorUpsert,
     ListResponse,
     ModAuthorUpsert,
-    ModDependencyUpsert,
 )
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.sql_logic import sql_account as account
@@ -277,129 +274,6 @@ async def delete_game_genre(request: Request, game_id: int, genre_id: int):
             delete(catalog.game_genres).where(
                 catalog.game_genres.c.game_id == game_id,
                 catalog.game_genres.c.genre_id == genre_id,
-            )
-        )
-        await session.commit()
-
-    return Response(status_code=204)
-
-
-async def _write_mod_link(
-    request: Request,
-    mod_id: int,
-    target_id: int,
-    table: Table,
-    target_column: str,
-    **attributes: bool,
-) -> Response:
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
-        await _ensure_mod_exists(session, request, target_id)
-        target = {target_column: target_id}
-        values = {"mod_id": mod_id, **target, **attributes}
-        if request.method == "PUT":
-            # A conflict has no mutable attributes. Reassigning its target is a no-op.
-            stmt = mysql_insert(table).values(values)
-            await session.execute(stmt.on_duplicate_key_update(attributes or target))
-        else:
-            try:
-                await session.execute(insert(table).values(values))
-            except IntegrityError as exc:
-                if exc.orig.args[:1] != (1062,):
-                    raise
-                _raise_conflict(request, "ASSOCIATION_ALREADY_EXISTS", "The association is already present.")
-        await session.commit()
-    return Response(status_code=204)
-
-
-@router.post(
-    "/mods/{mod_id}/dependencies/{dependency_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Add mod dependency",
-    description="Adds a dependency between two mods. Optional dependencies can be updated with PUT on the same resource.",
-    status_code=204,
-)
-@router.put(
-    "/mods/{mod_id}/dependencies/{dependency_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Update mod dependency",
-    description="Creates or updates a dependency between two mods and stores whether it is optional.",
-    status_code=204,
-)
-async def upsert_mod_dependency(
-    request: Request,
-    mod_id: int,
-    dependency_mod_id: int,
-    payload: ModDependencyUpsert | None = None,
-):
-    return await _write_mod_link(
-        request, mod_id, dependency_mod_id, catalog.mods_dependencies, "dependence",
-        optional=payload.optional if payload else False,
-    )
-
-
-@router.delete(
-    "/mods/{mod_id}/dependencies/{dependency_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Remove mod dependency",
-    description="Removes a dependency between two mods.",
-    status_code=204,
-)
-async def delete_mod_dependency(request: Request, mod_id: int, dependency_mod_id: int):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
-        await _ensure_mod_exists(session, request, dependency_mod_id)
-        await session.execute(
-            delete(catalog.mods_dependencies).where(
-                catalog.mods_dependencies.c.mod_id == mod_id,
-                catalog.mods_dependencies.c.dependence == dependency_mod_id,
-            )
-        )
-        await session.commit()
-
-    return Response(status_code=204)
-
-
-@router.post(
-    "/mods/{mod_id}/conflicts/{conflict_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Add mod conflict",
-    description="Adds a conflicting relation between two mods.",
-    status_code=204,
-)
-@router.put(
-    "/mods/{mod_id}/conflicts/{conflict_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Update mod conflict",
-    description="Creates a conflicting relation between two mods and keeps the operation idempotent.",
-    status_code=204,
-)
-async def upsert_mod_conflict(request: Request, mod_id: int, conflict_mod_id: int):
-    return await _write_mod_link(
-        request, mod_id, conflict_mod_id, catalog.mods_conflicts, "conflict",
-    )
-
-
-@router.delete(
-    "/mods/{mod_id}/conflicts/{conflict_mod_id}",
-    tags=["Association", "Mod"],
-    summary="Remove mod conflict",
-    description="Removes a conflicting relation between two mods.",
-    status_code=204,
-)
-async def delete_mod_conflict(request: Request, mod_id: int, conflict_mod_id: int):
-    await tools.access_mods(request=request, mods_ids=[mod_id], edit=True)
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mod_exists(session, request, mod_id)
-        await _ensure_mod_exists(session, request, conflict_mod_id)
-        await session.execute(
-            delete(catalog.mods_conflicts).where(
-                catalog.mods_conflicts.c.mod_id == mod_id,
-                catalog.mods_conflicts.c.conflict == conflict_mod_id,
             )
         )
         await session.commit()

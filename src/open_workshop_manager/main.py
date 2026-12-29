@@ -32,6 +32,7 @@ from open_workshop_manager.games.api_genre import router as genre_router
 from open_workshop_manager.logging_setup import setup_logging
 from open_workshop_manager.modpacks.api_modpack import router as modpack_router
 from open_workshop_manager.mods.api_mod import router as mod_router
+from open_workshop_manager.mods.versions import router as version_router
 from open_workshop_manager.mods.api_mod_build import router as mod_build_router
 from open_workshop_manager.mods.api_resource import router as resource_router
 from open_workshop_manager.mods.api_tag import router as tag_router
@@ -74,23 +75,19 @@ async def _cleanup_stale_mods_once() -> None:
             .where(catalog.Mod.condition == 1)
             .where(catalog.Mod.date_creation < cutoff)
             .where(~active_upload)
+            .where(
+                ~select(catalog.ModBuild.id)
+                .where(
+                    catalog.ModBuild.mod_id == catalog.Mod.id,
+                    catalog.ModBuild.status == "draft",
+                )
+                .exists()
+            )
             .with_for_update()
         )
         stale_ids = list(stale_result.scalars().all())
         if not stale_ids:
             return
-        await session.execute(
-            delete(catalog.mods_dependencies).where(
-                (catalog.mods_dependencies.c.mod_id.in_(stale_ids))
-                | (catalog.mods_dependencies.c.dependence.in_(stale_ids))
-            )
-        )
-        await session.execute(
-            delete(catalog.mods_conflicts).where(
-                (catalog.mods_conflicts.c.mod_id.in_(stale_ids))
-                | (catalog.mods_conflicts.c.conflict.in_(stale_ids))
-            )
-        )
         await session.execute(
             delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id.in_(stale_ids))
         )
@@ -139,6 +136,18 @@ async def _cleanup_expired_upload_jobs_once() -> None:
                 delete(catalog.Resource).where(
                     catalog.Resource.id.in_(resource_ids),
                     or_(catalog.Resource.url == "", catalog.Resource.url.is_(None)),
+                )
+            )
+        failed_archives = [
+            job.id
+            for job in stale_jobs
+            if job.kind == "mod_archive" and job.status == "failed"
+        ]
+        if failed_archives:
+            await session.execute(
+                delete(catalog.ModBuild).where(
+                    catalog.ModBuild.job_id.in_(failed_archives),
+                    catalog.ModBuild.status == "staging",
                 )
             )
         await session.execute(
@@ -430,6 +439,7 @@ async def _stop_cleanup_task() -> None:
 app.include_router(association_getter_router)
 app.include_router(game_router)
 app.include_router(mod_build_router)
+app.include_router(version_router)
 app.include_router(mod_router)
 app.include_router(modpack_router)
 app.include_router(genre_router)

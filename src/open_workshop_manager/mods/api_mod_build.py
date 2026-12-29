@@ -1,267 +1,214 @@
-"""Build-assistance routes for mod sets."""
+"""Bounded build selection and validation, shared with modpack publication."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query, Request
+import asyncio
+from collections import OrderedDict, defaultdict, deque
+from contextlib import asynccontextmanager
+from time import monotonic
+
+from fastapi import APIRouter, Request
 from sqlalchemy import select
 
-from open_workshop_manager import standarts, tools
-from open_workshop_manager.api_helpers import unique_ints
-from open_workshop_manager.api_models import (
-    ModBuildConflictGraphRead,
-    ModBuildDependencyGraphRead,
-    ModBuildEdgeRead,
-    ModBuildNodeRead,
+from open_workshop_manager import standarts
+from open_workshop_manager.mods.build_models import BuildReport, CheckBuilds
+from open_workshop_manager.mods.solver import Budget, Exhausted, File, solve
+from open_workshop_manager.mods.versions import (
+    active,
+    invalid,
+    missing,
+    visible_targets,
 )
-from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
+from open_workshop_manager.sql_logic.sql_catalog import BuildRelation as R
+from open_workshop_manager.sql_logic.sql_catalog import ModBuild as B
+from open_workshop_manager.sql_logic.sql_catalog import ModVersion as V
+from open_workshop_manager.sql_logic.sql_catalog import (
+    build_tags,
+    relation_tags,
+)
 
-router = APIRouter()
+router = APIRouter(tags=["Build"])
+
+# Per worker. Refuse excess work rather than accumulating a queue of requests.
+MAX_ACTIVE = 4
+MAX_PER_MINUTE = 60
+MAX_ROWS = 50_000
+MAX_STEPS = 500_000
+SECONDS = 8
+_recent = OrderedDict()
+_running = defaultdict(int)
 
 
-def _raise_mods_not_found(request: Request, missing_ids: list[int]) -> None:
-    raise standarts.StandardAPIError(
-        status_code=404,
-        title="Not Found",
-        detail="One or more mods were not found.",
-        code="MOD_NOT_FOUND",
-        instance=str(request.url),
-        context={"missing_ids": missing_ids},
+@asynccontextmanager
+async def admission(request):
+    identity = await account.check_access(request=request)
+    key = (
+        ("account", identity.owner_id)
+        if identity and identity.authenticated
+        else ("guest", request.client.host if request.client else "")
     )
-
-
-async def _ensure_mods_exist(
-    request: Request,
-    session,
-    mod_ids: list[int],
-    game_id: int | None = None,
-) -> None:
-    if not mod_ids:
-        return
-
-    query = select(catalog.Mod.id).where(catalog.Mod.id.in_(mod_ids))
-    if game_id is not None:
-        query = query.where(catalog.Mod.game == game_id)
-    found_ids = set((await session.execute(query)).scalars().all())
-    missing_ids = [mod_id for mod_id in mod_ids if mod_id not in found_ids]
-    if missing_ids:
-        _raise_mods_not_found(request, missing_ids)
-
-
-def _mod_name(mod_names: dict[int, str], mod_id: int) -> str:
-    return mod_names.get(mod_id) or f"#{mod_id}"
-
-
-def _build_nodes(
-    mod_ids: list[int],
-    mod_names: dict[int, str],
-    *,
-    selected_ids: set[int],
-) -> list[ModBuildNodeRead]:
-    return [
-        ModBuildNodeRead(
-            mod_id=mod_id,
-            mod_name=_mod_name(mod_names, mod_id),
-            selected=mod_id in selected_ids,
+    now = monotonic()
+    history = _recent.setdefault(key, deque())
+    _recent.move_to_end(key)
+    if len(_recent) > 4096:
+        _recent.popitem(last=False)
+    while history and history[0] < now - 60:
+        history.popleft()
+    if (
+        len(history) >= MAX_PER_MINUTE
+        or sum(_running.values()) >= MAX_ACTIVE
+        or _running.get(key, 0) >= 2
+    ):
+        raise standarts.StandardAPIError(
+            status_code=429,
+            title="Too Many Requests",
+            code="BUILD_CHECK_BUSY",
+            detail="Build check capacity reached.",
+            headers={"Retry-After": "2"},
         )
-        for mod_id in sorted(set(mod_ids))
-    ]
+    history.append(now)
+    _running[key] += 1
+    try:
+        yield
+    finally:
+        _running[key] -= 1
+        if not _running[key]:
+            del _running[key]
 
 
-def _build_edges(edges: list[tuple[int, int]]) -> list[ModBuildEdgeRead]:
-    return [
-        ModBuildEdgeRead(source_mod_id=source_mod_id, target_mod_id=target_mod_id)
-        for source_mod_id, target_mod_id in edges
-    ]
+async def resolve(session, request, payload, budget, authorized_mods=None):
+    async def read(query):
+        budget.spend()
+        rows = (await session.execute(query.limit(budget.rows + 1))).all()
+        budget.spend(rows=len(rows))
+        return rows
 
+    async def tag_map(table, column, ids):
+        result = defaultdict(set)
+        if ids:
+            for owner, tag in await read(
+                select(column, table.c.tag_id).where(column.in_(ids))
+            ):
+                result[owner].add(tag)
+        return result
 
-async def _load_mod_names(session, mod_ids: list[int]) -> dict[int, str]:
-    if not mod_ids:
-        return {}
-
-    result = await session.execute(
-        select(catalog.Mod.id, catalog.Mod.name).where(catalog.Mod.id.in_(mod_ids))
+    base = (
+        select(B.id, B.mod_id, B.version_id, V.version_order)
+        .join(V, V.id == B.version_id)
+        .where(B.game_id == payload.game_id, *active())
+        .order_by(V.version_order.desc(), B.id.desc())
     )
-    return {int(mod_id): str(name) for mod_id, name in result.all()}
-
-
-async def _collect_conflicting_edges(
-    session,
-    mod_ids: list[int],
-) -> list[tuple[int, int]]:
-    result = await session.execute(
-        select(
-            catalog.mods_conflicts.c.mod_id,
-            catalog.mods_conflicts.c.conflict,
-        ).where(
-            catalog.mods_conflicts.c.mod_id.in_(mod_ids),
-            catalog.mods_conflicts.c.conflict.in_(mod_ids),
-        )
+    pins = (
+        await read(base.where(B.id.in_(payload.build_ids))) if payload.build_ids else []
     )
-    conflicting_pairs: set[tuple[int, int]] = set()
-    for mod_id, conflict_id in result.all():
-        left_id = int(mod_id)
-        right_id = int(conflict_id)
-        if left_id == right_id:
-            continue
-        pair = (left_id, right_id) if left_id < right_id else (right_id, left_id)
-        conflicting_pairs.add(pair)
-    return sorted(conflicting_pairs)
-
-
-async def _collect_dependency_edges(
-    request: Request,
-    session,
-    mod_ids: list[int],
-    game_id: int | None,
-) -> list[tuple[int, int]]:
-    dependency_edges: set[tuple[int, int]] = set()
-    expanded_ids: set[int] = set()
-    visible_ids = set(mod_ids)
-    checked_ids = set(mod_ids)
-    frontier_ids = set(mod_ids)
-
-    while frontier_ids:
-        batch_ids = [mod_id for mod_id in frontier_ids if mod_id not in expanded_ids]
-        if not batch_ids:
-            break
-
-        expanded_ids.update(batch_ids)
-        query = select(
-            catalog.mods_dependencies.c.mod_id,
-            catalog.mods_dependencies.c.dependence,
-        ).where(
-            catalog.mods_dependencies.c.mod_id.in_(batch_ids),
-            catalog.mods_dependencies.c.optional.is_(False),
+    if len(pins) != len(payload.build_ids):
+        missing()
+    roots = {mid for _, mid, _, _ in pins}
+    all_ids = roots.union(payload.mod_ids)
+    if authorized_mods is not None and all_ids != authorized_mods:
+        missing()
+    if authorized_mods is None and await visible_targets(request, all_ids) != all_ids:
+        missing()
+    if len(roots) != len(pins) or roots.intersection(payload.mod_ids):
+        invalid("Select one file per mod.")
+    roots.update(payload.mod_ids)
+    candidates = defaultdict(list)
+    by_id = {}
+    bounds = {}
+    rules = defaultdict(list)
+    visible = set(roots)
+    checked = set(roots)
+    expanded = set(roots)
+    pending = set(payload.mod_ids)
+    batch = pins
+    while batch or pending:
+        if pending:
+            batch = batch + await read(base.where(B.mod_id.in_(pending)))
+        ids = [row[0] for row in batch]
+        tags = await tag_map(build_tags, build_tags.c.build_id, ids)
+        for bid, mid, vid, pos in batch:
+            file = File(bid, mid, vid, pos, frozenset(tags[bid]))
+            candidates[mid].append(file)
+            by_id[bid] = file
+        rows = [
+            r for r, in await read(select(R).where(R.build_id.in_(ids)).order_by(R.id))
+        ]
+        targets = {r.target_mod_id for r in rows}
+        if targets - checked:
+            visible.update(await visible_targets(request, targets - checked))
+            checked.update(targets)
+        tags = await tag_map(
+            relation_tags, relation_tags.c.relation_id, [r.id for r in rows]
         )
-        if game_id is not None:
-            query = query.join(
-                catalog.Mod, catalog.Mod.id == catalog.mods_dependencies.c.dependence
-            ).where(catalog.Mod.game == game_id)
-        result = await session.execute(query)
-
-        pairs = [(int(source), int(target)) for source, target in result.all()]
-        unchecked = {target for _, target in pairs} - checked_ids
-        if unchecked:
-            allowed = await tools.access_mods(
-                request=request, mods_ids=sorted(unchecked), check_mode=True
+        boundaries = set()
+        pending = set()
+        for rule in rows:
+            if rule.target_mod_id not in visible:
+                continue
+            rule.tags = frozenset(tags[rule.id])
+            rules[rule.build_id].append(rule)
+            boundaries.update(
+                id_ for id_ in (rule.lower_version_id, rule.upper_version_id) if id_
             )
-            visible_ids.update(allowed)
-            checked_ids.update(unchecked)
-
-        visible_pairs = [(source, target) for source, target in pairs if target in visible_ids]
-        dependency_edges.update(visible_pairs)
-        frontier_ids = {target for _, target in visible_pairs} - expanded_ids
-
-    return sorted(dependency_edges)
-
-
-def _build_conflict_graph_response(
-    mod_ids: list[int],
-    edges: list[tuple[int, int]],
-    mod_names: dict[int, str],
-) -> ModBuildConflictGraphRead:
-    nodes = _build_nodes(mod_ids, mod_names, selected_ids=set(mod_ids))
-    return ModBuildConflictGraphRead(nodes=nodes, edges=_build_edges(edges))
-
-
-def _build_dependency_graph_response(
-    mod_ids: list[int],
-    edges: list[tuple[int, int]],
-    mod_names: dict[int, str],
-) -> ModBuildDependencyGraphRead:
-    node_ids = sorted(
-        set(mod_ids)
-        | {source_mod_id for source_mod_id, _ in edges}
-        | {target_mod_id for _, target_mod_id in edges}
+            if (
+                payload.resolve
+                and rule.kind == "required"
+                and rule.target_mod_id not in expanded
+            ):
+                pending.add(rule.target_mod_id)
+        if boundaries:
+            bounds.update(
+                await read(select(V.id, V.version_order).where(V.id.in_(boundaries)))
+            )
+        expanded.update(pending)
+        batch = []
+    result = await asyncio.to_thread(
+        solve,
+        [by_id[i] for i in payload.build_ids],
+        payload.mod_ids,
+        candidates,
+        rules,
+        bounds,
+        resolve=payload.resolve,
+        sort=payload.sort,
+        budget=budget,
     )
-    nodes = _build_nodes(node_ids, mod_names, selected_ids=set(mod_ids))
-    return ModBuildDependencyGraphRead(nodes=nodes, edges=_build_edges(edges))
+    result["nodes"] = [
+        {
+            "mod_id": by_id[i].mod_id,
+            "build_id": i,
+            "version_id": by_id[i].version_id,
+            "selected": i in payload.build_ids,
+        }
+        for i in result["build_ids"]
+    ]
+    return result
 
 
-@router.get(
-    "/mods/build/conflicts",
-    tags=["Mod", "Build"],
-    summary="Find conflicts in a mod set",
-    description=(
-        "Returns the conflict graph for the supplied `mods_ids` list. "
-        "Nodes are the requested mods and edges link conflicting mods."
-    ),
-    status_code=200,
-    response_model=ModBuildConflictGraphRead,
-    response_model_exclude_none=True,
-    response_description="Conflict graph.",
+async def check(session, request, payload, *, authorized_mods=None):
+    budget = Budget(monotonic() + SECONDS, MAX_STEPS, MAX_ROWS)
+    try:
+        return await asyncio.wait_for(
+            resolve(session, request, payload, budget, authorized_mods), SECONDS
+        )
+    except asyncio.CancelledError:
+        budget.deadline = 0
+        raise
+    except (Exhausted, asyncio.TimeoutError):
+        return {
+            "status": "incomplete",
+            "code": "BUILD_CHECK_LIMIT",
+            "errors": [],
+            "warnings": [],
+        }
+
+
+@router.post(
+    "/mods/build/check", response_model=BuildReport, response_model_exclude_unset=True
 )
-async def find_mod_set_conflicts(
-    request: Request,
-    mods_ids: list[int] = Query(
-        default_factory=list,
-        description="Mod IDs to analyze for mutual conflicts.",
-    ),
-) -> ModBuildConflictGraphRead:
-    normalized_mod_ids = unique_ints(mods_ids)
-    if not normalized_mod_ids:
-        return ModBuildConflictGraphRead(nodes=[], edges=[])
-    if len(normalized_mod_ids) > LIMITS.mod.filters_max:
-        raise standarts.PayloadTooLargeError(
-            detail="The mod ID list is too large.",
-            instance=str(request.url),
-            context={"field": "mods_ids"},
-        )
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mods_exist(request, session, normalized_mod_ids)
-        await tools.access_mods(request=request, mods_ids=normalized_mod_ids)
-        conflicting_edges = await _collect_conflicting_edges(session, normalized_mod_ids)
-        mod_names = await _load_mod_names(session, normalized_mod_ids)
-
-    return _build_conflict_graph_response(normalized_mod_ids, conflicting_edges, mod_names)
-
-
-@router.get(
-    "/mods/build/dependencies/missing",
-    tags=["Mod", "Build"],
-    summary="Find missing dependencies in a mod set",
-    description=(
-        "Returns the dependency graph for the supplied `mods_ids` list. "
-        "Nested required dependencies are traversed transitively, and nodes with `selected=false` "
-        "are the mods that still need to be added. If `game_id` is set, all selected mods "
-        "must belong to that game and only dependencies of that game are traversed."
-    ),
-    status_code=200,
-    response_model=ModBuildDependencyGraphRead,
-    response_model_exclude_none=True,
-    response_description="Dependency graph.",
-)
-async def find_mod_set_missing_dependencies(
-    request: Request,
-    mods_ids: list[int] = Query(
-        default_factory=list,
-        description="Mod IDs to analyze for missing required dependencies.",
-    ),
-    game_id: int | None = Query(default=None, ge=1, description="Scope the graph to one game."),
-) -> ModBuildDependencyGraphRead:
-    normalized_mod_ids = unique_ints(mods_ids)
-    if not normalized_mod_ids:
-        return ModBuildDependencyGraphRead(nodes=[], edges=[])
-    if len(normalized_mod_ids) > LIMITS.mod.filters_max:
-        raise standarts.PayloadTooLargeError(
-            detail="The mod ID list is too large.",
-            instance=str(request.url),
-            context={"field": "mods_ids"},
-        )
-
-    async with catalog.AsyncSessionLocal() as session:
-        await _ensure_mods_exist(request, session, normalized_mod_ids, game_id)
-        await tools.access_mods(request=request, mods_ids=normalized_mod_ids)
-        dependency_edges = await _collect_dependency_edges(
-            request, session, normalized_mod_ids, game_id
-        )
-        dependency_mod_ids = sorted(
-            set(normalized_mod_ids)
-            | {source_mod_id for source_mod_id, _ in dependency_edges}
-            | {target_mod_id for _, target_mod_id in dependency_edges}
-        )
-        mod_names = await _load_mod_names(session, dependency_mod_ids)
-
-    return _build_dependency_graph_response(normalized_mod_ids, dependency_edges, mod_names)
+async def check_builds(request: Request, payload: CheckBuilds):
+    """Check exact files, optionally resolve missing dependencies and suggest a stable order. Never writes the selection."""
+    async with admission(request), catalog.AsyncSessionLocal() as session:
+        return await check(session, request, payload)

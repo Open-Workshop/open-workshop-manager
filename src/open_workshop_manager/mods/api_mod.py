@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from opentelemetry import trace
-from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import aliased, joinedload, load_only
 
 from open_workshop_manager import mod_events, reputation, standarts, tools
@@ -20,10 +20,7 @@ from open_workshop_manager.api_helpers import (
 )
 from open_workshop_manager.api_models import (
     GameRead,
-    IntCollectionRead,
     ModCreate,
-    ModDependencyCollectionRead,
-    ModDependencyRead,
     ModDownloadUrlRead,
     ModFeedRead,
     ModListResponse,
@@ -37,6 +34,7 @@ from open_workshop_manager.api_models import (
 from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.games.mod_counts import adjust_game_mod_count
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
+from open_workshop_manager.mods import versions
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
@@ -54,14 +52,12 @@ ModIncludeField = Literal[
     "dates",
     "game",
     "tags",
-    "dependencies",
-    "conflicts",
+    "builds",
     "authors",
     "resources",
 ]
 
 DependencyFilterMode = Literal["any", "required", "optional"]
-ConflictScope = Literal["outgoing", "incoming", "all"]
 
 MOD_BAD_REQUEST_RESPONSE = standarts.response_spec(
     standarts.build_problem(
@@ -119,8 +115,7 @@ MOD_INCLUDE_FIELDS = {
     "dates",
     "game",
     "tags",
-    "dependencies",
-    "conflicts",
+    "builds",
     "authors",
     "resources",
 }
@@ -355,60 +350,124 @@ def _collect_dependency_filter_groups(
     return grouped
 
 
-def _join_dependency_requirement(
-    stmt,
-    *,
-    dependency_ids: set[int],
-    mode: DependencyFilterMode,
-):
-    if not dependency_ids:
-        return stmt
-
-    dependency_conditions = [catalog.mods_dependencies.c.dependence.in_(sorted(dependency_ids))]
-    if mode == "required":
-        dependency_conditions.append(catalog.mods_dependencies.c.optional.is_(False))
-    elif mode == "optional":
-        dependency_conditions.append(catalog.mods_dependencies.c.optional.is_(True))
-
-    mods_with_dependencies = (
-        select(catalog.mods_dependencies.c.mod_id)
-        .where(*dependency_conditions)
-        .group_by(catalog.mods_dependencies.c.mod_id)
-        .having(
-            func.count(func.distinct(catalog.mods_dependencies.c.dependence))
-            == len(dependency_ids)
+def _filter_builds(stmt, independent, included, excluded, conflicts):
+    """Match all filters on one file of the latest release."""
+    files = versions.latest_builds()
+    rule = catalog.BuildRelation
+    target = aliased(catalog.Mod)
+    deps = (
+        select(rule.target_mod_id)
+        .select_from(rule)
+        .join(target, target.id == rule.target_mod_id)
+        .where(
+            rule.build_id == files.c.id,
+            rule.kind != "conflict",
+            target.condition == 0,
+            target.public == 0,
         )
-        .subquery()
+        .correlate(files)
     )
-    return stmt.join(
-        mods_with_dependencies,
-        catalog.Mod.id == mods_with_dependencies.c.mod_id,
-    )
+    matching = select(files.c.mod_id).where(files.c.mod_id == catalog.Mod.id)
+    if independent:
+        matching = matching.where(~deps.exists())
+    for groups, positive in ((included, True), (excluded, False)):
+        for mode, ids in groups.items():
+            if not ids:
+                continue
+            subset = deps.where(rule.target_mod_id.in_(sorted(ids)))
+            if mode != "any":
+                subset = subset.where(rule.kind == mode)
+            if positive:
+                matching = matching.where(
+                    subset.having(
+                        func.count(func.distinct(rule.target_mod_id)) == len(ids)
+                    )
+                    .with_only_columns(func.count())
+                    .exists()
+                )
+            else:
+                matching = matching.where(~subset.exists())
+    if conflicts:
+        other = versions.latest_builds()
+        other_mod = aliased(catalog.Mod)
 
+        def blocks(source, target_file):
+            """Match a directed rule against the other file, including its tags."""
 
-def _exclude_dependency_requirement(
-    stmt,
-    *,
-    dependency_ids: set[int],
-    mode: DependencyFilterMode,
-):
-    if not dependency_ids:
-        return stmt
+            def boundary(key):
+                return (
+                    select(catalog.ModVersion.version_order)
+                    .where(catalog.ModVersion.id == key)
+                    .correlate(rule)
+                    .scalar_subquery()
+                )
 
-    dependency_conditions = [
-        catalog.mods_dependencies.c.mod_id == catalog.Mod.id,
-        catalog.mods_dependencies.c.dependence.in_(sorted(dependency_ids)),
-    ]
-    if mode == "required":
-        dependency_conditions.append(catalog.mods_dependencies.c.optional.is_(False))
-    elif mode == "optional":
-        dependency_conditions.append(catalog.mods_dependencies.c.optional.is_(True))
+            lo = boundary(rule.lower_version_id)
+            hi = boundary(rule.upper_version_id)
+            tags = catalog.relation_tags
+            assigned = catalog.build_tags
+            missing_tag = (
+                select(1)
+                .select_from(tags)
+                .where(
+                    tags.c.relation_id == rule.id,
+                    ~select(1)
+                    .select_from(assigned)
+                    .where(
+                        assigned.c.build_id == target_file.c.id,
+                        assigned.c.tag_id == tags.c.tag_id,
+                    )
+                    .correlate(tags, target_file)
+                    .exists(),
+                )
+                .correlate(rule, target_file)
+                .exists()
+            )
+            order = target_file.c.version_order
+            return (
+                select(1)
+                .select_from(rule)
+                .where(
+                    rule.build_id == source.c.id,
+                    rule.target_mod_id == target_file.c.mod_id,
+                    rule.kind == "conflict",
+                    rule.severity == "blocking",
+                    or_(
+                        rule.target_build_id.is_(None),
+                        rule.target_build_id == target_file.c.id,
+                    ),
+                    or_(
+                        rule.lower_version_id.is_(None),
+                        order > lo,
+                        and_(rule.lower_inclusive, order == lo),
+                    ),
+                    or_(
+                        rule.upper_version_id.is_(None),
+                        order < hi,
+                        and_(rule.upper_inclusive, order == hi),
+                    ),
+                    ~missing_tag,
+                )
+                .correlate(source, target_file)
+                .exists()
+            )
 
-    return stmt.where(
-        ~select(1)
-        .where(*dependency_conditions)
-        .exists()
-    )
+        # Keep a file when each excluded mod has at least one compatible variant.
+        incompatible = (
+            select(1)
+            .select_from(other)
+            .join(other_mod, other_mod.id == other.c.mod_id)
+            .where(
+                other.c.mod_id.in_(conflicts),
+                other_mod.public == 0,
+                other_mod.condition == 0,
+            )
+            .group_by(other.c.mod_id)
+            .having(func.min(or_(blocks(files, other), blocks(other, files))) == 1)
+            .correlate(files)
+        )
+        matching = matching.where(~incompatible.exists())
+    return stmt.where(matching.exists())
 
 
 async def _load_mod_feed_tag_groups(session, game: int) -> list[dict[str, object]]:
@@ -452,7 +511,6 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
             if getattr(row, "size_unpacked", None) is not None
             else None
         ),
-        "file": None,
     }
     if include is None or "short_description" in include:
         payload["short_description"] = getattr(row, "short_description", None)
@@ -465,52 +523,7 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
     return payload
 
 
-def _serialize_dependency_row(row: object) -> dict[str, object]:
-    dependency_id = getattr(row, "dependence", getattr(row, "mod_id", row))
-    optional = bool(getattr(row, "optional", False))
-    return ModDependencyRead(
-        mod_id=int(dependency_id),
-        optional=optional,
-    ).model_dump(mode="json", exclude_none=True)
-
-
-def _serialize_conflict_row(row: object) -> int:
-    conflict_id = getattr(row, "conflict", getattr(row, "mod_id", row))
-    return int(conflict_id)
-
-
-def _build_conflict_ids_stmt(mod_id: int, scope: ConflictScope):
-    if scope == "outgoing":
-        return (
-            select(catalog.mods_conflicts.c.conflict.label("mod_id"))
-            .where(catalog.mods_conflicts.c.mod_id == mod_id)
-            .order_by(catalog.mods_conflicts.c.conflict)
-        )
-    if scope == "incoming":
-        return (
-            select(catalog.mods_conflicts.c.mod_id.label("mod_id"))
-            .where(catalog.mods_conflicts.c.conflict == mod_id)
-            .order_by(catalog.mods_conflicts.c.mod_id)
-        )
-
-    conflict_mod_id = case(
-        (catalog.mods_conflicts.c.mod_id == mod_id, catalog.mods_conflicts.c.conflict),
-        else_=catalog.mods_conflicts.c.mod_id,
-    ).label("mod_id")
-    return (
-        select(conflict_mod_id)
-        .where(
-            or_(
-                catalog.mods_conflicts.c.mod_id == mod_id,
-                catalog.mods_conflicts.c.conflict == mod_id,
-            )
-        )
-        .distinct()
-        .order_by(conflict_mod_id)
-    )
-
-
-async def _load_mod_includes_batch(session, rows, include: set[str], conflicts_scope: ConflictScope):
+async def _load_mod_includes_batch(session, rows, include: set[str], request: Request):
     """Load each requested relation once for the whole page of mods."""
     data = {int(row.id): {} for row in rows}
     ids = list(data)
@@ -540,36 +553,35 @@ async def _load_mod_includes_batch(session, rows, include: set[str], conflicts_s
         for mod_id, tag in results:
             data[int(mod_id)]["tags"].append(tag)
 
-    if "dependencies" in include:
+    if "builds" in include:
+        latest = versions.latest_builds()
+        builds = (
+            await session.execute(
+                select(catalog.ModBuild, catalog.ModVersion.name)
+                .join(latest, latest.c.id == catalog.ModBuild.id)
+                .join(
+                    catalog.ModVersion,
+                    catalog.ModVersion.id == catalog.ModBuild.version_id,
+                )
+                .where(latest.c.mod_id.in_(ids))
+                .order_by(catalog.ModBuild.id.desc())
+            )
+        ).all()
+        file_ids = [b.id for b, _ in builds]
+        rules = await versions.read_rules(session, request, file_ids)
+        table = catalog.build_tags
+        tags = await versions.tags_by(session, table, table.c.build_id, file_ids)
         for mod_id in ids:
-            data[mod_id]["dependencies"] = []
-        results = (await session.execute(
-            select(catalog.mods_dependencies.c.mod_id, catalog.mods_dependencies.c.dependence,
-                   catalog.mods_dependencies.c.optional)
-            .where(catalog.mods_dependencies.c.mod_id.in_(ids))
-            .order_by(catalog.mods_dependencies.c.dependence)
-        )).all()
-        for result in results:
-            data[int(result.mod_id)]["dependencies"].append(result)
-
-    if "conflicts" in include:
-        for mod_id in ids:
-            data[mod_id]["conflicts"] = []
-        left, right = catalog.mods_conflicts.c.mod_id, catalog.mods_conflicts.c.conflict
-        conditions = []
-        if conflicts_scope in ("outgoing", "all"):
-            conditions.append(left.in_(ids))
-        if conflicts_scope in ("incoming", "all"):
-            conditions.append(right.in_(ids))
-        results = (await session.execute(select(left, right).where(or_(*conditions)))).all()
-        for source_id, target_id in results:
-            if conflicts_scope in ("outgoing", "all") and int(source_id) in data:
-                data[int(source_id)]["conflicts"].append(int(target_id))
-            if conflicts_scope in ("incoming", "all") and int(target_id) in data:
-                data[int(target_id)]["conflicts"].append(int(source_id))
-        for mod_id in ids:
-            values = data[mod_id]["conflicts"]
-            data[mod_id]["conflicts"] = sorted(set(values) if conflicts_scope == "all" else values)
+            data[mod_id]["builds"] = []
+        for b, name in builds:
+            data[b.mod_id]["builds"].append(
+                dict(
+                    **versions.build_view(b),
+                    version_name=name,
+                    relations=rules[b.id],
+                    tag_ids=tags[b.id],
+                )
+            )
 
     if "authors" in include:
         for mod_id in ids:
@@ -600,7 +612,6 @@ async def _serialize_mod_with_includes(
     request: Request,
     row: catalog.Mod,
     include: set[str],
-    conflicts_scope: ConflictScope,
     *,
     current_vote: int | None = None,
     votes_count: int = 0,
@@ -657,32 +668,13 @@ async def _serialize_mod_with_includes(
         ).scalars().all()
         payload["tags"] = [serialize_tag(tag).model_dump(mode="json", exclude_none=True) for tag in tags]
 
-    if "dependencies" in include:
-        dependencies = preloaded["dependencies"] if preloaded is not None else (
-            await session.execute(
-                select(
-                    catalog.mods_dependencies.c.dependence,
-                    catalog.mods_dependencies.c.optional,
-                )
-                .where(
-                    catalog.mods_dependencies.c.mod_id == row.id
-                )
-                .order_by(catalog.mods_dependencies.c.dependence)
-            )
-        ).all()
-        payload["dependencies"] = {
-            "count": len(dependencies),
-            "items": [_serialize_dependency_row(dep) for dep in dependencies],
-        }
-
-    if "conflicts" in include:
-        conflicts = preloaded["conflicts"] if preloaded is not None else (
-            await session.execute(_build_conflict_ids_stmt(row.id, conflicts_scope))
-        ).scalars().all()
-        payload["conflicts"] = {
-            "count": len(conflicts),
-            "items": [_serialize_conflict_row(conflict) for conflict in conflicts],
-        }
+    if "builds" in include:
+        if preloaded is None:
+            payload["builds"] = (
+                await _load_mod_includes_batch(session, [row], {"builds"}, request)
+            )[row.id]["builds"]
+        else:
+            payload["builds"] = preloaded["builds"]
 
     if "authors" in include:
         row_results = preloaded["authors"] if preloaded is not None else (
@@ -725,10 +717,6 @@ def _sanitize_filename(name: str, mod_id: int) -> str:
     return safe_name or f"mod_{mod_id}"
 
 
-def _download_url(mod_id: int) -> str:
-    return f"{STORAGE_URL}/download/archive/mods/{mod_id}/main.zip"
-
-
 @router.get(
     "/mods",
     dependencies=[Depends(tag_language)],
@@ -741,10 +729,8 @@ def _download_url(mod_id: int) -> str:
         "be shown in the catalog.\n\n"
         "Use filters for IDs, tags, independent mods, dependency rules, conflict exclusions, source fields, "
         "game, size ranges, and `include` to opt into extra fields such as `description`, `dates`, `game`, "
-        "`tags`, `dependencies`, `conflicts`, `authors`, and `resources`.\n\n"
+        "`tags`, `builds`, `authors`, and `resources`.\n\n"
         "Sorting also supports `rating`, which uses the approval percentage stored in the database.\n\n"
-        "When `include=conflicts` is requested, `scope` controls whether the response includes "
-        "outgoing conflicts, incoming conflicts, or both directions merged together.\n\n"
         "Dependency filters accept bare mod IDs as `any`, or explicit rules such as "
         "`123:required`, `123:optional`, and `123:any` so each mod can be configured independently."
     ),
@@ -811,14 +797,6 @@ async def list_mods(
     size_unpacked_min: int | None = Query(default=None, ge=0, description="Minimum unpacked size in bytes."),
     size_unpacked_max: int | None = Query(default=None, ge=0, description="Maximum unpacked size in bytes."),
     name: str | None = Query(default=None, max_length=LIMITS.mod.name_max, description="Case-insensitive substring filter for the mod name."),
-    conflicts_scope: ConflictScope = Query(
-        default="all",
-        alias="scope",
-        description=(
-            "Controls which conflict directions are returned when `include=conflicts` is used: "
-            "outgoing, incoming, or the merged union of both."
-        ),
-    ),
     include: list[ModIncludeField] = Query(
         default_factory=list,
         description="Additional fields to include in each mod object.",
@@ -853,15 +831,15 @@ async def list_mods(
     show_not_public = bool(show_not_public and author_id is not None)
 
     dependent_mod = aliased(catalog.Mod)
+    latest = versions.latest_builds()
+    rule = catalog.BuildRelation
     dependents_count_stmt = (
-        select(func.count(func.distinct(catalog.mods_dependencies.c.mod_id)))
-        .select_from(
-            catalog.mods_dependencies.join(
-                dependent_mod, dependent_mod.id == catalog.mods_dependencies.c.mod_id
-            )
-        )
+        select(func.count(func.distinct(rule.mod_id)))
+        .join(latest, latest.c.id == rule.build_id)
+        .join(dependent_mod, dependent_mod.id == rule.mod_id)
         .where(
-            catalog.mods_dependencies.c.dependence == catalog.Mod.id,
+            rule.target_mod_id == catalog.Mod.id,
+            rule.kind != "conflict",
             dependent_mod.condition == 0,
             dependent_mod.public == 0,
         )
@@ -922,52 +900,17 @@ async def list_mods(
                 )
                 .exists()
             )
-        if independent:
-            stmt = stmt.where(
-                ~select(1)
-                .where(catalog.mods_dependencies.c.mod_id == catalog.Mod.id)
-                .exists()
-            )
-
-        dependency_groups = _collect_dependency_filter_groups(
-            request,
-            field="dependencies",
-            values=dependencies,
-        )
-        for mode, dependency_ids in dependency_groups.items():
-            stmt = _join_dependency_requirement(
+        if independent or dependencies or excluded_dependencies or excluded_conflicts:
+            stmt = _filter_builds(
                 stmt,
-                dependency_ids=dependency_ids,
-                mode=mode,
-            )
-
-        excluded_dependency_groups = _collect_dependency_filter_groups(
-            request,
-            field="excluded_dependencies",
-            values=excluded_dependencies,
-        )
-        for mode, dependency_ids in excluded_dependency_groups.items():
-            stmt = _exclude_dependency_requirement(
-                stmt,
-                dependency_ids=dependency_ids,
-                mode=mode,
-            )
-        if excluded_conflicts:
-            stmt = stmt.where(
-                ~select(1)
-                .where(
-                    or_(
-                        and_(
-                            catalog.mods_conflicts.c.mod_id == catalog.Mod.id,
-                            catalog.mods_conflicts.c.conflict.in_(excluded_conflicts),
-                        ),
-                        and_(
-                            catalog.mods_conflicts.c.conflict == catalog.Mod.id,
-                            catalog.mods_conflicts.c.mod_id.in_(excluded_conflicts),
-                        ),
-                    )
-                )
-                .exists()
+                independent,
+                _collect_dependency_filter_groups(
+                    request, field="dependencies", values=dependencies
+                ),
+                _collect_dependency_filter_groups(
+                    request, field="excluded_dependencies", values=excluded_dependencies
+                ),
+                excluded_conflicts,
             )
         if show_not_public:
             candidate_ids = [
@@ -1062,7 +1005,11 @@ async def list_mods(
         rows = (await session.execute(list_stmt)).scalars().all()
         mod_ids = [int(row.id) for row in rows]
         vote_counts = await _load_mod_vote_counts(mod_ids)
-        preloaded = await _load_mod_includes_batch(session, rows, include_set, conflicts_scope) if include_set else {}
+        preloaded = (
+            await _load_mod_includes_batch(session, rows, include_set, request)
+            if include_set
+            else {}
+        )
 
         items: list[dict[str, object]] = []
         for row in rows:
@@ -1075,7 +1022,6 @@ async def list_mods(
                             request,
                             row,
                             include_set,
-                            conflicts_scope,
                             votes_count=row_vote_count,
                             preloaded=preloaded[int(row.id)],
                         )
@@ -1222,9 +1168,7 @@ async def get_mod_feed(
     description=(
         "Returns a mod by ID.\n\n"
         "Use `include` to opt into extra fields such as `description`, `dates`, "
-        "`game`, `tags`, `dependencies`, `conflicts`, `authors`, and `resources`.\n\n"
-        "When `include=conflicts` is used, `scope` controls whether the response includes "
-        "outgoing conflicts, incoming conflicts, or both directions merged together."
+        "`game`, `tags`, `builds`, `authors`, and `resources`.\n\n"
     ),
     status_code=200,
     response_model=ModRead,
@@ -1235,14 +1179,6 @@ async def get_mod_feed(
 async def get_mod(
     request: Request,
     mod_id: int,
-    conflicts_scope: ConflictScope = Query(
-        default="all",
-        alias="scope",
-        description=(
-            "Controls which conflict directions are returned when `include=conflicts` is used: "
-            "outgoing, incoming, or the merged union of both."
-        ),
-    ),
     include: list[ModIncludeField] = Query(
         default_factory=list,
         description="Additional fields to include in the mod object.",
@@ -1266,7 +1202,6 @@ async def get_mod(
                 request,
                 row,
                 include_set,
-                conflicts_scope,
                 current_vote=current_vote,
                 votes_count=votes_count,
             )
@@ -1548,6 +1483,12 @@ async def patch_mod(
                     code="MOD_GAME_HAS_MODPACKS",
                     instance=str(request.url),
                 )
+            if await session.scalar(
+                select(catalog.ModVersion.id)
+                .where(catalog.ModVersion.mod_id == mod_id)
+                .limit(1)
+            ):
+                await versions.check_game_change(session, mod_id, target_game_id)
         row_condition = int(getattr(row, "condition", 0) or 0)
 
         if target_game_id is not None and ("game_id" in data or changing_source):
@@ -1655,9 +1596,50 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
         )
 
     async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
+        mod = await session.get(catalog.Mod, mod_id, with_for_update=True)
         if mod is None:
             _raise_mod_not_found(request)
+
+        # Refuse removal before touching storage if other mods or packs pin this mod.
+        if await session.scalar(
+            select(catalog.BuildRelation.id)
+            .where(catalog.BuildRelation.target_mod_id == mod_id)
+            .limit(1)
+        ) or await session.scalar(
+            select(catalog.modpacks_and_mods.c.modpack_id)
+            .where(catalog.modpacks_and_mods.c.mod_id == mod_id)
+            .limit(1)
+        ):
+            versions.invalid(
+                "This mod is referenced by a build or modpack.", "MOD_REFERENCED"
+            )
+        if await session.scalar(
+            select(catalog.UploadJob.id)
+            .where(
+                catalog.UploadJob.kind == "mod_archive",
+                catalog.UploadJob.owner_id == mod_id,
+                catalog.UploadJob.status == "created",
+            )
+            .limit(1)
+        ):
+            versions.invalid("Wait for pending uploads.", "UPLOAD_PENDING")
+        paths = (
+            (
+                await session.execute(
+                    select(catalog.ModBuild.file_ref).where(
+                        catalog.ModBuild.mod_id == mod_id,
+                        catalog.ModBuild.status != "staging",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for path in paths:
+            if not await tools.storage_file_delete(type="archive", path=path):
+                raise standarts.InternalServerError(
+                    detail="Failed to delete build.", code="STORAGE_DELETE_FAILED"
+                )
 
         if not await tools.delete_resources(owner_type="mods", owner_id=mod_id):
             raise standarts.InternalServerError(
@@ -1665,34 +1647,6 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
                 instance=str(request.url),
                 code="STORAGE_DELETE_FAILED",
             )
-
-        if not await tools.storage_file_delete(type="archive", path=f"mods/{mod_id}/main.zip"):
-            raise standarts.InternalServerError(
-                detail="Failed to delete mod archive.",
-                instance=str(request.url),
-                code="STORAGE_DELETE_FAILED",
-            )
-
-        # Storage operations may take time; read the current row under the
-        # write lock before deleting it and recording its final event.
-        mod = await session.get(
-            catalog.Mod, mod_id, with_for_update=True, populate_existing=True
-        )
-        if mod is None:
-            _raise_mod_not_found(request)
-
-        await session.execute(
-            delete(catalog.mods_dependencies).where(
-                (catalog.mods_dependencies.c.mod_id == mod_id)
-                | (catalog.mods_dependencies.c.dependence == mod_id)
-            )
-        )
-        await session.execute(
-            delete(catalog.mods_conflicts).where(
-                (catalog.mods_conflicts.c.mod_id == mod_id)
-                | (catalog.mods_conflicts.c.conflict == mod_id)
-            )
-        )
         await session.execute(delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == mod_id))
         if is_listed(mod.condition, mod.public):
             await adjust_author_counts(session, mod_id, -1)
@@ -1715,7 +1669,9 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
     return Response(status_code=204)
 
 
-async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
+async def _register_download(
+    request: Request, mod_id: int, build_id: int
+) -> dict[str, str]:
     await tools.access_mods(request=request, mods_ids=[mod_id])
 
     async with catalog.AsyncSessionLocal() as session:
@@ -1723,6 +1679,19 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
         if mod is None:
             _raise_mod_not_found(request)
 
+        build = await session.scalar(
+            select(catalog.ModBuild)
+            .join(
+                catalog.ModVersion, catalog.ModBuild.version_id == catalog.ModVersion.id
+            )
+            .where(
+                catalog.ModBuild.id == build_id,
+                catalog.ModBuild.mod_id == mod_id,
+                *versions.active(),
+            )
+        )
+        if build is None or mod.condition != 0:
+            versions.missing()
         await session.execute(
             update(catalog.Mod)
             .where(catalog.Mod.id == mod_id)
@@ -1746,9 +1715,13 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
         )
         await session.commit()
 
-    filename = _sanitize_filename(getattr(mod, "name", "") or "", mod_id)
+    filename = (
+        build.filename
+        if build.pack_format == "jar"
+        else _sanitize_filename(getattr(mod, "name", "") or "", mod_id)
+    )
     return {
-        "download_url": f"{_download_url(mod_id)}?filename={quote(filename)}",
+        "download_url": f"{STORAGE_URL}/download/archive/{build.file_ref}?filename={quote(filename, safe='')}",
         "filename": filename,
     }
 
@@ -1757,7 +1730,7 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
     "/mods/{mod_id}/download-url",
     tags=["Mod"],
     summary="Get mod download URL",
-    description="Registers a download event and returns a one-shot storage download URL for the mod archive.",
+    description="Registers a download event and returns a storage download URL for the specified published build.",
     status_code=201,
     response_model=ModDownloadUrlRead,
     response_model_exclude_none=True,
@@ -1768,10 +1741,13 @@ async def _register_download(request: Request, mod_id: int) -> dict[str, str]:
         404: MOD_NOT_FOUND_RESPONSE,
     },
 )
-async def download_url(request: Request, mod_id: int) -> ModDownloadUrlRead:
-    download = await _register_download(request, mod_id)
+async def download_url(
+    request: Request, mod_id: int, build_id: int
+) -> ModDownloadUrlRead:
+    download = await _register_download(request, mod_id, build_id)
     return ModDownloadUrlRead(
         mod_id=mod_id,
+        build_id=build_id,
         download_url=download["download_url"],
         filename=download["filename"],
         expires_at=None,
@@ -1813,87 +1789,3 @@ async def get_mod_tags(request: Request, mod_id: int) -> dict[str, object]:
 
     items = [serialize_tag(tag).model_dump(mode="json", exclude_none=True) for tag in rows]
     return make_list_response(items, page=0, page_size=max(len(items), 1), total=len(items))
-
-
-@router.get(
-    "/mods/{mod_id}/dependencies",
-    tags=["Mod"],
-    summary="List mod dependencies",
-    description="Returns all dependency relations attached to a mod, including optional ones.",
-    status_code=200,
-    response_model=ModDependencyCollectionRead,
-    response_model_exclude_none=True,
-    response_description="Dependency collection with optional flags.",
-    responses={
-        401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
-        403: standarts.FORBIDDEN_RESPONSE_SPEC,
-        404: MOD_NOT_FOUND_RESPONSE,
-    },
-)
-async def get_mod_dependencies(request: Request, mod_id: int) -> dict[str, object]:
-    await tools.access_mods(request=request, mods_ids=[mod_id])
-
-    async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
-        if mod is None:
-            _raise_mod_not_found(request)
-        dependencies = (
-            await session.execute(
-                select(
-                    catalog.mods_dependencies.c.dependence,
-                    catalog.mods_dependencies.c.optional,
-                )
-                .where(
-                    catalog.mods_dependencies.c.mod_id == mod_id
-                )
-                .order_by(catalog.mods_dependencies.c.dependence)
-            )
-        ).all()
-
-    items = [_serialize_dependency_row(dep) for dep in dependencies]
-    return {"count": len(items), "items": items}
-
-
-@router.get(
-    "/mods/{mod_id}/conflicts",
-    tags=["Mod"],
-    summary="List mod conflicts",
-    description=(
-        "Returns conflicting mod IDs attached to a mod.\n\n"
-        "Use `scope` to choose outgoing conflicts, incoming conflicts, or both directions merged together."
-    ),
-    status_code=200,
-    response_model=IntCollectionRead,
-    response_model_exclude_none=True,
-    response_description="Conflict collection.",
-    responses={
-        401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
-        403: standarts.FORBIDDEN_RESPONSE_SPEC,
-        404: MOD_NOT_FOUND_RESPONSE,
-    },
-)
-async def get_mod_conflicts(
-    request: Request,
-    mod_id: int,
-    conflicts_scope: ConflictScope = Query(
-        default="all",
-        alias="scope",
-        description=(
-            "Controls which conflict directions are returned: outgoing, incoming, or the merged union of both."
-        ),
-    ),
-) -> dict[str, object]:
-    await tools.access_mods(request=request, mods_ids=[mod_id])
-
-    async with catalog.AsyncSessionLocal() as session:
-        mod = await session.get(catalog.Mod, mod_id)
-        if mod is None:
-            _raise_mod_not_found(request)
-        conflicts = (
-            await session.execute(
-                _build_conflict_ids_stmt(mod_id, conflicts_scope)
-            )
-        ).scalars().all()
-
-    items = [_serialize_conflict_row(conflict) for conflict in conflicts]
-    return {"count": len(items), "items": items}

@@ -122,6 +122,8 @@ def _tag_is_unused_condition():
         .select_from(catalog.modpacks_tags)
         .where(catalog.modpacks_tags.c.tag_id == catalog.Tag.id)
         .exists(),
+        ~select(1).where(catalog.build_tags.c.tag_id == catalog.Tag.id).exists(),
+        ~select(1).where(catalog.relation_tags.c.tag_id == catalog.Tag.id).exists(),
     )
 
 
@@ -388,6 +390,7 @@ async def merge_tags(
         source_tags = [tags_by_id[tag_id] for tag_id in source_tag_ids]
         if any(source.game_id != game_id for source in source_tags) or (group and group.game_id != game_id):
             raise standarts.ConflictError(detail="Tags and their group must belong to the same game.", code="TAG_GAME_MISMATCH", instance=str(request.url))
+        await _check_build_tags(session, source_tag_ids)
         tag = catalog.Tag(
             name=payload.title or str(source_tags[0].name),
             language=payload.language,
@@ -566,6 +569,17 @@ async def patch_tag(
         return _serialize_tag(tag)
 
 
+async def _check_build_tags(session, ids):
+    for table in (catalog.relation_tags, catalog.build_tags):
+        if await session.scalar(
+            select(table.c.tag_id).where(table.c.tag_id.in_(ids)).limit(1)
+        ):
+            raise standarts.ConflictError(
+                code="BUILD_TAG_IN_USE",
+                detail="Remove the tag from build rules and files first.",
+            )
+
+
 @router.delete(
     "/tags/{tag_id}",
     tags=["Tag"],
@@ -588,6 +602,7 @@ async def delete_tag(request: Request, tag_id: int) -> Response:
         if tag is None:
             _raise_tag_not_found(request)
 
+        await _check_build_tags(session, [tag_id])
         await session.execute(
             catalog.mods_tags.delete().where(catalog.mods_tags.c.tag_id == tag_id)
         )
