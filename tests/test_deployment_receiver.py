@@ -20,6 +20,16 @@ receiver = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(receiver)
 
 
+def test_python_release_uses_same_runtime_as_receiver():
+    root = Path(__file__).parents[1]
+    workflow = (root / '.github/workflows/manual-deploy.yml').read_text(encoding='utf-8')
+    version = receiver.PYTHON_VERSION
+    assert f"python-version: '{version}'" in workflow
+    assert f"cpython-{version}-" in receiver.PYTHON
+    assert receiver.PYTHON.endswith('/python' + version.rsplit('.', 1)[0])
+    assert f'--python-version {version} ' in (root / 'requirements.lock').read_text(encoding='utf-8')
+
+
 def test_only_known_components_and_immutable_identifiers_are_accepted(monkeypatch):
     monkeypatch.setattr(receiver.sys, 'argv', ['receive.py', 'base', 'manager'])
     monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'stage manager 123-1 ' + 'a' * 40)

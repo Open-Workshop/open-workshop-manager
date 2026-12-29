@@ -17,6 +17,8 @@ import tempfile
 import time
 import urllib.request
 
+PYTHON_VERSION = '3.15.3'
+PYTHON = f'/opt/ow-python/cpython-{PYTHON_VERSION}-linux-x86_64-gnu/bin/python3.15'
 ROOT = pathlib.Path('/opt/ow-ci')
 STATE = pathlib.Path('/var/lib/ow-ci')
 RETENTION_FILE = pathlib.Path('/etc/ow-ci/retention-hours')
@@ -295,17 +297,16 @@ def stage(role, service, runid, commit, expected_digest):
         else:
             import pwd
 
+            interpreter = PYTHON
+            installer = '/opt/ow-ci/bootstrap/bin/python'
             if role == 'base':
-                interpreter = '/opt/ow-python/cpython-3.12.13-linux-x86_64-gnu/bin/python3.12'
-                installer = '/opt/ow-ci/bootstrap/bin/python'
                 repo = SERVICES[service][1]
                 git(repo, 'bundle', 'verify', str(directory / 'source.bundle'))
-            else:
-                interpreter = '/usr/bin/python3.14'
-                installer = '/opt/ow-ci/bootstrap/bin/python'
             venv = directory / 'venv'
             stage_user = pwd.getpwnam('nobody')
             os.chown(directory, stage_user.pw_uid, stage_user.pw_gid)
+            run('/usr/sbin/runuser', '-u', 'nobody', '--', interpreter, '-c',
+                'import platform, sys; sys.exit(platform.python_version() != sys.argv[1])', PYTHON_VERSION)
             run('/usr/sbin/runuser', '-u', 'nobody', '--', interpreter, '-m', 'venv', '--without-pip', str(venv))
             run('/usr/sbin/runuser', '-u', 'nobody', '--', installer, '-m', 'pip', '--python', str(venv), 'install',
                 '--no-index', '--no-cache-dir', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),

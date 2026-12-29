@@ -21,6 +21,13 @@ that service's signing key and no SSH credentials. Servers verify the signature,
 service, host, operation, run, revision, expiry and artifact hash before doing
 anything. A staging-only run never receives an activation authorization.
 
+Manager, Website and Access require Python 3.13 or newer. Production uses
+CPython 3.15.3 on both Base and Storage. Before staging the first release,
+install the interpreter at `/opt/ow-python/cpython-3.15.3-linux-x86_64-gnu/bin/python3.15`
+on both hosts, update the bootstrap environment and install the matching
+receiver. Retain the previous interpreters while rollback is possible.
+Access uses the same tested wheels for both Linux x86-64 hosts.
+
 Python wheels and Rust binaries are built by GitHub. On a server, an
 unprivileged account installs only the supplied wheels offline and checks their
 imports; no source compilation occurs. The Manager,
