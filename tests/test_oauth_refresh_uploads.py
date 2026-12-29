@@ -1381,8 +1381,15 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     self.assertEqual(row.status, "completed")
 
     def test_archive_move_with_invalid_sizes_is_retried_without_publishing(self) -> None:
-        for result in ({}, {"direct_bytes": 0, "torrent_bytes": 0, "unpacked_bytes": 7},
-                       {"direct_bytes": 321}, {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": -1}):
+        for result in (
+            {},
+            {"direct_bytes": True, "torrent_bytes": 0, "unpacked_bytes": 7},
+            {"direct_bytes": 123.9, "torrent_bytes": 0, "unpacked_bytes": 7},
+            {"direct_bytes": 321, "torrent_bytes": 0, "unpacked_bytes": 2**63},
+            {"direct_bytes": 0, "torrent_bytes": 0, "unpacked_bytes": 7},
+            {"direct_bytes": 321},
+            {"direct_bytes": 321, "torrent_bytes": 250, "unpacked_bytes": -1},
+        ):
             with self.subTest(result=result):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,

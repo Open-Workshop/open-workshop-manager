@@ -5,16 +5,19 @@ from __future__ import annotations
 import datetime
 import logging
 import uuid
+from typing import NoReturn
 from urllib.parse import parse_qs, quote, urlsplit
 
 import jwt
-from opentelemetry import trace
 from fastapi import APIRouter, Header, Request, Response
+from opentelemetry import trace
 from sqlalchemy import select
 
-from open_workshop_manager import settings as config, standarts, tools
+from open_workshop_manager import settings as config
+from open_workshop_manager import standarts, tools
 from open_workshop_manager.api_models import UploadCreate, UploadRead, UploadStatusRead
 from open_workshop_manager.mods import versions
+from open_workshop_manager.mods.file_deletion import lock_resource_owner
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 def _retry_callback() -> Response:
     return Response(status_code=503, headers={"Retry-After": str(config.storage_callback_retry_seconds())})
+
 
 UPLOAD_JOBS: dict[str, UploadRead] = {}
 
@@ -76,7 +80,7 @@ def _trace_upload(job_id: str) -> None:
     trace.get_current_span().set_attribute("ow.storage.job.id", canonical_id)
 
 
-def _raise_not_found(request: Request, code: str, detail: str) -> None:
+def _raise_not_found(request: Request, code: str, detail: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -86,7 +90,9 @@ def _raise_not_found(request: Request, code: str, detail: str) -> None:
     )
 
 
-def _raise_bad_request(request: Request, detail: str, code: str = "BAD_REQUEST") -> None:
+def _raise_bad_request(
+    request: Request, detail: str, code: str = "BAD_REQUEST"
+) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -165,23 +171,21 @@ def _cache_committed_job_status(job_id: str, status: str) -> None:
 
 
 def _coerce_int(value: object | None, default: int = 0) -> int:
-    try:
-        if value is None:
-            return default
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed
+    parsed = _coerce_optional_int(value)
+    return default if parsed is None else parsed
 
 
 def _coerce_optional_int(value: object | None) -> int | None:
-    try:
-        if value is None:
-            return None
-        parsed = int(value)
-    except (TypeError, ValueError):
+    if (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdecimal()
+        and len(value) <= 19
+    ):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
         return None
-    return parsed if parsed >= 0 else None
+    return value
 
 
 async def _require_mod_access(request: Request, mod_id: int) -> None:
@@ -251,11 +255,11 @@ async def _require_resource_owner_access(
     raise standarts.UnsupportedOwnerTypeError(instance=str(request.url))
 
 
-def _invalid_upload_payload(request: Request) -> None:
+def _invalid_upload_payload(request: Request) -> NoReturn:
     _raise_bad_request(request, "Invalid upload payload.", code="INVALID_UPLOAD_PAYLOAD")
 
 
-def _unsupported_upload_kind(request: Request) -> None:
+def _unsupported_upload_kind(request: Request) -> NoReturn:
     _raise_bad_request(request, "Unsupported upload kind.", code="UNSUPPORTED_UPLOAD_KIND")
 
 
@@ -288,7 +292,11 @@ async def _handle_archive_completion(
     status = str(payload.get("status") or "").strip().lower()
     pack_format = str(payload.get("pack_format") or "").strip()
     mode = str(payload.get("mode") or "").strip().lower()
-    if mode != "create" or pack_format not in ARCHIVE_FORMATS:
+    if (
+        status not in {"success", "failed"}
+        or mode != "create"
+        or pack_format not in ARCHIVE_FORMATS
+    ):
         _invalid_upload_payload(request)
     async with catalog.AsyncSessionLocal() as session:
         # Keep the job stable through the corresponding mod check. A
@@ -311,7 +319,7 @@ async def _handle_archive_completion(
             or build.mod_id != mod_id
             or build.pack_format != pack_format
             or build.status != "staging"
-            or payload.get("build_id") != build.id
+            or _coerce_optional_int(payload.get("build_id")) != build.id
         ):
             return Response(status_code=409)
         if status != "success":
@@ -352,15 +360,11 @@ async def _handle_archive_completion(
         # queued move failed. Retry with the same stable request ID.
         return _retry_callback()
 
-    direct_size = _coerce_optional_int(
-        move_payload.get("direct_bytes") if isinstance(move_payload, dict) else None
-    )
-    torrent_size = _coerce_optional_int(
-        move_payload.get("torrent_bytes") if isinstance(move_payload, dict) else None
-    )
-    unpacked_size_value = _coerce_optional_int(
-        move_payload.get("unpacked_bytes") if isinstance(move_payload, dict) else None
-    )
+    if not isinstance(move_payload, dict):
+        return _retry_callback()
+    direct_size = _coerce_optional_int(move_payload.get("direct_bytes"))
+    torrent_size = _coerce_optional_int(move_payload.get("torrent_bytes"))
+    unpacked_size_value = _coerce_optional_int(move_payload.get("unpacked_bytes"))
     if (direct_size is None or direct_size == 0 or torrent_size is None
             or torrent_size > direct_size or unpacked_size_value is None):
         logger.warning("archive move returned invalid sizes job_id=%s", job_id)
@@ -468,7 +472,7 @@ async def _handle_dedup_image_completion(
             ):
                 return Response(status_code=409)
         if str(payload.get("status") or "").lower() != "success":
-            if action == "resource_add" and not resource.url:
+            if action == "resource_add" and resource is not None and not resource.url:
                 await session.delete(resource)
             row.status = "failed"
             await session.commit()
@@ -574,8 +578,8 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
             code="STORAGE_UNAVAILABLE",
         )
 
-    kind = (payload.kind or "").strip().lower()
-    mode = (payload.mode or "").strip().lower()
+    kind = payload.kind
+    mode = payload.mode
     if kind not in VALID_UPLOAD_KINDS:
         _unsupported_upload_kind(request)
     if mode not in VALID_UPLOAD_MODES:
@@ -711,6 +715,7 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
         return _store_job(job)
 
     if kind == "resource_image":
+        resource: catalog.Resource | None
         if payload.owner_type != "resource":
             _invalid_upload_payload(request)
 
@@ -728,6 +733,8 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
             )
 
             async with catalog.AsyncSessionLocal() as session:
+                if payload.resource_owner_type == "mods":
+                    await lock_resource_owner(session, payload.resource_owner_id)
                 if payload.resource_owner_type == "games":
                     from open_workshop_manager.games.deletion import require_active_game
                     await require_active_game(session, payload.resource_owner_id, request)
@@ -804,6 +811,17 @@ async def create_upload(response: Response, request: Request, payload: UploadCre
                 str(resource.owner_type),
                 int(resource.owner_id),
             )
+            if resource.owner_type == "mods":
+                await lock_resource_owner(session, resource.owner_id)
+                if (
+                    await session.get(
+                        catalog.Resource, payload.owner_id, with_for_update=True
+                    )
+                    is None
+                ):
+                    _raise_not_found(
+                        request, "RESOURCE_NOT_FOUND", "Resource not found."
+                    )
             if resource.owner_type == "games":
                 from open_workshop_manager.games.deletion import require_active_game
                 await require_active_game(session, resource.owner_id, request)

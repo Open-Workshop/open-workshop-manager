@@ -31,12 +31,13 @@ from open_workshop_manager.games.api_game import router as game_router
 from open_workshop_manager.games.api_genre import router as genre_router
 from open_workshop_manager.logging_setup import setup_logging
 from open_workshop_manager.modpacks.api_modpack import router as modpack_router
+from open_workshop_manager.mods import file_deletion
 from open_workshop_manager.mods.api_mod import router as mod_router
-from open_workshop_manager.mods.versions import router as version_router
 from open_workshop_manager.mods.api_mod_build import router as mod_build_router
 from open_workshop_manager.mods.api_resource import router as resource_router
 from open_workshop_manager.mods.api_tag import router as tag_router
 from open_workshop_manager.mods.api_tag_group import router as tag_group_router
+from open_workshop_manager.mods.versions import router as version_router
 from open_workshop_manager.social import profile_deletion
 from open_workshop_manager.social.api_profile import router as profile_router
 from open_workshop_manager.social.api_session import router as session_router
@@ -59,6 +60,7 @@ UPLOAD_JOB_CLEANUP_STATUSES = {"failed", "completed"}
 _cleanup_task: asyncio.Task | None = None
 _provider_avatar_task: asyncio.Task | None = None
 _game_deletion_task: asyncio.Task | None = None
+_file_deletion_task: asyncio.Task | None = None
 _profile_deletion_task: asyncio.Task | None = None
 
 
@@ -127,7 +129,7 @@ async def _cleanup_expired_upload_jobs_once() -> None:
             if str(getattr(job, "kind", "") or "") == "resource_image"
             and str(getattr(job, "mode", "") or "") == "create"
             and str(getattr(job, "status", "") or "") in {"created", "failed"}
-            and getattr(job, "resource_id", None) is not None
+            and job.resource_id is not None
         }
         if resource_ids:
             # Check the URL in the DELETE itself so a completed upload is never
@@ -178,15 +180,21 @@ async def _retire_abandoned_upload_jobs_once() -> None:
     for job_id in candidates:
         try:
             async with catalog.AsyncSessionLocal() as session:
-                result = await session.execute(
+                locked_result = await session.execute(
                     select(catalog.UploadJob)
                     .where(catalog.UploadJob.id == job_id)
                     .where(catalog.UploadJob.status == "created")
                     .where(catalog.UploadJob.expires_at < cutoff)
-                    .where(~select(catalog.ProviderAvatarImport.id).where(catalog.ProviderAvatarImport.job_id == catalog.UploadJob.id).exists())
+                    .where(
+                        ~select(catalog.ProviderAvatarImport.id)
+                        .where(
+                            catalog.ProviderAvatarImport.job_id == catalog.UploadJob.id
+                        )
+                        .exists()
+                    )
                     .with_for_update()
                 )
-                job = result.scalar_one_or_none()
+                job = locked_result.scalar_one_or_none()
                 if job is None:
                     continue
                 if not await tools.storage_retire_abandoned_job(str(job_id)):
@@ -373,7 +381,7 @@ app.add_middleware(CookieDefaultsMiddleware)
 
 @app.on_event("startup")
 async def _start_cleanup_task() -> None:
-    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task
+    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task, _file_deletion_task
     config.provider_avatar_max_bytes()
     config.provider_avatar_retry_seconds()
     config.provider_avatar_timeout_seconds()
@@ -398,12 +406,20 @@ async def _start_cleanup_task() -> None:
         _cleanup_task = asyncio.create_task(_cleanup_stale_mods_loop())
         _provider_avatar_task = asyncio.create_task(provider_avatar.run())
         _game_deletion_task = asyncio.create_task(game_deletion.run())
+        _file_deletion_task = asyncio.create_task(file_deletion.run())
         _profile_deletion_task = asyncio.create_task(profile_deletion.run())
 
 
 @app.on_event("shutdown")
 async def _stop_cleanup_task() -> None:
-    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task
+    global _cleanup_task, _provider_avatar_task, _game_deletion_task, _profile_deletion_task, _file_deletion_task
+    if _file_deletion_task:
+        _file_deletion_task.cancel()
+        try:
+            await _file_deletion_task
+        except asyncio.CancelledError:
+            pass
+        _file_deletion_task = None
     if _profile_deletion_task:
         _profile_deletion_task.cancel()
         try:

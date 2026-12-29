@@ -2076,6 +2076,52 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(session.commit_count, 0)
         self.assertEqual(session.flush_count, 0)
 
+    def test_invalid_build_inputs_return_problem_details_without_payload(self):
+        for method, url, data in (
+            ("POST", "/mods/build/check", {"game_id": 1, "build_ids": [5, 5]}),
+            ("PATCH", "/mods/1/builds/1", {}),
+            ("PUT", "/modpacks/1/mods", {}),
+            ("PUT", "/modpacks/0/mods", {"items": []}),
+            (
+                "PATCH",
+                "/mods/1/builds/1",
+                {
+                    "relations": [
+                        {
+                            "target_mod_id": 2,
+                            "kind": "required",
+                            "target_load_order": "before",
+                        }
+                    ]
+                },
+            ),
+            ("POST", "/mods/1/versions", {"name": " ", "request_id": "private_input"}),
+        ):
+            with self.subTest(path=url, method=method):
+                response = self.client.request(method, self.main_url + url, json=data)
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(
+                    response.headers["content-type"], "application/problem+json"
+                )
+                body = response.json()
+                self.assertTrue(body["instance"].endswith(url))
+                for issue in body["context"]["issues"]:
+                    self.assertNotIn("input", issue)
+                self.assertNotIn("private_input", response.text)
+
+    def test_build_operation_errors_are_documented(self) -> None:
+        paths = self.client.app.openapi()["paths"]
+        for path, method, codes in [
+            ("/modpacks/{modpack_id}/mods", "get", (401, 403, 404, 422)),
+            ("/modpacks/{modpack_id}/mods", "put", (409, 422, 429)),
+            ("/mods/build/check", "post", (404, 409, 422, 429)),
+            ("/mods/{mod_id}/builds/{build_id}", "patch", (401, 403, 404, 409, 422)),
+        ]:
+            for code in codes:
+                with self.subTest(path=path, method=method, status=code):
+                    response = paths[path][method]["responses"][str(code)]
+                    self.assertIn("application/problem+json", response["content"])
+
     def test_openapi_documents_public_operations(self) -> None:
         schema = self.client.app.openapi()
         missing: list[str] = []

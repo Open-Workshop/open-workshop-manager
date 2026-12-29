@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import NoReturn
+
 from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -158,7 +160,7 @@ async def delete_game_author(request: Request, game_id: int, author_id: int):
     return Response(status_code=204)
 
 
-def _raise_not_found(request: Request, code: str, detail: str) -> None:
+def _raise_not_found(request: Request, code: str, detail: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -168,7 +170,7 @@ def _raise_not_found(request: Request, code: str, detail: str) -> None:
     )
 
 
-def _raise_conflict(request: Request, code: str, detail: str) -> None:
+def _raise_conflict(request: Request, code: str, detail: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=409,
         title="Conflict",

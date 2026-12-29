@@ -140,7 +140,7 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
     async def drop(self):
         async with self.engine.connect() as conn:
             names = await conn.run_sync(lambda c: inspect(c).get_table_names())
-            if migration.OLD + "_backup" in names:
+            if migration.MARKER in names:
                 await conn.run_sync(migration.rollback)
             for table in migration.SOURCE:
                 await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table}")
@@ -151,7 +151,9 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, status, response.text)
         return response.json()
 
-    async def file(self, mid, name, *, before=None, version=None, supersedes=None):
+    async def file(
+        self, mid, name, *, before=None, version=None, supersedes=None, publish=True
+    ):
         path = f"/mods/{mid}"
         if version is None:
 
@@ -219,10 +221,83 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             any(f["id"] == bid for v in public["items"] for f in v["builds"])
         )
+        if not publish:
+            return version, bid
         await self.call(
             "POST", path + f"/builds/{bid}/publish", {"before_version_id": before}
         )
         return version, bid
+
+    async def test_edit_hidden_composition_never_silently_removes_members(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        _, original = await self.file(1, "original")
+        _, extra = await self.file(2, "extra")
+        url = "/modpacks/1/mods"
+        first = {"mod_id": 1, "build_id": original}
+        second = {"mod_id": 2, "build_id": extra}
+        public = await self.call("PUT", url, {"items": [first]})
+        draft = await self.call("PUT", url + "?draft=true", {"items": [second]})
+        await self.call("PUT", url, {}, status=422)
+        self.hidden = {2}
+        for path in (url, url + "?draft=true"):
+            error = await self.call("PUT", path, {"items": [first]}, status=409)
+            self.assertEqual(error["code"], "INACCESSIBLE_MEMBER")
+            self.assertNotIn("context", error)
+        self.hidden = {1}
+        await self.call("PUT", url, {"items": [second]}, status=409)
+        self.hidden.clear()
+        self.assertEqual(await self.call("GET", url), public)
+        self.assertEqual(await self.call("GET", url + "?draft=true"), draft)
+        await self.call("PUT", url, {"items": []})
+
+    async def test_read_exact_version_and_build_respects_owner_and_publication(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        response = await self.client.post(
+            "/mods/1/versions", json={"name": "initial", "request_id": "initial"}
+        )
+        self.assertEqual(response.status_code, 201)
+        location = response.headers["location"]
+        version = response.json()["id"]
+        self.assertEqual(location, f"/mods/1/versions/{version}?editor=true")
+        self.assertEqual((await self.call("GET", location))["builds"], [])
+        await self.call("GET", location.split("?")[0], status=404)
+        _, original = await self.file(1, "first", version=version)
+        await self.file(1, "second")
+        url = f"/mods/1/builds/{original}"
+        updated = await self.call("PATCH", url, {"tag_ids": [1]})
+        self.assertEqual(updated.pop("warnings"), [])
+        self.assertEqual(updated, await self.call("GET", url))
+        self.assertEqual(
+            (await self.call("GET", location.split("?")[0]))["builds"], [updated]
+        )
+        await self.call("GET", f"/mods/2/builds/{original}", status=404)
+        await self.call("GET", f"/mods/2/versions/{version}", status=404)
+        self.hidden = {1}
+        await self.call("GET", url, status=403)
+        self.hidden.clear()
+        await self.call("POST", url + "/withdraw")
+        await self.call("GET", url, status=404)
+        self.assertEqual(
+            (await self.call("GET", url + "?editor=true"))["status"], "withdrawn"
+        )
+        self.edit.new_version = SimpleNamespace(
+            value=False, reason="deny", reason_code="test"
+        )
+        await self.call("GET", url + "?editor=true", status=403)
+
+    async def test_editing_tags_cannot_reveal_an_unpublished_file(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        _, bid = await self.file(1, "draft", publish=False)
+        url = f"/mods/1/builds/{bid}"
+        self.edit.new_version = SimpleNamespace(
+            value=False, reason="deny", reason_code="test"
+        )
+        await self.call("PATCH", url, {"tag_ids": [1]}, 403)
+        self.edit.new_version = SimpleNamespace(value=True)
+        self.assertEqual((await self.call("GET", url + "?editor=true"))["tag_ids"], [])
 
     async def test_cancelled_check_releases_slot_and_stops_search(self):
         started = asyncio.Event()
@@ -315,7 +390,9 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         _, addon = await self.file(2, "addon")
         versions_url = "/mods/1/versions"
         page = await self.call("GET", versions_url + "?limit=1")
-        self.assertEqual(page["next"], v3)
+        self.assertEqual(
+            page["pagination"], {"next": v3, "has_next": True, "page_size": 1}
+        )
         next_page = await self.call("GET", versions_url + f"?before_id={v3}")
         self.assertEqual(
             [(v["id"], v["version_order"]) for v in next_page["items"]],
@@ -343,7 +420,7 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         report = await self.call(
             "POST",
             "/mods/build/check",
-            dict(game_id=1, build_ids=[addon], resolve=True, sort=True),
+            dict(game_id=1, build_ids=[addon], resolve=True),
         )
         self.assertEqual(report["build_ids"], [middle, addon])
         self.assertEqual(report["status"], "ok")
@@ -444,6 +521,19 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await c.exec_driver_sql(sql)
             await c.commit()
+            with self.assertRaisesRegex(RuntimeError, "No matching rollback state"):
+                await c.run_sync(migration.rollback)
+            for limit, error in [
+                ("members_max", "oversized modpacks"),
+                ("rules_max", "too many build rules"),
+            ]:
+                with patch.object(
+                    migration, "LIMITS", wraps=migration.LIMITS
+                ) as limits:
+                    limits.build = SimpleNamespace(members_max=512, rules_max=256)
+                    setattr(limits.build, limit, 0)
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        await c.run_sync(lambda s: migration.migrate(s, apply=True))
             expected = await c.run_sync(migration.migrate)
             self.assertEqual(expected, dict(versions=2, relations=2, members=1))
             self.assertEqual(

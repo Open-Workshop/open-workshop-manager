@@ -4,19 +4,24 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime
+from typing import Any, NoReturn
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, text
 
 from open_workshop_manager import mod_events, standarts, tools
-from open_workshop_manager.api_models import BuildRead
+from open_workshop_manager.api_models import BuildDetail, BuildRead
 from open_workshop_manager.games.mod_counts import adjust_game_mod_count
+from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.build_models import (
     BuildEdit,
+    BuildEditRead,
+    Id,
     Publish,
     Rename,
     VersionCreate,
+    VersionDetail,
     VersionRead,
     VersionsPage,
 )
@@ -33,14 +38,31 @@ from open_workshop_manager.sql_logic.sql_catalog import (
     relation_tags,
 )
 
-router = APIRouter(prefix="/mods/{mod_id}", tags=["Versions"])
+BUILD_ERRORS: dict[int | str, dict[str, Any]] = {
+    401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
+    403: standarts.FORBIDDEN_RESPONSE_SPEC,
+    404: standarts.response_spec(
+        standarts.build_problem(404, code="BUILD_NOT_FOUND"),
+        "Version or build not found.",
+    ),
+    409: standarts.response_spec(
+        standarts.build_problem(409, code="INVALID_BUILD"),
+        "The requested change conflicts with the current release or its rules.",
+    ),
+    422: standarts.response_spec(
+        standarts.build_problem(422, code=standarts.VALIDATION_ERROR_CODE),
+        "Invalid fields or combination of build constraints.",
+    ),
+}
+
+router = APIRouter(prefix="/mods/{mod_id}", tags=["Versions"], responses=BUILD_ERRORS)
 
 
-def invalid(detail, code="INVALID_BUILD"):
+def invalid(detail: str, code: str = "INVALID_BUILD") -> NoReturn:
     raise standarts.ConflictError(detail=detail, code=code)
 
 
-def missing():
+def missing() -> NoReturn:
     raise standarts.NotFoundError(
         detail="Version or build not found.", code="BUILD_NOT_FOUND"
     )
@@ -207,8 +229,75 @@ async def read_rules(session, request, build_ids, *, editor=False):
     return by_build
 
 
-@router.post("/versions", status_code=201, response_model=VersionRead)
-async def create_version(request: Request, mod_id: int, payload: VersionCreate):
+async def _check_read(request: Request, mod_id: int, editor: bool) -> None:
+    if editor:
+        await require_edit(request, mod_id, "new_version")
+    else:
+        await tools.access_mods(request=request, mods_ids=[mod_id])
+
+
+async def _build_details(session, request: Request, builds, *, editor: bool):
+    ids = [b.id for b in builds]
+    tags = await tags_by(session, build_tags, build_tags.c.build_id, ids)
+    rules = await read_rules(session, request, ids, editor=editor)
+    return [
+        dict(**build_view(b), tag_ids=tags[b.id], relations=rules[b.id]) for b in builds
+    ]
+
+
+@router.get("/builds/{build_id}", response_model=BuildDetail, summary="Get mod build")
+async def get_build(request: Request, mod_id: Id, build_id: Id, editor: bool = False):
+    """Read the exact file pinned by a modpack, including its current rules."""
+    await _check_read(request, mod_id, editor)
+    async with db.AsyncSessionLocal() as session:
+        query = (
+            select(B)
+            .join(V, V.id == B.version_id)
+            .where(B.id == build_id, B.mod_id == mod_id)
+        )
+        if not editor:
+            query = query.where(*active())
+        build = await session.scalar(query)
+        if build is None:
+            missing()
+        return (await _build_details(session, request, [build], editor=editor))[0]
+
+
+@router.get(
+    "/versions/{version_id}", response_model=VersionDetail, summary="Get mod version"
+)
+async def get_version(
+    request: Request, mod_id: Id, version_id: Id, editor: bool = False
+):
+    """Read one release and its files by permanent version ID."""
+    await _check_read(request, mod_id, editor)
+    async with db.AsyncSessionLocal() as session:
+        version = await session.get(V, version_id)
+        if (
+            version is None
+            or version.mod_id != mod_id
+            or (not editor and version.status != "published")
+        ):
+            missing()
+        query = select(B).where(B.version_id == version_id)
+        if not editor:
+            query = query.where(B.status == "published")
+        builds = (await session.scalars(query.order_by(B.id.desc()))).all()
+        return dict(
+            **version_view(version),
+            builds=await _build_details(session, request, builds, editor=editor),
+        )
+
+
+@router.post(
+    "/versions",
+    status_code=201,
+    response_model=VersionRead,
+    summary="Create mod version",
+)
+async def create_version(
+    request: Request, response: Response, mod_id: Id, payload: VersionCreate
+):
     """Create an unpublished version. Replaying a request key returns the original version."""
     await require_edit(request, mod_id, "new_version")
     async with db.AsyncSessionLocal() as session:
@@ -219,22 +308,21 @@ async def create_version(request: Request, mod_id: int, payload: VersionCreate):
         if row:
             if row.name != payload.name:
                 invalid("Request key already in use.")
-            return version_view(row)
-        row = V(
-            mod_id=mod_id,
-            game_id=mod.game,
-            name=payload.name,
-            request_id=payload.request_id,
-        )
-        session.add(row)
-        await session.commit()
+        else:
+            row = V(
+                mod_id=mod_id,
+                game_id=mod.game,
+                name=payload.name,
+                request_id=payload.request_id,
+            )
+            session.add(row)
+            await session.commit()
+        response.headers["Location"] = f"/mods/{mod_id}/versions/{row.id}?editor=true"
         return version_view(row)
 
 
 @router.patch("/versions/{version_id}", response_model=VersionRead)
-async def rename_version(
-    request: Request, mod_id: int, version_id: int, payload: Rename
-):
+async def rename_version(request: Request, mod_id: Id, version_id: Id, payload: Rename):
     """Rename a release without changing order, file keys or references."""
     await require_edit(request, mod_id, "new_version")
     async with db.AsyncSessionLocal() as session:
@@ -246,19 +334,16 @@ async def rename_version(
 
 
 @router.get("/versions", response_model=VersionsPage)
-async def versions(
+async def list_versions(
     request: Request,
-    mod_id: int,
-    tag_ids: list[int] = Query(default_factory=list, max_length=90),
-    before_id: int | None = Query(None, ge=1),
-    limit: int = Query(20, ge=1, le=50),
+    mod_id: Id,
+    tag_ids: list[Id] = Query(default_factory=list, max_length=LIMITS.build.tags_max),
+    before_id: Id | None = Query(None),
+    limit: int = Query(20, ge=LIMITS.page.min, le=LIMITS.page.max),
     editor: bool = False,
 ):
     """Read versions by descending release order. Editor mode includes unpublished files."""
-    if editor:
-        await require_edit(request, mod_id, "new_version")
-    else:
-        await tools.access_mods(request=request, mods_ids=[mod_id])
+    await _check_read(request, mod_id, editor)
     async with db.AsyncSessionLocal() as session:
         files = select(B).where(B.mod_id == mod_id)
         query = select(V).where(V.mod_id == mod_id)
@@ -301,16 +386,15 @@ async def versions(
             .scalars()
             .all()
         )
-        ids = [b.id for b in builds]
-        tags = await tags_by(session, build_tags, build_tags.c.build_id, ids)
-        rules = await read_rules(session, request, ids, editor=editor)
-        for b in builds:
-            items[b.version_id]["builds"].append(
-                dict(**build_view(b), tag_ids=tags[b.id], relations=rules[b.id])
-            )
+        for build in await _build_details(session, request, builds, editor=editor):
+            items[build["version_id"]]["builds"].append(build)
         return {
             "items": list(items.values()),
-            "next": page[limit - 1].id if len(page) > limit else None,
+            "pagination": {
+                "page_size": limit,
+                "has_next": len(page) > limit,
+                "next": page[limit - 1].id if len(page) > limit else None,
+            },
         }
 
 
@@ -402,15 +486,17 @@ async def replace_rules(session, b, rules):
         await session.execute(insert(relation_tags), tags)
 
 
-@router.patch("/builds/{build_id}")
-async def edit_build(request: Request, mod_id: int, build_id: int, payload: BuildEdit):
+@router.patch(
+    "/builds/{build_id}", response_model=BuildEditRead, summary="Update mod build"
+)
+async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildEdit):
     """Replace the supplied tag list and/or complete rules atomically. Group keys are local to this payload."""
     rights = []
     if payload.tag_ids is not None:
         rights.append("tags")
     if payload.relations is not None:
         rights.append("dependencies")
-    await require_edit(request, mod_id, *rights)
+    access = await require_edit(request, mod_id, *rights)
     targets = {r.target_mod_id for r in payload.relations or []}
     if targets:
         await tools.access_mods(request=request, mods_ids=sorted(targets))
@@ -428,6 +514,8 @@ async def edit_build(request: Request, mod_id: int, build_id: int, payload: Buil
             .all()
         )
         b = await owned(session, B, build_id, mod_id)
+        if b.status == "draft":
+            tools.require_access_right(request, access, access.edit.new_version)
         if b.status not in ("draft", "published"):
             invalid("Build is not editable.")
         if len(mods) != len(targets | {mod_id}) or any(
@@ -474,9 +562,11 @@ async def edit_build(request: Request, mod_id: int, build_id: int, payload: Buil
                     "INACCESSIBLE_TARGET",
                 )
             await replace_rules(session, b, payload.relations)
+        await session.flush()
+        updated = (await _build_details(session, request, [b], editor=True))[0]
         await session.commit()
         return {
-            "id": b.id,
+            **updated,
             "warnings": [
                 {"code": "PRIVATE_TARGET", "mod_id": m.id}
                 for m in mods
@@ -534,7 +624,7 @@ async def refresh_card(session, mod):
 
 
 @router.post("/builds/{build_id}/publish", response_model=BuildRead)
-async def publish(request: Request, mod_id: int, build_id: int, payload: Publish):
+async def publish(request: Request, mod_id: Id, build_id: Id, payload: Publish):
     """Publish a staged file. Only the first file can set the release position."""
     await require_edit(request, mod_id, "new_version")
     async with db.AsyncSessionLocal() as session:
@@ -580,7 +670,7 @@ async def publish(request: Request, mod_id: int, build_id: int, payload: Publish
 
 
 @router.post("/builds/{build_id}/withdraw", response_model=BuildRead)
-async def withdraw(request: Request, mod_id: int, build_id: int):
+async def withdraw(request: Request, mod_id: Id, build_id: Id):
     """Withdraw a file without redirecting existing pins or renumbering releases."""
     await require_edit(request, mod_id, "new_version")
     async with db.AsyncSessionLocal() as session:

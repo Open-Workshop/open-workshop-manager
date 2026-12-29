@@ -406,13 +406,13 @@ class ModpackModsRead(ReadModel):
 
 
 class ModpackModUpsert(ApiModel):
-    build_id: int = Field(ge=1)
-    mod_id: int = Field(ge=1)
+    build_id: int = Field(ge=1, le=2147483647)
+    mod_id: int = Field(ge=1, le=2147483647)
     auto_added: bool = False
 
 
 class ModpackModsUpsert(ApiModel):
-    items: list[ModpackModUpsert] = Field(default_factory=list, max_length=512)
+    items: list[ModpackModUpsert] = Field(max_length=LIMITS.build.members_max)
 
 
 class ModCreate(ApiModel):
@@ -658,19 +658,19 @@ class UploadStatusRead(ReadModel):
 
 
 class UploadCreate(ApiModel):
-    version_id: int | None = Field(default=None, ge=1)
-    supersedes_id: int | None = Field(default=None, ge=1)
+    version_id: int | None = Field(default=None, ge=1, le=2147483647)
+    supersedes_id: int | None = Field(default=None, ge=1, le=2147483647)
     filename: str | None = Field(
         default=None, min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$"
     )
     request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     kind: Literal["mod_archive", "resource_image", "profile_avatar"]
     owner_type: Literal["mod", "resource", "profile"]
-    owner_id: int | None = Field(default=None, ge=1)
+    owner_id: int | None = Field(default=None, ge=1, le=2147483647)
     mode: Literal["create", "replace"]
     format: str | None = Field(default=None, min_length=1, max_length=16)
     resource_owner_type: Literal["mods", "games", "modpacks"] | None = None
-    resource_owner_id: int | None = Field(default=None, ge=1)
+    resource_owner_id: int | None = Field(default=None, ge=1, le=2147483647)
     resource_type: str | None = Field(
         default=None,
         min_length=LIMITS.resource.type_min,

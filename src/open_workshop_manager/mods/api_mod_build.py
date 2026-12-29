@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from time import monotonic
 
@@ -14,6 +15,7 @@ from open_workshop_manager import standarts
 from open_workshop_manager.mods.build_models import BuildReport, CheckBuilds
 from open_workshop_manager.mods.solver import Budget, Exhausted, File, solve
 from open_workshop_manager.mods.versions import (
+    BUILD_ERRORS,
     active,
     invalid,
     missing,
@@ -29,7 +31,14 @@ from open_workshop_manager.sql_logic.sql_catalog import (
     relation_tags,
 )
 
-router = APIRouter(tags=["Build"])
+CHECK_ERRORS = {
+    **BUILD_ERRORS,
+    429: standarts.response_spec(
+        standarts.build_problem(429, code="BUILD_CHECK_BUSY"),
+        "Build check capacity reached. Retry after the indicated delay.",
+    ),
+}
+router = APIRouter(tags=["Build"], responses=CHECK_ERRORS)
 
 # Per worker. Refuse excess work rather than accumulating a queue of requests.
 MAX_ACTIVE = 4
@@ -37,16 +46,17 @@ MAX_PER_MINUTE = 60
 MAX_ROWS = 50_000
 MAX_STEPS = 500_000
 SECONDS = 8
-_recent = OrderedDict()
-_running = defaultdict(int)
+ClientKey = tuple[str, int | str]
+_recent: OrderedDict[ClientKey, deque[float]] = OrderedDict()
+_running: defaultdict[ClientKey, int] = defaultdict(int)
 
 
 @asynccontextmanager
-async def admission(request):
+async def admission(request: Request) -> AsyncIterator[None]:
     identity = await account.check_access(request=request)
-    key = (
+    key: ClientKey = (
         ("account", identity.owner_id)
-        if identity and identity.authenticated
+        if identity and not isinstance(identity, bool) and identity.authenticated
         else ("guest", request.client.host if request.client else "")
     )
     now = monotonic()

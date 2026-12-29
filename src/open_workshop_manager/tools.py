@@ -5,16 +5,16 @@ import json
 import logging
 import secrets
 import uuid
-from typing import Literal, Sequence, overload
+from typing import Literal, Mapping, NoReturn, Sequence, overload
 
 import aiohttp
-from open_workshop_manager import outbound_http
 import bcrypt
 import jwt
 from fastapi import HTTPException, Request
 from sqlalchemy import delete, desc, select
+from sqlalchemy.orm import InstrumentedAttribute
 
-from open_workshop_manager import access_client
+from open_workshop_manager import access_client, outbound_http
 from open_workshop_manager import settings as config
 from open_workshop_manager import standarts
 from open_workshop_manager.sql_logic import sql_account as account
@@ -120,7 +120,7 @@ def _normalize_mod_ids(mods_ids: list[int] | int) -> list[int]:
 def _raise_access_service_error(
     instance: str,
     exc: Exception,
-) -> None:
+) -> NoReturn:
     problem = getattr(exc, "problem", None)
     if problem is not None:
         raise HTTPException(
@@ -146,7 +146,7 @@ def _raise_access_service_error(
 
 
 def _mod_status_allowed(
-    status: access_client.ModResponse,
+    status: access_client.ModResponse | access_client.ModpackResponse,
     *,
     edit: bool,
     catalog: bool,
@@ -165,7 +165,9 @@ def _mod_status_allowed(
 
 
 def _allowed_mod_ids(
-    access_result: dict[int, access_client.ModResponse],
+    access_result: Mapping[
+        int, access_client.ModResponse | access_client.ModpackResponse
+    ],
     normalized_mod_ids: list[int],
     *,
     edit: bool,
@@ -427,7 +429,7 @@ async def access_mods(
     if edit:
         access_context = await account.check_access(request=request)
         if (
-            not access_context
+            isinstance(access_context, bool)
             or not access_context.authenticated
             or access_context.owner_id < 0
         ):
@@ -538,7 +540,7 @@ async def access_vote_for_reputation(
 ) -> access_client.ProfileResponse:
     access_result = await account.check_access(request=request)
     if (
-        not access_result
+        isinstance(access_result, bool)
         or not access_result.authenticated
         or access_result.owner_id < 0
     ):
@@ -627,7 +629,7 @@ async def access_modpacks(
     if edit:
         access_context = await account.check_access(request=request)
         if (
-            not access_context
+            isinstance(access_context, bool)
             or not access_context.authenticated
             or access_context.owner_id < 0
         ):
@@ -673,7 +675,9 @@ async def check_game_exists(game_id: int) -> bool:
         return bool(result)
 
 
-async def storage_file_delete(type: str, path: str) -> bool:
+async def storage_file_delete(
+    type: str, path: str, *, request_id: str | None = None
+) -> bool:
     """
     Deletes a file from the storage.
 
@@ -688,7 +692,7 @@ async def storage_file_delete(type: str, path: str) -> bool:
     if type not in {"archive", "resource", "avatar"}:
         logger.error("Unknown storage type for deletion: %s", type)
         return False
-    return await _storage_delete_dedup_file(type, path)
+    return await _storage_delete_dedup_file(type, path, request_id=request_id)
 
 
 def _storage_command_headers(operation: str, fields: dict, timeout: int) -> dict[str, str] | None:
@@ -700,9 +704,11 @@ def _storage_command_headers(operation: str, fields: dict, timeout: int) -> dict
     return {"Authorization": f"Bearer {token}"} if token else None
 
 
-async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
+async def _storage_delete_dedup_file(
+    storage_type: str, path: str, *, request_id: str | None = None
+) -> bool:
     """Use one stable request ID until Loader confirms the queued operation."""
-    request_id = str(uuid.uuid4())
+    request_id = request_id or str(uuid.uuid4())
     timeout_seconds = config.storage_delete_timeout_seconds()
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     fields = {"type": storage_type, "path": path, "request_id": request_id}
@@ -710,6 +716,7 @@ async def _storage_delete_dedup_file(storage_type: str, path: str) -> bool:
     if headers is None:
         logger.error("Storage command signing is not configured")
         return False
+
     try:
         async with asyncio.timeout(timeout_seconds):
             async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
@@ -866,7 +873,9 @@ async def delete_resources(
     return failed_count == 0
 
 
-def _sort_clause(sort_by: str, mapping: dict[str, object], default: str):
+def _sort_clause(
+    sort_by: str, mapping: Mapping[str, InstrumentedAttribute], default: str
+):
     value = (sort_by or "").strip()
     reverse = value.startswith("-")
     field = value[1:] if reverse else value

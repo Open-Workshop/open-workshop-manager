@@ -8,10 +8,13 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from open_workshop_manager.api_models import ApiModel, BuildDetail
+from open_workshop_manager.limits import LIMITS
 
 Id = Annotated[int, Field(gt=0, le=2147483647)]
-Name = Annotated[str, Field(min_length=1, max_length=128, pattern=r"\S")]
-Tags = Annotated[list[Id], Field(max_length=90)]
+Name = Annotated[
+    str, Field(min_length=1, max_length=LIMITS.mod.name_max, pattern=r"\S")
+]
+Tags = Annotated[list[Id], Field(max_length=LIMITS.build.tags_max)]
 
 
 class VersionRead(ApiModel):
@@ -27,9 +30,24 @@ class VersionDetail(VersionRead):
     builds: list[BuildDetail]
 
 
+class VersionPagination(ApiModel):
+    page_size: int
+    has_next: bool
+    next: int | None = Field(description="Pass this version ID as before_id.")
+
+
 class VersionsPage(ApiModel):
     items: list[VersionDetail]
-    next: int | None
+    pagination: VersionPagination
+
+
+class PrivateTargetWarning(ApiModel):
+    code: Literal["PRIVATE_TARGET"]
+    mod_id: int
+
+
+class BuildEditRead(BuildDetail):
+    warnings: list[PrivateTargetWarning]
 
 
 class BuildNode(ApiModel):
@@ -117,7 +135,9 @@ class Rule(ApiModel):
 
 class BuildEdit(ApiModel):
     tag_ids: Tags | None = None
-    relations: list[Rule] | None = Field(default=None, max_length=256)
+    relations: list[Rule] | None = Field(
+        default=None, max_length=LIMITS.build.rules_max
+    )
 
     @model_validator(mode="after")
     def check_edit(self):
@@ -130,16 +150,19 @@ class BuildEdit(ApiModel):
 
 class CheckBuilds(ApiModel):
     game_id: Id
-    build_ids: list[Id] = Field(max_length=512)
+    build_ids: list[Id] = Field(max_length=LIMITS.build.members_max)
     # Pinned builds are never exchanged. The picker may choose for these mods.
-    mod_ids: list[Id] = Field(default_factory=list, max_length=512)
+    mod_ids: list[Id] = Field(default_factory=list, max_length=LIMITS.build.members_max)
     resolve: bool = False
-    sort: bool = False
+    sort: bool = Field(
+        default_factory=lambda data: data.get("resolve", False),
+        description="Suggest a stable load order. Defaults to the value of resolve.",
+    )
 
     @model_validator(mode="after")
     def check_selection(self):
-        if len(self.build_ids) + len(self.mod_ids) > 512:
-            raise ValueError("Select up to 512 components.")
+        if len(self.build_ids) + len(self.mod_ids) > LIMITS.build.members_max:
+            raise ValueError(f"Select up to {LIMITS.build.members_max} components.")
         if self.mod_ids and not self.resolve:
             raise ValueError("Choosing a build requires resolve=true.")
         if len(set(self.build_ids)) != len(self.build_ids) or len(

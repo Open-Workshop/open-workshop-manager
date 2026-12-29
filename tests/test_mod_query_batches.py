@@ -68,6 +68,7 @@ class ModBatchQueryTests(unittest.TestCase):
             catalog.mods_tags,
             catalog.ModVersion.__table__,
             catalog.ModBuild.__table__,
+            catalog.ModFileDeletion.__table__,
             catalog.BuildRelation.__table__,
             catalog.build_tags,
             catalog.relation_tags,

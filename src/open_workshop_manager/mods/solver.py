@@ -9,6 +9,8 @@ from heapq import heappop, heappush
 from itertools import product
 from time import monotonic
 
+from open_workshop_manager.limits import LIMITS
+
 
 class Exhausted(Exception):
     pass
@@ -359,7 +361,7 @@ def solve(pinned, requested, candidates, rules, bounds, *, resolve, sort, budget
         selected = dict(initial)
         stack = []
         while True:
-            if len(selected) > 512:
+            if len(selected) > LIMITS.build.members_max:
                 raise Exhausted
             key = tuple(sorted(f.id for f in selected.values()))
             if key not in seen:

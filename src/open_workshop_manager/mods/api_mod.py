@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, NoReturn, Sequence
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -31,10 +31,11 @@ from open_workshop_manager.api_models import (
     TagListResponse,
     stringify_source_id,
 )
-from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.games.mod_counts import adjust_game_mod_count
+from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods import file_deletion, versions
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
-from open_workshop_manager.mods import versions
+from open_workshop_manager.mods.build_models import Id
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
@@ -121,7 +122,7 @@ MOD_INCLUDE_FIELDS = {
 }
 
 
-def _raise_mod_not_found(request: Request) -> None:
+def _raise_mod_not_found(request: Request) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -171,7 +172,7 @@ async def _load_mod_vote_counts(mod_ids: list[int]) -> dict[int, int]:
         return {}
 
 
-def _raise_vote_right_denied(request: Request, right) -> None:
+def _raise_vote_right_denied(request: Request, right) -> NoReturn:
     reason_code = str(getattr(right, "reason_code", "") or "forbidden")
     detail = str(getattr(right, "reason", "") or "Forbidden")
     if reason_code in {"muted", "cooldown"}:
@@ -187,7 +188,7 @@ def _raise_vote_right_denied(request: Request, right) -> None:
     )
 
 
-def _raise_unsupported_include(request: Request, field: str) -> None:
+def _raise_unsupported_include(request: Request, field: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -198,7 +199,7 @@ def _raise_unsupported_include(request: Request, field: str) -> None:
     )
 
 
-def _raise_unsupported_sort(request: Request, field: str) -> None:
+def _raise_unsupported_sort(request: Request, field: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -227,7 +228,7 @@ def _raise_unsupported_sort(request: Request, field: str) -> None:
     )
 
 
-def _normalize_include(request: Request, include: list[str]) -> set[str]:
+def _normalize_include(request: Request, include: Sequence[str]) -> set[str]:
     normalized = {item.strip() for item in include if item and item.strip()}
     unknown = normalized.difference(MOD_INCLUDE_FIELDS)
     if unknown:
@@ -242,7 +243,7 @@ def _raise_invalid_dependency_filter(
     value: str,
     detail: str,
     mod_id: int | None = None,
-) -> None:
+) -> NoReturn:
     context: dict[str, object] = {"field": field, "value": value}
     if mod_id is not None:
         context["mod_id"] = mod_id
@@ -525,7 +526,7 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
 
 async def _load_mod_includes_batch(session, rows, include: set[str], request: Request):
     """Load each requested relation once for the whole page of mods."""
-    data = {int(row.id): {} for row in rows}
+    data: dict[int, dict[str, Any]] = {int(row.id): {} for row in rows}
     ids = list(data)
     if not ids:
         return data
@@ -615,7 +616,7 @@ async def _serialize_mod_with_includes(
     *,
     current_vote: int | None = None,
     votes_count: int = 0,
-    preloaded: dict[str, object] | None = None,
+    preloaded: dict[str, Any] | None = None,
 ) -> ModRead:
     payload = _serialize_mod_base(row, include)
     if current_vote is not None:
@@ -1576,7 +1577,7 @@ async def patch_mod(
     "/mods/{mod_id}",
     tags=["Mod"],
     summary="Delete mod",
-    description="Deletes a mod and all related storage resources and associations.",
+    description="Deletes the mod and its associations. Queues its files for deletion after commit.",
     status_code=204,
     responses={
         401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
@@ -1623,30 +1624,7 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
             .limit(1)
         ):
             versions.invalid("Wait for pending uploads.", "UPLOAD_PENDING")
-        paths = (
-            (
-                await session.execute(
-                    select(catalog.ModBuild.file_ref).where(
-                        catalog.ModBuild.mod_id == mod_id,
-                        catalog.ModBuild.status != "staging",
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for path in paths:
-            if not await tools.storage_file_delete(type="archive", path=path):
-                raise standarts.InternalServerError(
-                    detail="Failed to delete build.", code="STORAGE_DELETE_FAILED"
-                )
-
-        if not await tools.delete_resources(owner_type="mods", owner_id=mod_id):
-            raise standarts.InternalServerError(
-                detail="Failed to delete mod resources.",
-                instance=str(request.url),
-                code="STORAGE_DELETE_FAILED",
-            )
+        await file_deletion.enqueue(session, mod_id)
         await session.execute(delete(catalog.mods_tags).where(catalog.mods_tags.c.mod_id == mod_id))
         if is_listed(mod.condition, mod.public):
             await adjust_author_counts(session, mod_id, -1)
@@ -1742,7 +1720,7 @@ async def _register_download(
     },
 )
 async def download_url(
-    request: Request, mod_id: int, build_id: int
+    request: Request, mod_id: Id, build_id: Id
 ) -> ModDownloadUrlRead:
     download = await _register_download(request, mod_id, build_id)
     return ModDownloadUrlRead(

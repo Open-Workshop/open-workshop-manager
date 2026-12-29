@@ -539,6 +539,7 @@ class ReputationRouteTests(unittest.TestCase):
             get_map={sql_catalog.Modpack: modpack},
             execute_results=[
                 [(11, 1), (7, 1)],
+                [],  # Existing composition
                 [(17, 7, 107, 0, False), (17, 11, 111, 1, True)],
             ],
         )

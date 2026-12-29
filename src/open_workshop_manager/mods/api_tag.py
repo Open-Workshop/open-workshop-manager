@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, NoReturn, Sequence
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import and_, delete, func, insert, literal, select
@@ -23,12 +23,18 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.games import deletion
 from open_workshop_manager.limits import LIMITS
-from open_workshop_manager.mods.tag_names import NAME_CONFLICT, tag_language, name_filter, read_names, save_names
+from open_workshop_manager.mods.tag_names import (
+    NAME_CONFLICT,
+    name_filter,
+    read_names,
+    save_names,
+    tag_language,
+)
+from open_workshop_manager.mods.tag_permissions import require_game_tag_access
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
     serialize_tag_group,
 )
-from open_workshop_manager.mods.tag_permissions import require_game_tag_access
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
@@ -73,7 +79,7 @@ def _serialize_tag(tag: catalog.Tag) -> TagRead:
     return serialize_tag(tag)
 
 
-def _raise_tag_not_found(request: Request) -> None:
+def _raise_tag_not_found(request: Request) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -83,7 +89,7 @@ def _raise_tag_not_found(request: Request) -> None:
     )
 
 
-def _raise_tag_group_not_found(request: Request) -> None:
+def _raise_tag_group_not_found(request: Request) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -93,7 +99,7 @@ def _raise_tag_group_not_found(request: Request) -> None:
     )
 
 
-def _raise_unsupported_include(request: Request, field: str) -> None:
+def _raise_unsupported_include(request: Request, field: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -104,7 +110,7 @@ def _raise_unsupported_include(request: Request, field: str) -> None:
     )
 
 
-def _normalize_include(request: Request, include: list[str]) -> set[str]:
+def _normalize_include(request: Request, include: Sequence[str]) -> set[str]:
     normalized = {item.strip() for item in include if item and item.strip()}
     unknown = normalized.difference(TAG_INCLUDE_FIELDS)
     if unknown:
@@ -184,7 +190,7 @@ async def _serialize_tag_with_includes(
 
 async def _serialize_tags_with_includes(
     session,
-    tags: list[catalog.Tag],
+    tags: Sequence[catalog.Tag],
     include: set[str],
     *,
     unused: bool | None = None,

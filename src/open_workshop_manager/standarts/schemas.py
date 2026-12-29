@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
-
-from .constants import STANDARD_PROBLEM_TYPE
 
 T = TypeVar("T")
 
@@ -42,10 +40,6 @@ class ValidationIssue(BaseModel):
     )
     msg: str = Field(description="Human-readable validation message.")
     type: str = Field(description="Pydantic validation error type.")
-    input: object | None = Field(
-        default=None,
-        description="Rejected input value, if Pydantic provided one.",
-    )
     ctx: dict[str, object] | None = Field(
         default=None,
         description="Additional validation context returned by Pydantic.",

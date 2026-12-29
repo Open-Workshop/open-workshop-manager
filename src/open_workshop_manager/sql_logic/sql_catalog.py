@@ -268,6 +268,21 @@ relation_tags = Table(
 )
 
 
+class ModFileDeletion(Base):
+    """Storage work committed atomically with deletion of a mod."""
+
+    __tablename__ = "mod_file_deletions"
+    __table_args__ = (
+        Index("ix_mod_file_deletions_due", "retry_at", "id"),
+        CheckConstraint("kind IN ('archive', 'resource')"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))
+    path: Mapped[str] = mapped_column(String(512))
+    retry_at: Mapped[datetime.datetime]
+
+
 class ModpackBuildDraft(Base):
     __tablename__ = "modpack_build_drafts"
     modpack_id: Mapped[int] = mapped_column(
@@ -602,6 +617,7 @@ class Tag(Base):  # Теги для модов
         backref="tags",
     )
 
+
 Index("ix_tags_group_id_name_id", Tag.group_id, Tag.name, Tag.id)
 
 
@@ -610,6 +626,7 @@ def _initialize_catalog(connection):
     if (
         "unity_mods_dependencies" in tables
         or "unity_mods_conflicts" in tables
+        or "mod_versions_migration_pending" in tables
         or "pack_builds_next" in tables
         or "modpacks_and_mods_backup" in tables
         or (

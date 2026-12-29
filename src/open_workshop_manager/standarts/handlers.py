@@ -14,7 +14,6 @@ from .constants import (
     DEFAULT_FORBIDDEN_DETAIL,
     DEFAULT_UNAUTHORIZED_DETAIL,
     STANDARD_PROBLEM_MEDIA_TYPE,
-    STANDARD_PROBLEM_TYPE,
     VALIDATION_ERROR_CODE,
     VALIDATION_ERROR_DETAIL,
 )
@@ -116,8 +115,14 @@ def _validation_problem(
             loc=[str(part) if isinstance(part, str) else part for part in error["loc"]],
             msg=error["msg"],
             type=error["type"],
-            input=error.get("input"),
-            ctx=error.get("ctx"),
+            # A model validator may include the whole request and a Python
+            # exception. Never reflect credentials or non-JSON objects.
+            ctx={
+                k: v
+                for k, v in (error.get("ctx") or {}).items()
+                if isinstance(v, (int, str, bool))
+            }
+            or None,
         ).model_dump(mode="json", exclude_none=True)
         for error in exc.errors()
     ]
@@ -187,7 +192,10 @@ def install_exception_handlers(app: FastAPI) -> None:
         request: Request,
         exc: StandardAPIError,
     ) -> JSONResponse:
-        return problem_response(exc.problem, headers=exc.headers)
+        problem = exc.problem
+        if not problem.instance:
+            problem = problem.model_copy(update={"instance": str(request.url)})
+        return problem_response(problem, headers=exc.headers)
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_handler(

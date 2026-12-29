@@ -8,6 +8,7 @@ import os
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
+from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.sql_logic import sql_catalog as db
 
 TABLES = [
@@ -18,8 +19,10 @@ TABLES = [
     db.BuildRelation.__table__,
     db.relation_tags,
     db.ModpackBuildDraft.__table__,
+    db.ModFileDeletion.__table__,
 ]
 LINKS = ("unity_mods_dependencies", "unity_mods_conflicts")
+MARKER = "mod_versions_migration_pending"
 OLD = "modpacks_and_mods"
 SOURCE = (*LINKS, OLD)
 # Existing archive keys are retained as immutable file references.
@@ -37,6 +40,7 @@ def preflight(c):
         or any(t.name in names for t in TABLES)
         or any(name + "_backup" in names for name in SOURCE)
         or "pack_builds_next" in names
+        or MARKER in names
     ):
         raise RuntimeError(
             "Unexpected catalog schema. Check the migration state before running."
@@ -44,6 +48,16 @@ def preflight(c):
     checks = {
         "pending uploads": "SELECT COUNT(*) FROM upload_jobs WHERE kind='mod_archive' AND status='created'",
         "published mods missing file/game": "SELECT COUNT(*) FROM mods WHERE `condition`=0 AND (game IS NULL OR COALESCE(size_direct,0)<=0)",
+        "oversized modpacks": f"""SELECT COUNT(*) FROM (
+            SELECT modpack_id FROM modpacks_and_mods
+            GROUP BY modpack_id HAVING COUNT(*) > {LIMITS.build.members_max}
+        ) p""",
+        "too many build rules": f"""SELECT COUNT(*) FROM (
+            SELECT mod_id FROM (
+                SELECT mod_id FROM unity_mods_dependencies
+                UNION ALL SELECT mod_id FROM unity_mods_conflicts
+            ) r GROUP BY mod_id HAVING COUNT(*) > {LIMITS.build.rules_max}
+        ) b""",
         "invalid members": """SELECT COUNT(*) FROM modpacks_and_mods a LEFT JOIN mods m ON a.mod_id=m.id
             LEFT JOIN modpacks p ON p.id=a.modpack_id WHERE m.id IS NULL OR p.id IS NULL
             OR m.`condition`<>0 OR p.game IS NULL OR p.game<>m.game""",
@@ -119,6 +133,9 @@ def migrate(c, *, apply=False):
     expected = preflight(c)
     if not apply:
         return expected
+    # DDL commits implicitly. Only this migration may authorize cleanup of
+    # partially created tables if the process stops before the atomic rename.
+    c.exec_driver_sql(f"CREATE TABLE {MARKER} (id INT PRIMARY KEY)")
     for table in TABLES:
         table.create(c)
     # CREATE LIKE does not copy foreign keys. Add them explicitly before the swap.
@@ -164,17 +181,22 @@ def finalize(c):
     """Remove backup tables only after validation and an external backup."""
     names = set(inspect(c).get_table_names())
     if (
-        not all(t + "_backup" in names for t in SOURCE)
+        MARKER not in names
+        or not all(t + "_backup" in names for t in SOURCE)
         or not all(t.name in names for t in TABLES)
         or "build_id" not in {col["name"] for col in inspect(c).get_columns(OLD)}
     ):
         raise RuntimeError("Expected a complete migration with backup tables.")
     verify(c, swapped=True)
-    c.exec_driver_sql("DROP TABLE " + ", ".join(t + "_backup" for t in SOURCE))
+    c.exec_driver_sql(
+        "DROP TABLE " + ", ".join([MARKER] + [t + "_backup" for t in SOURCE])
+    )
 
 
 def rollback(c):
     names = set(inspect(c).get_table_names())
+    if MARKER not in names:
+        raise RuntimeError("No matching rollback state.")
     if all(t + "_backup" in names for t in SOURCE):
         c.exec_driver_sql(
             "RENAME TABLE modpacks_and_mods TO pack_builds_next, "
@@ -187,6 +209,7 @@ def rollback(c):
     c.exec_driver_sql("DROP TABLE IF EXISTS pack_builds_next")
     for table in reversed(TABLES):
         table.drop(c, checkfirst=True)
+    c.exec_driver_sql(f"DROP TABLE {MARKER}")
 
 
 if __name__ == "__main__":

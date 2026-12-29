@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import NoReturn
 
 from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, select
@@ -15,8 +16,14 @@ from open_workshop_manager.api_helpers import (
     make_list_response,
     unique_ints,
 )
-from open_workshop_manager.api_models import ResourceCreate, ResourceListResponse, ResourcePatch, ResourceRead
+from open_workshop_manager.api_models import (
+    ResourceCreate,
+    ResourceListResponse,
+    ResourcePatch,
+    ResourceRead,
+)
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.file_deletion import lock_resource_owner
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
 router = APIRouter()
@@ -44,7 +51,7 @@ RESOURCE_NOT_FOUND_RESPONSE = standarts.response_spec(
 )
 
 
-def _raise_resource_not_found(request: Request) -> None:
+def _raise_resource_not_found(request: Request) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -273,6 +280,8 @@ async def create_resource(
         )
 
     async with catalog.AsyncSessionLocal() as session:
+        if payload.owner_type == "mods":
+            await lock_resource_owner(session, payload.owner_id)
         if payload.owner_type == "games":
             from open_workshop_manager.games.deletion import require_active_game
             await require_active_game(session, payload.owner_id, request)

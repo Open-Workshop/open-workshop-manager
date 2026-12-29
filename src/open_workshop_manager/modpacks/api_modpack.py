@@ -4,18 +4,12 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import Literal
+from typing import Literal, NoReturn, Sequence
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, update
-
 from sqlalchemy.orm import joinedload
 
-from open_workshop_manager.mods.api_mod_build import admission, check
-from open_workshop_manager.mods.build_models import CheckBuilds
-from open_workshop_manager.mods.versions import visible_targets
-from open_workshop_manager.mods.tag_names import tag_language
-from open_workshop_manager.mods.tag_serialization import serialize_tag
 from open_workshop_manager import reputation, standarts, tools
 from open_workshop_manager.api_helpers import (
     ensure_fields_not_none,
@@ -27,21 +21,26 @@ from open_workshop_manager.api_models import (
     ModAuthorUpsert,
     ModpackCreate,
     ModpackListResponse,
-    ModpackPatch,
-    ModpackRead,
-    ModpackRatingRead,
     ModpackModRead,
     ModpackModsRead,
-    ModpackModUpsert,
     ModpackModsUpsert,
+    ModpackModUpsert,
+    ModpackPatch,
+    ModpackRatingRead,
+    ModpackRead,
     RatingVoteUpsert,
-    TagListResponse,
     ResourceRead,
+    TagListResponse,
     TagRead,
     stringify_source_id,
 )
 from open_workshop_manager.games.deletion import require_active_game
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.api_mod_build import CHECK_ERRORS, admission, check
+from open_workshop_manager.mods.build_models import CheckBuilds, Id
+from open_workshop_manager.mods.tag_names import tag_language
+from open_workshop_manager.mods.tag_serialization import serialize_tag
+from open_workshop_manager.mods.versions import visible_targets
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -148,7 +147,7 @@ MODPACK_TAGS_CONFLICT_RESPONSE = standarts.response_spec(
 )
 
 
-def _raise_modpack_not_found(request: Request) -> None:
+def _raise_modpack_not_found(request: Request) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -158,7 +157,7 @@ def _raise_modpack_not_found(request: Request) -> None:
     )
 
 
-def _raise_unsupported_sort(request: Request, field: str) -> None:
+def _raise_unsupported_sort(request: Request, field: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -182,7 +181,7 @@ def _raise_unsupported_sort(request: Request, field: str) -> None:
     )
 
 
-def _raise_vote_right_denied(request: Request, right) -> None:
+def _raise_vote_right_denied(request: Request, right) -> NoReturn:
     reason_code = str(getattr(right, "reason_code", "") or "forbidden")
     detail = str(getattr(right, "reason", "") or "Forbidden")
     if reason_code in {"muted", "cooldown"}:
@@ -202,7 +201,7 @@ def _normalize_source_id(value: object | None) -> str | None:
     return stringify_source_id(value)
 
 
-def _raise_mods_not_found(request: Request, missing_ids: list[int]) -> None:
+def _raise_mods_not_found(request: Request, missing_ids: list[int]) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=404,
         title="Not Found",
@@ -430,7 +429,7 @@ def _normalize_modpack_sources(primary: list[str], legacy: list[str]) -> list[st
     return list(dict.fromkeys([*primary, *legacy]))
 
 
-def _raise_unsupported_include(request: Request, field: str) -> None:
+def _raise_unsupported_include(request: Request, field: str) -> NoReturn:
     raise standarts.StandardAPIError(
         status_code=400,
         title="Bad Request",
@@ -441,7 +440,7 @@ def _raise_unsupported_include(request: Request, field: str) -> None:
     )
 
 
-def _normalize_include(request: Request, include: list[str]) -> set[str]:
+def _normalize_include(request: Request, include: Sequence[str]) -> set[str]:
     normalized = {item.strip() for item in include if item and item.strip()}
     unknown = normalized.difference(MODPACK_INCLUDE_FIELDS)
     if unknown:
@@ -534,6 +533,48 @@ async def _load_modpack_games(
             created_at=getattr(game, "creation_date", None),
         ).model_dump(mode="json", exclude_none=True)
     return games_by_id
+
+
+async def _protect_hidden_members(
+    session, request: Request, modpack_id: int, selected: set[int], *, draft: bool
+) -> None:
+    """Check only members the caller is about to replace or discard.
+
+    The caller holds the modpack lock. Publishing also discards its draft.
+    A deleted mod may remain in draft JSON and must not strand the draft.
+    """
+    saved = await session.get(catalog.ModpackBuildDraft, modpack_id)
+    previous = set()
+    if saved:
+        draft_items = ModpackModsUpsert.model_validate_json(saved.items).items
+        removed = {item.mod_id for item in draft_items} - selected
+        if removed:
+            previous.update(
+                (
+                    await session.execute(
+                        select(catalog.Mod.id).where(catalog.Mod.id.in_(removed))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+    if not draft:
+        members = catalog.modpacks_and_mods.c
+        previous.update(
+            (
+                await session.execute(
+                    select(members.mod_id).where(members.modpack_id == modpack_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    omitted = previous - selected
+    if omitted and await visible_targets(request, omitted) != omitted:
+        raise standarts.ConflictError(
+            code="INACCESSIBLE_MEMBER",
+            detail="Cannot replace a composition containing inaccessible mods.",
+        )
 
 
 async def _store_modpack_mods(
@@ -704,7 +745,11 @@ async def list_modpacks(
 
         modpack_ids = [int(row.id) for row in rows]
         authors = await _load_modpack_authors(session, modpack_ids) if "authors" in include_set else {}
-        tags = await _load_modpack_tags(session, modpack_ids) if "tags" in include_set else {}
+        loaded_tags = (
+            await _load_modpack_tags(session, modpack_ids)
+            if "tags" in include_set
+            else {}
+        )
         resources = await _load_modpack_resources(session, modpack_ids) if "resources" in include_set else {}
         games_by_id = (
             await _load_modpack_games(
@@ -738,7 +783,7 @@ async def list_modpacks(
             payload.pop("game", None)
 
         if "tags" in include_set:
-            payload["tags"] = tags.get(int(row.id))
+            payload["tags"] = loaded_tags.get(int(row.id))
         else:
             payload.pop("tags", None)
 
@@ -804,15 +849,20 @@ async def get_modpack(
     "/modpacks/{modpack_id}/mods",
     tags=["Modpack", "Build"],
     summary="Get modpack mods",
-    description="Returns the list of mods stored in the modpack, including auto-added flags.",
+    description="Return visible pinned files in load order. Reading a private draft requires edit permission.",
     status_code=200,
     response_model=ModpackModsRead,
     response_model_exclude_none=True,
     response_description="Stored modpack mods.",
-    responses={404: MODPACK_NOT_FOUND_RESPONSE},
+    responses={
+        401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
+        403: standarts.FORBIDDEN_RESPONSE_SPEC,
+        404: MODPACK_NOT_FOUND_RESPONSE,
+        422: CHECK_ERRORS[422],
+    },
 )
 async def get_modpack_mods(
-    request: Request, modpack_id: int, draft: bool = False
+    request: Request, modpack_id: Id, draft: bool = False
 ) -> ModpackModsRead:
     async with catalog.AsyncSessionLocal() as session:
         row = await session.get(catalog.Modpack, modpack_id)
@@ -963,15 +1013,14 @@ async def delete_modpack_tag(request: Request, modpack_id: int, tag_id: int):
     response_model_exclude_none=True,
     response_description="Updated modpack mods.",
     responses={
-        401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
-        403: standarts.FORBIDDEN_RESPONSE_SPEC,
+        **CHECK_ERRORS,
         404: MODPACK_MODS_NOT_FOUND_RESPONSE,
         409: MODPACK_GAME_MISMATCH_RESPONSE,
     },
 )
 async def put_modpack_mods(
     request: Request,
-    modpack_id: int,
+    modpack_id: Id,
     payload: ModpackModsUpsert,
     draft: bool = False,
 ) -> ModpackModsRead:
@@ -1001,9 +1050,13 @@ async def put_modpack_mods(
                 instance=str(request.url),
                 context={"game_id": row.game, "mod_ids": mismatches},
             )
+        await _protect_hidden_members(
+            session, request, modpack_id, set(mod_ids), draft=draft
+        )
         if mod_ids and draft:
-            files = dict(
-                (
+            files = {
+                build_id: mod_id
+                for build_id, mod_id in (
                     await session.execute(
                         select(catalog.ModBuild.id, catalog.ModBuild.mod_id).where(
                             catalog.ModBuild.id.in_(
@@ -1014,7 +1067,7 @@ async def put_modpack_mods(
                         )
                     )
                 ).all()
-            )
+            }
             if any(files.get(i.build_id) != i.mod_id for i in normalized_items):
                 raise standarts.ConflictError(
                     code="BUILD_MOD_MISMATCH", detail="Invalid draft file."

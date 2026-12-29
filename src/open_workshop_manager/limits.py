@@ -29,6 +29,13 @@ class ModLimits:
 
 
 @dataclass(frozen=True)
+class BuildLimits:
+    members_max: int = 512
+    rules_max: int = 256
+    tags_max: int = 90
+
+
+@dataclass(frozen=True)
 class ResourceLimits:
     owner_type_max: int = 64
     type_min: int = 2
@@ -92,6 +99,7 @@ class SessionLimits:
 class Limits:
     page: PageLimits = field(default_factory=PageLimits)
     mod: ModLimits = field(default_factory=ModLimits)
+    build: BuildLimits = field(default_factory=BuildLimits)
     resource: ResourceLimits = field(default_factory=ResourceLimits)
     game: GameLimits = field(default_factory=GameLimits)
     tag: TagLimits = field(default_factory=TagLimits)

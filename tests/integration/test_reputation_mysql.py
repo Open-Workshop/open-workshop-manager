@@ -251,6 +251,57 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+    async def test_file_deletion_requires_commit_and_retries_with_same_key(self):
+        await self._publish_file()
+        request = SimpleNamespace(url="http://local.test/")
+        rights = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
+        queue = catalog.ModFileDeletion
+        async with self.sessions.begin() as s:
+            s.add(
+                catalog.Resource(
+                    type="image",
+                    owner_type="mods",
+                    owner_id=7,
+                    url="local/mods/7/3.webp",
+                )
+            )
+        with (
+            patch.object(catalog, "AsyncSessionLocal", self.sessions),
+            patch.object(
+                api_mod.tools, "access_mod_action", AsyncMock(return_value=rights)
+            ),
+            patch.object(api_mod.tools, "storage_file_delete", AsyncMock()) as remove,
+            patch.object(api_mod.mod_events, "enqueue_mod_event", AsyncMock()) as event,
+        ):
+            event.side_effect = RuntimeError("transaction failure")
+            with self.assertRaisesRegex(RuntimeError, "transaction failure"):
+                await api_mod.delete_mod(request, 7)
+            async with self.sessions() as s:
+                self.assertIsNotNone(await s.get(catalog.ModBuild, 9))
+                self.assertIsNotNone(await s.scalar(select(catalog.Resource)))
+                self.assertIsNone(await s.scalar(select(queue)))
+            event.side_effect = None
+            await api_mod.delete_mod(request, 7)
+            remove.assert_not_awaited()
+            async with self.sessions() as s:
+                self.assertIsNone(await s.scalar(select(catalog.Resource)))
+                self.assertEqual(
+                    set((await s.scalars(select(queue.path))).all()),
+                    {"mods/7/builds/test", "mods/7/3.webp"},
+                )
+            remove.side_effect = [False, True, True]
+            process = api_mod.file_deletion.process_one
+            self.assertTrue(await process())
+            self.assertTrue(await process())
+            self.assertFalse(await process())
+            async with self.sessions.begin() as s:
+                pending = (await s.scalars(select(queue))).one()
+                pending.retry_at = datetime.datetime(2020, 1, 1)
+            self.assertTrue(await process())
+            self.assertFalse(await process())
+            self.assertEqual(remove.await_args_list[0], remove.await_args_list[2])
+            self.assertNotEqual(remove.await_args_list[0], remove.await_args_list[1])
+
     async def test_mod_change_download_and_delete_enqueue_in_same_transactions(self):
         await self._publish_file()
         request = SimpleNamespace(url="http://local.test/")
@@ -377,7 +428,7 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_event_uses_current_mod_visibility(self):
         resource_delete_started, release = asyncio.Event(), asyncio.Event()
 
-        async def delete_resources(**_kwargs):
+        async def enqueue_files(_session, _mod_id):
             resource_delete_started.set()
             await asyncio.wait_for(release.wait(), 5)
             return True
@@ -386,9 +437,13 @@ class ConcurrentVoteMySQLTests(unittest.IsolatedAsyncioTestCase):
         rights = SimpleNamespace(authenticated=True, delete=SimpleNamespace(value=True))
         with (
             patch.object(catalog, "AsyncSessionLocal", self.sessions),
-            patch.object(api_mod.tools, "access_mod_action", AsyncMock(return_value=rights)),
-            patch.object(api_mod.tools, "delete_resources", side_effect=delete_resources),
-            patch.object(api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)),
+            patch.object(
+                api_mod.tools, "access_mod_action", AsyncMock(return_value=rights)
+            ),
+            patch.object(api_mod.file_deletion, "enqueue", side_effect=enqueue_files),
+            patch.object(
+                api_mod.tools, "storage_file_delete", AsyncMock(return_value=True)
+            ),
             patch.object(api_mod.mod_events, "_enabled", return_value=True),
         ):
             deleting = asyncio.create_task(api_mod.delete_mod(request, 7))
