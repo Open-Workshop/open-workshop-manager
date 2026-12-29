@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Backfill mods.size_unpacked using HEAD metadata from Storage.
-
-Flow:
-1) Find mods where size_unpacked IS NULL and condition = 0.
-2) HEAD storage /download/archive/mods/{mod_id}/main.zip.
-3) Read unpacked bytes header and update DB.
-"""
+"""Backfill missing unpacked sizes using the Storage file of each published build."""
 
 from __future__ import annotations
 
@@ -40,7 +34,7 @@ DEFAULT_UNPACKED_HEADERS = (
 
 @dataclass(slots=True)
 class ProbeResult:
-    mod_id: int
+    build_id: int
     status: str
     unpacked_bytes: Optional[int] = None
     http_status: Optional[int] = None
@@ -49,11 +43,13 @@ class ProbeResult:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Backfill mods.size_unpacked via Storage HEAD requests.",
+        description="Backfill mod_builds.size_unpacked via Storage HEAD requests.",
     )
     parser.add_argument(
         "--storage-base",
-        default=os.environ.get("OW_STORAGE_URL", getattr(config, "STORAGE_URL", "")).rstrip("/"),
+        default=os.environ.get(
+            "OW_STORAGE_URL", getattr(config, "STORAGE_URL", "")
+        ).rstrip("/"),
         help="Storage base URL (default: OW_STORAGE_URL or package settings STORAGE_URL).",
     )
     parser.add_argument(
@@ -72,7 +68,7 @@ def parse_args() -> argparse.Namespace:
         "--limit",
         type=int,
         default=0,
-        help="Limit number of mods to process (0 = no limit).",
+        help="Limit number of builds to process (0 = no limit).",
     )
     parser.add_argument(
         "--batch-size",
@@ -95,18 +91,18 @@ def ensure_value(name: str, value: str) -> str:
     return value
 
 
-async def load_mod_ids(limit: int) -> list[int]:
+async def load_builds(limit: int) -> list[tuple[int, str]]:
     async with catalog.AsyncSessionLocal() as session:
         query = (
-            select(catalog.Mod.id)
-            .where(catalog.Mod.condition == 0)
-            .where(catalog.Mod.size_unpacked.is_(None))
-            .order_by(catalog.Mod.id.asc())
+            select(catalog.ModBuild.id, catalog.ModBuild.file_ref)
+            .where(catalog.ModBuild.status == "published")
+            .where(catalog.ModBuild.size_unpacked.is_(None))
+            .order_by(catalog.ModBuild.id.asc())
         )
         if limit > 0:
             query = query.limit(limit)
         result = await session.execute(query)
-        return [int(mod_id) for mod_id in result.scalars().all()]
+        return [(build_id, file_ref) for build_id, file_ref in result]
 
 
 async def flush_updates(rows: list[dict[str, int]], dry_run: bool) -> int:
@@ -115,17 +111,17 @@ async def flush_updates(rows: list[dict[str, int]], dry_run: bool) -> int:
     if dry_run:
         return len(rows)
 
-    async with catalog.AsyncSessionLocal() as session:
-        await session.execute(
+    async with catalog.AsyncSessionLocal.begin() as session:
+        connection = await session.connection()
+        result = await connection.execute(
             text(
-                "UPDATE mods "
+                "UPDATE mod_builds "
                 "SET size_unpacked=:size_unpacked "
-                "WHERE id=:id AND size_unpacked IS NULL"
+                "WHERE id=:id AND status='published' AND size_unpacked IS NULL"
             ),
             rows,
         )
-        await session.commit()
-        return len(rows)
+        return result.rowcount
 
 
 def _parse_positive_int(raw: Optional[str]) -> Optional[int]:
@@ -140,34 +136,35 @@ def _parse_positive_int(raw: Optional[str]) -> Optional[int]:
     return value
 
 
-async def probe_mod(
+async def probe_build(
     session: aiohttp.ClientSession,
     storage_base: str,
-    mod_id: int,
+    build_id: int,
+    file_ref: str,
     semaphore: asyncio.Semaphore,
 ) -> ProbeResult:
-    url = f"{storage_base}/download/archive/mods/{mod_id}/main.zip"
+    url = f"{storage_base}/download/archive/{file_ref}"
     async with semaphore:
         try:
             async with session.head(url, allow_redirects=True) as response:
                 status = response.status
                 if status == 404:
                     return ProbeResult(
-                        mod_id=mod_id,
+                        build_id=build_id,
                         status="not_found",
                         http_status=status,
                         details="archive missing",
                     )
                 if status in (401, 403):
                     return ProbeResult(
-                        mod_id=mod_id,
+                        build_id=build_id,
                         status="forbidden",
                         http_status=status,
                         details="access denied",
                     )
                 if status >= 400:
                     return ProbeResult(
-                        mod_id=mod_id,
+                        build_id=build_id,
                         status="http_error",
                         http_status=status,
                         details=f"status={status}",
@@ -184,36 +181,40 @@ async def probe_mod(
 
                 if unpacked is None:
                     return ProbeResult(
-                        mod_id=mod_id,
+                        build_id=build_id,
                         status="header_missing",
                         http_status=status,
                         details="unpacked size header is missing",
                     )
 
                 return ProbeResult(
-                    mod_id=mod_id,
+                    build_id=build_id,
                     status="ok",
                     unpacked_bytes=unpacked,
                     http_status=status,
                     details=f"header={unpacked_header}",
                 )
         except asyncio.TimeoutError:
-            return ProbeResult(mod_id=mod_id, status="timeout", details="request timeout")
+            return ProbeResult(
+                build_id=build_id, status="timeout", details="request timeout"
+            )
         except aiohttp.ClientError as exc:
-            return ProbeResult(mod_id=mod_id, status="client_error", details=str(exc))
+            return ProbeResult(
+                build_id=build_id, status="client_error", details=str(exc)
+            )
 
 
 async def run(args: argparse.Namespace) -> int:
     storage_base = ensure_value("storage-base", args.storage_base)
 
-    mod_ids = await load_mod_ids(args.limit)
-    total = len(mod_ids)
+    builds = await load_builds(args.limit)
+    total = len(builds)
     if total == 0:
-        logging.info("No mods with NULL size_unpacked found")
+        logging.info("No published builds with NULL size_unpacked found")
         return 0
 
     logging.info(
-        "Start mods size_unpacked migration: total=%s concurrency=%s dry_run=%s",
+        "Start build size_unpacked migration: total=%s concurrency=%s dry_run=%s",
         total,
         args.concurrency,
         args.dry_run,
@@ -240,14 +241,15 @@ async def run(args: argparse.Namespace) -> int:
     async with aiohttp.ClientSession(timeout=timeout) as session:
         tasks = [
             asyncio.create_task(
-                probe_mod(
+                probe_build(
                     session=session,
                     storage_base=storage_base,
-                    mod_id=mod_id,
+                    build_id=build_id,
+                    file_ref=file_ref,
                     semaphore=semaphore,
                 )
             )
-            for mod_id in mod_ids
+            for build_id, file_ref in builds
         ]
 
         for future in asyncio.as_completed(tasks):
@@ -257,18 +259,18 @@ async def run(args: argparse.Namespace) -> int:
 
             if result.status == "ok" and result.unpacked_bytes is not None:
                 pending_updates.append(
-                    {"id": result.mod_id, "size_unpacked": int(result.unpacked_bytes)}
+                    {"id": result.build_id, "size_unpacked": int(result.unpacked_bytes)}
                 )
                 logging.info(
-                    "MOD %s -> unpacked=%s (%s)",
-                    result.mod_id,
+                    "Build %s -> unpacked=%s (%s)",
+                    result.build_id,
                     result.unpacked_bytes,
                     result.details,
                 )
             else:
                 logging.warning(
-                    "MOD %s -> %s (http=%s details=%s)",
-                    result.mod_id,
+                    "Build %s -> %s (http=%s details=%s)",
+                    result.build_id,
                     result.status,
                     result.http_status,
                     result.details,
@@ -291,7 +293,7 @@ async def run(args: argparse.Namespace) -> int:
         pending_updates.clear()
 
     logging.info(
-        "Done mods size_unpacked migration: total=%s updated=%s counters=%s",
+        "Done build size_unpacked migration: total=%s updated=%s counters=%s",
         total,
         updated,
         counters,

@@ -36,6 +36,7 @@ from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods import file_deletion, versions
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.build_models import Id
+from open_workshop_manager.mods.relations import DEPENDENCY_KINDS, DependencyKind
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
@@ -58,7 +59,7 @@ ModIncludeField = Literal[
     "resources",
 ]
 
-DependencyFilterMode = Literal["any", "required", "optional"]
+DependencyFilterMode = Literal["any", DependencyKind]
 
 MOD_BAD_REQUEST_RESPONSE = standarts.response_spec(
     standarts.build_problem(
@@ -362,7 +363,7 @@ def _filter_builds(stmt, independent, included, excluded, conflicts):
         .join(target, target.id == rule.target_mod_id)
         .where(
             rule.build_id == files.c.id,
-            rule.kind != "conflict",
+            rule.kind.in_(DEPENDENCY_KINDS),
             target.condition == 0,
             target.public == 0,
         )
@@ -432,7 +433,6 @@ def _filter_builds(stmt, independent, included, excluded, conflicts):
                     rule.build_id == source.c.id,
                     rule.target_mod_id == target_file.c.mod_id,
                     rule.kind == "conflict",
-                    rule.severity == "blocking",
                     or_(
                         rule.target_build_id.is_(None),
                         rule.target_build_id == target_file.c.id,
@@ -490,7 +490,27 @@ async def _load_mod_feed_tag_groups(session, game: int) -> list[dict[str, object
     return [serialize_tag_group(group).model_dump(mode="json", exclude_none=True) for group in groups]
 
 
-def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> dict[str, object]:
+def _card_query(stmt, *, joined=False):
+    build = catalog.ModBuild
+    if not joined:
+        stmt = versions.with_card_build(stmt)
+    return stmt.add_columns(build).options(
+        load_only(
+            build.size_direct,
+            build.size_torrent,
+            build.size_unpacked,
+            build.published_at,
+            raiseload=True,
+        )
+    )
+
+
+def _serialize_mod_base(
+    row: catalog.Mod,
+    include: set[str] | None = None,
+    *,
+    build: catalog.ModBuild | None = None,
+) -> dict[str, object]:
     game_id = getattr(row, "game", None)
     payload = {
         "id": int(row.id),
@@ -505,13 +525,9 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
         "downloads": int(getattr(row, "downloads", 0) or 0),
         "rating": int(getattr(row, "rating", 0) or 0),
         "votes_count": int(getattr(row, "votes_count", 0) or 0),
-        "size_direct": getattr(row, "size_direct", None),
-        "size_torrent": getattr(row, "size_torrent", None),
-        "size_unpacked": (
-            int(getattr(row, "size_unpacked", 0))
-            if getattr(row, "size_unpacked", None) is not None
-            else None
-        ),
+        "size_direct": build.size_direct if build else None,
+        "size_torrent": build.size_torrent if build else None,
+        "size_unpacked": build.size_unpacked if build else None,
     }
     if include is None or "short_description" in include:
         payload["short_description"] = getattr(row, "short_description", None)
@@ -519,7 +535,7 @@ def _serialize_mod_base(row: catalog.Mod, include: set[str] | None = None) -> di
         payload["description"] = getattr(row, "description", None)
     if include is None or "dates" in include:
         payload["created_at"] = getattr(row, "date_creation", None)
-        payload["file_updated_at"] = getattr(row, "date_update_file", None)
+        payload["file_updated_at"] = build.published_at if build else None
         payload["updated_at"] = getattr(row, "date_edit", None)
     return payload
 
@@ -565,7 +581,7 @@ async def _load_mod_includes_batch(session, rows, include: set[str], request: Re
                     catalog.ModVersion.id == catalog.ModBuild.version_id,
                 )
                 .where(latest.c.mod_id.in_(ids))
-                .order_by(catalog.ModBuild.id.desc())
+                .order_by(*versions.newest_build_first())
             )
         ).all()
         file_ids = [b.id for b, _ in builds]
@@ -617,8 +633,9 @@ async def _serialize_mod_with_includes(
     current_vote: int | None = None,
     votes_count: int = 0,
     preloaded: dict[str, Any] | None = None,
+    build: catalog.ModBuild | None = None,
 ) -> ModRead:
-    payload = _serialize_mod_base(row, include)
+    payload = _serialize_mod_base(row, include, build=build)
     if current_vote is not None:
         payload["current_vote"] = current_vote
     payload["votes_count"] = int(votes_count)
@@ -840,7 +857,7 @@ async def list_mods(
         .join(dependent_mod, dependent_mod.id == rule.mod_id)
         .where(
             rule.target_mod_id == catalog.Mod.id,
-            rule.kind != "conflict",
+            rule.kind.in_(DEPENDENCY_KINDS),
             dependent_mod.condition == 0,
             dependent_mod.public == 0,
         )
@@ -877,18 +894,19 @@ async def list_mods(
             )
         if name:
             stmt = stmt.where(catalog.Mod.name.ilike(f"%{name}%"))
-        if size_direct_min is not None:
-            stmt = stmt.where(catalog.Mod.size_direct >= size_direct_min)
-        if size_direct_max is not None:
-            stmt = stmt.where(catalog.Mod.size_direct <= size_direct_max)
-        if size_torrent_min is not None:
-            stmt = stmt.where(catalog.Mod.size_torrent >= size_torrent_min)
-        if size_torrent_max is not None:
-            stmt = stmt.where(catalog.Mod.size_torrent <= size_torrent_max)
-        if size_unpacked_min is not None:
-            stmt = stmt.where(catalog.Mod.size_unpacked >= size_unpacked_min)
-        if size_unpacked_max is not None:
-            stmt = stmt.where(catalog.Mod.size_unpacked <= size_unpacked_max)
+        ranges = (
+            (catalog.ModBuild.size_direct, size_direct_min, size_direct_max),
+            (catalog.ModBuild.size_torrent, size_torrent_min, size_torrent_max),
+            (catalog.ModBuild.size_unpacked, size_unpacked_min, size_unpacked_max),
+        )
+        by_size = any(lo is not None or hi is not None for _, lo, hi in ranges)
+        if by_size:
+            stmt = versions.with_card_build(stmt)
+            for column, lo, hi in ranges:
+                if lo is not None:
+                    stmt = stmt.where(column >= lo)
+                if hi is not None:
+                    stmt = stmt.where(column <= hi)
         if tags:
             for tag_id in tags:
                 stmt = stmt.where(catalog.Mod.tags.any(catalog.Tag.id == tag_id))
@@ -953,14 +971,13 @@ async def list_mods(
             catalog.Mod.id, catalog.Mod.name, catalog.Mod.source, catalog.Mod.source_id,
             catalog.Mod.git_url, catalog.Mod.game, catalog.Mod.public, catalog.Mod.adult,
             catalog.Mod.condition, catalog.Mod.downloads, catalog.Mod.rating,
-            catalog.Mod.size_direct, catalog.Mod.size_torrent, catalog.Mod.size_unpacked,
         ]
         if "short_description" in include_set:
             columns.append(catalog.Mod.short_description)
         if "description" in include_set:
             columns.append(catalog.Mod.description)
         if "dates" in include_set:
-            columns.extend([catalog.Mod.date_creation, catalog.Mod.date_update_file, catalog.Mod.date_edit])
+            columns.extend([catalog.Mod.date_creation, catalog.Mod.date_edit])
         # A covering index can filter names and pick the page without reading
         # every matching full mod row. Keep uncommon, more complex filters on
         # their existing query path until their plans have been measured.
@@ -972,10 +989,7 @@ async def list_mods(
                 ids, tags, excluded_tags, dependencies, excluded_dependencies,
                 excluded_conflicts, sources, source_ids,
             ))
-            and all(
-                value is None
-                for value in (size_direct_min, size_direct_max, size_torrent_min, size_torrent_max, size_unpacked_min, size_unpacked_max)
-            )
+            and not by_size
         )
         if indexed_name_search:
             page_rows = (
@@ -1003,7 +1017,8 @@ async def list_mods(
                 stmt.options(load_only(*columns, raiseload=True))
                 .order_by(sort_clause, id_order).offset(offset).limit(page_size)
             )
-        rows = (await session.execute(list_stmt)).scalars().all()
+        cards = (await session.execute(_card_query(list_stmt, joined=by_size))).all()
+        rows = [row for row, _ in cards]
         mod_ids = [int(row.id) for row in rows]
         vote_counts = await _load_mod_vote_counts(mod_ids)
         preloaded = (
@@ -1013,7 +1028,7 @@ async def list_mods(
         )
 
         items: list[dict[str, object]] = []
-        for row in rows:
+        for row, build in cards:
             row_vote_count = vote_counts.get(int(row.id), 0)
             if include_set:
                 items.append(
@@ -1025,11 +1040,12 @@ async def list_mods(
                             include_set,
                             votes_count=row_vote_count,
                             preloaded=preloaded[int(row.id)],
+                            build=build,
                         )
                     ).model_dump(mode="json", exclude_none=True)
                 )
             else:
-                payload = _serialize_mod_base(row, include_set)
+                payload = _serialize_mod_base(row, include_set, build=build)
                 payload["votes_count"] = row_vote_count
                 payload.pop("short_description", None)
                 payload.pop("description", None)
@@ -1130,14 +1146,14 @@ async def get_mod_feed(
             stmt = stmt.where(catalog.Mod.public == 0)
 
         # Aggregate all bounds in one database scan, without selecting whole mod rows.
-        bounds_stmt = stmt.with_only_columns(
+        bounds_stmt = versions.with_card_build(stmt).with_only_columns(
             func.count(),
-            func.min(catalog.Mod.size_direct),
-            func.max(catalog.Mod.size_direct),
-            func.min(catalog.Mod.size_torrent),
-            func.max(catalog.Mod.size_torrent),
-            func.min(catalog.Mod.size_unpacked),
-            func.max(catalog.Mod.size_unpacked),
+            func.min(catalog.ModBuild.size_direct),
+            func.max(catalog.ModBuild.size_direct),
+            func.min(catalog.ModBuild.size_torrent),
+            func.max(catalog.ModBuild.size_torrent),
+            func.min(catalog.ModBuild.size_unpacked),
+            func.max(catalog.ModBuild.size_unpacked),
         ).order_by(None)
         mods_count, size_direct_min, size_direct_max, size_torrent_min, size_torrent_max, size_unpacked_min, size_unpacked_max = (
             await session.execute(bounds_stmt)
@@ -1188,10 +1204,12 @@ async def get_mod(
     include_set = _normalize_include(request, include)
 
     async with catalog.AsyncSessionLocal() as session:
-        row = await session.get(catalog.Mod, mod_id)
-        if row is None:
+        query = _card_query(select(catalog.Mod).where(catalog.Mod.id == mod_id))
+        card = (await session.execute(query)).first()
+        if card is None:
             _raise_mod_not_found(request)
 
+        row, build = card
         if row.public > 0 or row.condition != 0:
             await tools.access_mods(request=request, mods_ids=[mod_id])
 
@@ -1205,8 +1223,9 @@ async def get_mod(
                 include_set,
                 current_vote=current_vote,
                 votes_count=votes_count,
+                build=build,
             )
-        payload = _serialize_mod_base(row)
+        payload = _serialize_mod_base(row, build=build)
         if current_vote is not None:
             payload["current_vote"] = current_vote
         payload["votes_count"] = votes_count
@@ -1352,13 +1371,9 @@ async def create_mod(
             name=payload.name,
             short_description=payload.short_description,
             description=payload.description,
-            size_direct=None,
-            size_torrent=None,
-            size_unpacked=None,
             condition=1,
             public=payload.public,
             date_creation=datetime.now(),
-            date_update_file=datetime.now(),
             date_edit=datetime.now(),
             source=payload.source,
             source_id=candidate_source_id,
@@ -1569,8 +1584,15 @@ async def patch_mod(
             row.public,
             extra={"condition": row_condition},
         )
+        build = None
+        if row.condition == 0:
+            build = await session.scalar(
+                select(catalog.ModBuild).where(
+                    catalog.ModBuild.id == versions.card_build_id(mod_id)
+                )
+            )
         await session.commit()
-        return ModRead.model_validate(_serialize_mod_base(row))
+        return ModRead.model_validate(_serialize_mod_base(row, build=build))
 
 
 @router.delete(

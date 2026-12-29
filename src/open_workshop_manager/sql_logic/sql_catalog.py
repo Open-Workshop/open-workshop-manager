@@ -141,7 +141,7 @@ class ModBuild(Base):
         UniqueConstraint("id", "game_id"),
         UniqueConstraint("id", "mod_id", "game_id"),
         UniqueConstraint("mod_id", "request_id"),
-        Index("ix_build_version_status", "version_id", "status"),
+        Index("ix_build_card", "version_id", "status", "published_at", "id"),
         CheckConstraint("status IN ('staging','draft','published','withdrawn')"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -180,15 +180,6 @@ build_tags = Table(
 )
 
 
-class DependencyGroup(Base):
-    __tablename__ = "mod_build_dependency_groups"
-    __table_args__ = (UniqueConstraint("id", "build_id"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    build_id: Mapped[int] = mapped_column(
-        ForeignKey("mod_builds.id", ondelete="CASCADE")
-    )
-
-
 class BuildRelation(Base):
     __tablename__ = "mod_build_relations"
     __table_args__ = (
@@ -209,26 +200,24 @@ class BuildRelation(Base):
             ["target_mod_id", "upper_version_id"],
             ["mod_versions.mod_id", "mod_versions.id"],
         ),
-        ForeignKeyConstraint(
-            ["any_of_group_id", "build_id"],
-            ["mod_build_dependency_groups.id", "mod_build_dependency_groups.build_id"],
-            ondelete="CASCADE",
-        ),
         UniqueConstraint("id", "game_id"),
         CheckConstraint("mod_id <> target_mod_id"),
-        CheckConstraint("kind IN ('required','optional','conflict')"),
-        CheckConstraint("any_of_group_id IS NULL OR kind='required'"),
+        CheckConstraint("kind IN ('required','optional','conflict','unstable')"),
         CheckConstraint(
-            "(kind='conflict' AND severity IS NOT NULL AND severity IN ('blocking','unstable')) "
-            "OR (kind<>'conflict' AND severity IS NULL)"
+            "any_of_group_id IS NULL OR (any_of_group_id > 0 AND kind='required')"
         ),
         CheckConstraint(
             "(target_load_order IS NULL AND order_strength IS NULL) OR "
-            "(kind <> 'conflict' AND target_load_order IS NOT NULL AND order_strength IS NOT NULL "
+            "(kind IN ('required','optional') AND target_load_order IS NOT NULL AND order_strength IS NOT NULL "
             "AND target_load_order IN ('before','after') AND order_strength IN ('required','recommended'))"
         ),
         CheckConstraint(
             "target_build_id IS NULL OR (lower_version_id IS NULL AND upper_version_id IS NULL)"
+        ),
+        CheckConstraint("lower_version_id IS NOT NULL OR NOT lower_inclusive"),
+        CheckConstraint("upper_version_id IS NOT NULL OR NOT upper_inclusive"),
+        CheckConstraint(
+            "lower_version_id <> upper_version_id OR (lower_inclusive AND upper_inclusive)"
         ),
         Index("ix_build_rel_target", "target_mod_id", "kind", "mod_id"),
     )
@@ -239,7 +228,6 @@ class BuildRelation(Base):
     target_mod_id: Mapped[int]
     target_build_id: Mapped[int | None]
     kind: Mapped[str] = mapped_column(String(16))
-    severity: Mapped[str | None] = mapped_column(String(16))
     any_of_group_id: Mapped[int | None]
     lower_version_id: Mapped[int | None]
     upper_version_id: Mapped[int | None]
@@ -369,9 +357,6 @@ class Mod(Base):  # Таблица "моды"
     short_description: Mapped[str | None] = mapped_column(String(512), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
-    size_direct: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    size_torrent: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    size_unpacked: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     rating: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default=text("0"))
 
     condition: Mapped[int] = mapped_column(Integer)  # 0 - загружен, 1 - загружается
@@ -380,7 +365,6 @@ class Mod(Base):  # Таблица "моды"
     )  # 0 - публичен, 1 - публичен, не встречается в каталоге, не индексируется, 2 - доступен с предоставлением токена
 
     date_creation: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
-    date_update_file: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
     date_edit: Mapped[datetime.datetime | None] = mapped_column(DateTime, nullable=True)
 
     source: Mapped[str] = mapped_column(String(64))
@@ -394,7 +378,6 @@ class Mod(Base):  # Таблица "моды"
 
 
 Index("ix_mods_source_id", Mod.source_id)
-Index("ix_mods_feed_bounds", Mod.condition, Mod.public, Mod.game, Mod.size_direct, Mod.size_torrent, Mod.size_unpacked)
 Index("ix_mods_game_downloads", Mod.condition, Mod.public, Mod.game, Mod.downloads)
 Index(
     "ix_mods_name_search",
@@ -622,21 +605,21 @@ Index("ix_tags_group_id_name_id", Tag.group_id, Tag.name, Tag.id)
 
 
 def _initialize_catalog(connection):
-    tables = set(inspect(connection).get_table_names())
+    schema = inspect(connection)
+    tables = set(schema.get_table_names())
+
+    def columns(table):
+        return {c["name"] for c in schema.get_columns(table)} if table in tables else set()
+
     if (
         "unity_mods_dependencies" in tables
         or "unity_mods_conflicts" in tables
         or "mod_versions_migration_pending" in tables
         or "pack_builds_next" in tables
         or "modpacks_and_mods_backup" in tables
-        or (
-            "modpacks_and_mods" in tables
-            and "build_id"
-            not in {
-                col["name"]
-                for col in inspect(connection).get_columns("modpacks_and_mods")
-            }
-        )
+        or ("modpacks_and_mods" in tables and "build_id" not in columns("modpacks_and_mods"))
+        or {"size_direct", "size_torrent", "size_unpacked", "date_update_file"} & columns("mods")
+        or "severity" in columns("mod_build_relations")
     ):
         raise RuntimeError(
             "Run and verify the offline mod_versions migration before starting Manager."

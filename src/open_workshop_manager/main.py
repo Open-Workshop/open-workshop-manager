@@ -43,7 +43,6 @@ from open_workshop_manager.social.api_profile import router as profile_router
 from open_workshop_manager.social.api_session import router as session_router
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
-from open_workshop_manager.sql_logic import sql_statistics as statistics
 from open_workshop_manager.telemetry import setup_uptrace_telemetry
 from open_workshop_manager.uploads import api_uploads as upload_api
 from open_workshop_manager.uploads import provider_avatar
@@ -400,7 +399,6 @@ async def _start_cleanup_task() -> None:
             await asyncio.gather(
                 account.init_models(),
                 catalog.init_models(),
-                statistics.init_models(),
                 mod_events.start(),
             )
         _cleanup_task = asyncio.create_task(_cleanup_stale_mods_loop())

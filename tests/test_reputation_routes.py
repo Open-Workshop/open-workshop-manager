@@ -670,10 +670,7 @@ class ReputationRouteTests(unittest.TestCase):
             condition=0,
             downloads=0,
             rating=13,
-            size_direct=0, size_torrent=0,
-            size_unpacked=None,
             date_creation=None,
-            date_update_file=None,
             date_edit=None,
         )
         vote_history_row = SimpleNamespace(
@@ -688,7 +685,7 @@ class ReputationRouteTests(unittest.TestCase):
             mod_delta=-1,
             created_at=datetime.datetime(2026, 5, 3, 12, 0, 0),
         )
-        catalog_session = _RatingSession(get_map={sql_catalog.Mod: mod})
+        catalog_session = _RatingSession(execute_results=[[(mod, None)]])
         vote_session = _RatingSession(scalar_results=[vote_history_row])
         access_state = SimpleNamespace(authenticated=True, owner_id=42)
 

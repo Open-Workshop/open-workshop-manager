@@ -11,9 +11,9 @@
 | Команда | Действие |
 | --- | --- |
 | `python -m migration_scripts.mod_versions check` | Проверяет исходную схему, активные загрузки, размеры, дубликаты, связи, принадлежность игре и лимиты на состав и число правил билда. Выводит ожидаемые количества версий, связей и записей состава. |
-| `python -m migration_scripts.mod_versions apply` | Повторяет проверку, заполняет таблицы и сверяет ключи, пути, размеры, типы связей, порядок и признак автоматического добавления. Одним `RENAME TABLE` переключает состав и сохраняет три старые таблицы с суффиксом `_backup`. |
+| `python -m migration_scripts.mod_versions apply` | Повторяет проверку, заполняет таблицы и сверяет ключи, пути, размеры, даты публикации, типы связей, порядок и признак автоматического добавления. Одним `RENAME TABLE` переключает состав и сохраняет три старые таблицы с суффиксом `_backup`. |
 | `python -m migration_scripts.mod_versions rollback` | До финализации возвращает исходные таблицы и удаляет новые. После отката запускайте прежний Manager. |
-| `python -m migration_scripts.mod_versions finalize` | После независимой проверки результата повторно сверяет перенос и удаляет таблицы `_backup`. После этого для отката нужна внешняя копия. |
+| `python -m migration_scripts.mod_versions finalize` | Повторно сверяет перенос, включая размеры и дату файла. При успехе удаляет из `mods` поля `size_direct`, `size_torrent`, `size_unpacked`, `date_update_file`, затем таблицы `_backup`. После удаления полей для отката нужна внешняя копия. Если процесс прерван после удаления полей, повторите `finalize`. |
 
 Каждый готовый мод получает выпуск «Без номера» с порядком 1 и один опубликованный билд. Существующий ключ Storage сохраняется. Формат помечается `unknown`, хеш остаётся пустым. Неопубликованные карточки без файла остаются без выпуска. Зависимости и конфликты переходят к билдам, опубликованные составы закрепляют эти файлы. Никакие связи автоматически не отбрасываются.
 
@@ -85,11 +85,11 @@ Manager, Website и скраперы, затем проверьте связи �
 
 ## Скрипты
 
-1. `backfill_mods_size_unpacked.py`
-- Ищет моды с `mods.size_unpacked IS NULL`.
-- Делает `HEAD /download/archive/mods/{mod_id}/main.zip`.
+1. `backfill_builds_size_unpacked.py`
+- Ищет опубликованные билды с `mod_builds.size_unpacked IS NULL`.
+- Делает `HEAD /download/archive/{file_ref}` для каждого файла.
 - Берет размер из `X-Unpacked-Bytes`.
-- Обновляет `mods.size_unpacked`.
+- Обновляет `mod_builds.size_unpacked` по ID билда, если размер по-прежнему неизвестен.
 
 2. `backfill_resources_size.py`
 - Ищет ресурсы с `resources.size IS NULL`.
@@ -100,14 +100,14 @@ Manager, Website и скраперы, затем проверьте связи �
 ## Примеры
 
 ```bash
-python3 migration_scripts/backfill_mods_size_unpacked.py --concurrency 300
+python3 migration_scripts/backfill_builds_size_unpacked.py --concurrency 300
 python3 migration_scripts/backfill_resources_size.py --concurrency 300
 ```
 
 Пробный прогон без записи:
 
 ```bash
-python3 migration_scripts/backfill_mods_size_unpacked.py --dry-run
+python3 migration_scripts/backfill_builds_size_unpacked.py --dry-run
 python3 migration_scripts/backfill_resources_size.py --dry-run
 ```
 

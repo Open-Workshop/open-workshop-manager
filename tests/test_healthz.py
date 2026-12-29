@@ -48,7 +48,6 @@ class HealthzTests(unittest.TestCase):
         with (
             patch.object(main.account, "init_models", AsyncMock(return_value=None)),
             patch.object(main.catalog, "init_models", AsyncMock(return_value=None)),
-            patch.object(main.statistics, "init_models", AsyncMock(return_value=None)),
             patch.object(main.mod_events, "start", AsyncMock(return_value=None)),
             patch.object(main.mod_events, "stop", AsyncMock(return_value=None)),
             patch.object(

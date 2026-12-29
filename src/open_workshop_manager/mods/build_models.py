@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 
 from open_workshop_manager.api_models import ApiModel, BuildDetail
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.relations import CONFLICT_KINDS, RelationKind
 
 Id = Annotated[int, Field(gt=0, le=2147483647)]
 Name = Annotated[
@@ -39,15 +40,6 @@ class VersionPagination(ApiModel):
 class VersionsPage(ApiModel):
     items: list[VersionDetail]
     pagination: VersionPagination
-
-
-class PrivateTargetWarning(ApiModel):
-    code: Literal["PRIVATE_TARGET"]
-    mod_id: int
-
-
-class BuildEditRead(BuildDetail):
-    warnings: list[PrivateTargetWarning]
 
 
 class BuildNode(ApiModel):
@@ -91,7 +83,7 @@ class Publish(ApiModel):
 
 class Rule(ApiModel):
     target_mod_id: Id
-    kind: Literal["required", "optional", "conflict"]
+    kind: RelationKind
     target_build_id: Id | None = None
     lower_version_id: Id | None = None
     lower_inclusive: bool = False
@@ -99,7 +91,6 @@ class Rule(ApiModel):
     upper_inclusive: bool = False
     target_build_tag_ids: Tags = Field(default_factory=list)
     any_of_group_id: Id | None = None
-    severity: Literal["blocking", "unstable"] | None = None
     target_load_order: Literal["before", "after"] | None = None
     order_strength: Literal["required", "recommended"] | None = None
 
@@ -123,12 +114,8 @@ class Rule(ApiModel):
             raise ValueError("Only required dependencies may be alternatives.")
         if bool(self.target_load_order) != bool(self.order_strength):
             raise ValueError("Order direction and strength must be supplied together.")
-        if self.kind == "conflict":
-            if self.target_load_order:
-                raise ValueError("A conflict cannot specify load order.")
-            self.severity = self.severity or "blocking"
-        elif self.severity:
-            raise ValueError("Only conflicts have severity.")
+        if self.kind in CONFLICT_KINDS and self.target_load_order:
+            raise ValueError("A conflict cannot specify load order.")
         self.target_build_tag_ids = sorted(set(self.target_build_tag_ids))
         return self
 

@@ -15,7 +15,6 @@ TABLES = [
     db.ModVersion.__table__,
     db.ModBuild.__table__,
     db.build_tags,
-    db.DependencyGroup.__table__,
     db.BuildRelation.__table__,
     db.relation_tags,
     db.ModpackBuildDraft.__table__,
@@ -24,6 +23,7 @@ TABLES = [
 LINKS = ("unity_mods_dependencies", "unity_mods_conflicts")
 MARKER = "mod_versions_migration_pending"
 OLD = "modpacks_and_mods"
+FILE_COLUMNS = ("size_direct", "size_torrent", "size_unpacked", "date_update_file")
 SOURCE = (*LINKS, OLD)
 # Existing archive keys are retained as immutable file references.
 READY = "`condition`=0 AND size_direct>0 AND game IS NOT NULL"
@@ -37,6 +37,9 @@ def preflight(c):
     names = set(inspect(c).get_table_names())
     if (
         not set(SOURCE) <= names
+        or "mods" not in names
+        or not set(FILE_COLUMNS)
+        <= {col["name"] for col in inspect(c).get_columns("mods")}
         or any(t.name in names for t in TABLES)
         or any(name + "_backup" in names for name in SOURCE)
         or "pack_builds_next" in names
@@ -110,6 +113,8 @@ def verify(c, *, swapped):
             LEFT JOIN mod_builds b ON b.id=m.id AND b.version_id=v.id AND b.mod_id=m.id
             WHERE v.id IS NULL OR b.id IS NULL OR v.version_order<>1
             OR v.status<>'published' OR b.status<>'published'
+            OR NOT (b.published_at <=> COALESCE(m.date_update_file,m.date_creation))
+            OR NOT (v.published_at <=> b.published_at)
             OR BINARY b.file_ref<>BINARY CONCAT('mods/',m.id,'/main.zip')
             OR NOT (m.size_direct <=> b.size_direct AND m.size_torrent <=> b.size_torrent
                     AND m.size_unpacked <=> b.size_unpacked)""",
@@ -118,7 +123,7 @@ def verify(c, *, swapped):
             AND r.kind=IF(d.optional,'optional','required') WHERE r.id IS NULL""",
         "conflicts": f"""SELECT COUNT(*) FROM {conflicts} d
             LEFT JOIN mod_build_relations r ON r.build_id=d.mod_id AND r.target_mod_id=d.conflict
-            AND r.kind='conflict' AND r.severity='blocking' WHERE r.id IS NULL""",
+            AND r.kind='conflict' WHERE r.id IS NULL""",
         "members": f"""SELECT COUNT(*) FROM {packs} a LEFT JOIN {members} b
             ON a.modpack_id=b.modpack_id AND a.mod_id=b.mod_id
             WHERE b.build_id IS NULL OR b.build_id<>a.mod_id
@@ -155,10 +160,10 @@ def migrate(c, *, apply=False):
                COALESCE(date_update_file,date_creation),size_direct,size_torrent,size_unpacked
         FROM mods WHERE """ + READY)
     c.exec_driver_sql(
-        """INSERT INTO mod_build_relations (build_id,mod_id,game_id,target_mod_id,kind,severity)
-        SELECT d.mod_id,d.mod_id,m.game,d.dependence,IF(d.optional,'optional','required'),NULL
+        """INSERT INTO mod_build_relations (build_id,mod_id,game_id,target_mod_id,kind)
+        SELECT d.mod_id,d.mod_id,m.game,d.dependence,IF(d.optional,'optional','required')
         FROM unity_mods_dependencies d JOIN mods m ON d.mod_id=m.id
-        UNION ALL SELECT d.mod_id,d.mod_id,m.game,d.conflict,'conflict','blocking'
+        UNION ALL SELECT d.mod_id,d.mod_id,m.game,d.conflict,'conflict'
         FROM unity_mods_conflicts d JOIN mods m ON d.mod_id=m.id"""
     )
     c.exec_driver_sql(
@@ -187,7 +192,23 @@ def finalize(c):
         or "build_id" not in {col["name"] for col in inspect(c).get_columns(OLD)}
     ):
         raise RuntimeError("Expected a complete migration with backup tables.")
-    verify(c, swapped=True)
+    # Keep the original file columns throughout apply/rollback. MySQL commits
+    # the ALTER separately. Mark a verified cutover so finalize can resume if
+    # the process stops between dropping those columns and dropping backups.
+    remaining = set(FILE_COLUMNS) & {
+        col["name"] for col in inspect(c).get_columns("mods")
+    }
+    if remaining == set(FILE_COLUMNS):
+        verify(c, swapped=True)
+        drops = [f"DROP COLUMN {name}" for name in FILE_COLUMNS]
+        if any(
+            i["name"] == "ix_mods_feed_bounds" for i in inspect(c).get_indexes("mods")
+        ):
+            drops.insert(0, "DROP INDEX ix_mods_feed_bounds")
+        c.exec_driver_sql(f"REPLACE INTO {MARKER} (id) VALUES (1)")
+        c.exec_driver_sql("ALTER TABLE mods " + ", ".join(drops))
+    elif remaining or not count(c, f"SELECT COUNT(*) FROM {MARKER} WHERE id=1"):
+        raise RuntimeError("Unexpected file metadata state. Restore the backup.")
     c.exec_driver_sql(
         "DROP TABLE " + ", ".join([MARKER] + [t + "_backup" for t in SOURCE])
     )
@@ -197,6 +218,10 @@ def rollback(c):
     names = set(inspect(c).get_table_names())
     if MARKER not in names:
         raise RuntimeError("No matching rollback state.")
+    if not set(FILE_COLUMNS) <= {col["name"] for col in inspect(c).get_columns("mods")}:
+        raise RuntimeError(
+            "Finalization started. Resume finalize or restore the backup."
+        )
     if all(t + "_backup" in names for t in SOURCE):
         c.exec_driver_sql(
             "RENAME TABLE modpacks_and_mods TO pack_builds_next, "

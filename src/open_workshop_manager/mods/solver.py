@@ -10,6 +10,7 @@ from itertools import product
 from time import monotonic
 
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.relations import CONFLICT_KINDS
 
 
 class Exhausted(Exception):
@@ -219,10 +220,10 @@ def solve(pinned, requested, candidates, rules, bounds, *, resolve, sort, budget
                 budget.spend()
                 target = selected.get(rule.target_mod_id)
                 ok = target is not None and matches(rule, target, bounds)
-                if rule.kind == "conflict":
+                if rule.kind in CONFLICT_KINDS:
                     if ok:
                         pair = tuple(sorted((source.id, target.id)))
-                        if pair not in conflicts or rule.severity == "blocking":
+                        if pair not in conflicts or rule.kind == "conflict":
                             conflicts[pair] = rule
                 elif rule.any_of_group_id:
                     groups[rule.any_of_group_id].append(rule)
@@ -244,10 +245,17 @@ def solve(pinned, requested, candidates, rules, bounds, *, resolve, sort, budget
                     unused_alternatives.extend(
                         r for r in group if r.target_mod_id not in selected
                     )
+                elif len(group) == 1 and group[0].target_mod_id in selected:
+                    # Other alternatives may be hidden by access checks. A
+                    # remaining requirement cannot replace an already chosen file.
+                    rule = group[0]
+                    errors.append(
+                        issue("BUILD_MISMATCH", rule, selected[rule.target_mod_id])
+                    )
                 else:
                     pending.append((group, None))
         for rule in conflicts.values():
-            if rule.severity == "blocking":
+            if rule.kind == "conflict":
                 errors.append(issue("CONFLICT", rule, selected[rule.target_mod_id]))
             else:
                 warnings.append(issue("UNSTABLE", rule, selected[rule.target_mod_id]))

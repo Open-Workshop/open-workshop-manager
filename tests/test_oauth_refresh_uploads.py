@@ -1310,7 +1310,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             with self.subTest(first=first):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
-                                      game=None, size_direct=0, size_torrent=0, size_unpacked=None)
+                                      game=None)
                 row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                                       owner_type="mod", owner_id=7, mode="create")
                 build = SimpleNamespace(
@@ -1393,7 +1393,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             with self.subTest(result=result):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
-                                      game=None, size_direct=0, size_torrent=0, size_unpacked=None)
+                                      game=None)
                 row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                                       owner_type="mod", owner_id=7, mode="create",
                                       transfer_url="https://storage.example/transfer/upload",
@@ -1439,7 +1439,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
     def test_dedup_move_conflict_does_not_overwrite_concurrent_success(self) -> None:
         mod = SimpleNamespace(id=7, name="Mod", description=None, public=0,
                               condition=1, source="local", source_id=None,
-                              game=None, size_direct=0, size_torrent=0, size_unpacked=None)
+                              game=None)
         row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
                               owner_type="mod", owner_id=7, mode="create")
         build = SimpleNamespace(
@@ -1730,13 +1730,10 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             description="Old description",
             source="local",
             source_id=None,
-            size_direct=0, size_torrent=0,
-            size_unpacked=None,
             condition=1,
             public=0,
             adult=False,
             date_creation=datetime.datetime(2026, 4, 1, 0, 0, 0),
-            date_update_file=datetime.datetime(2026, 4, 27, 0, 0, 0),
             date_edit=datetime.datetime(2026, 4, 27, 0, 0, 0),
             game=None,
             downloads=0,
@@ -1775,13 +1772,10 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             description="Description",
             source="local",
             source_id=None,
-            size_direct=0, size_torrent=0,
-            size_unpacked=None,
             condition=0,
             public=0,
             adult=False,
             date_creation=datetime.datetime(2026, 4, 1, 0, 0, 0),
-            date_update_file=datetime.datetime(2026, 4, 27, 0, 0, 0),
             date_edit=datetime.datetime(2026, 4, 27, 0, 0, 0),
             game=1,
             downloads=0,

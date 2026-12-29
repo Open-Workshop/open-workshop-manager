@@ -53,7 +53,6 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                         catalog.TagGroup.__table__,
                         catalog.Tag.__table__,
                         catalog.build_tags,
-                        catalog.DependencyGroup.__table__,
                         catalog.BuildRelation.__table__,
                         catalog.UploadJob.__table__,
                         catalog.Resource.__table__,
@@ -81,7 +80,6 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             self.game_id = game.id
             mod = catalog.Mod(
                 name="integration test",
-                size_direct=0, size_torrent=0,
                 condition=1,
                 public=0,
                 source="local",

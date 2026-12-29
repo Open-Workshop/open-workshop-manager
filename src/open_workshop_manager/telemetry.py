@@ -243,12 +243,11 @@ def setup_uptrace_telemetry(app: FastAPI) -> bool:
 
         # The async engines already exist at this point; instrument their sync
         # adapters so database calls appear as spans in request traces.
-        from open_workshop_manager.sql_logic import sql_account, sql_catalog, sql_statistics
+        from open_workshop_manager.sql_logic import sql_account, sql_catalog
 
         SQLAlchemyInstrumentor().instrument(engines=[
             sql_account.async_engine.sync_engine,
             sql_catalog.async_engine.sync_engine,
-            sql_statistics.async_engine.sync_engine,
         ])
 
         fastapi_instrumentor = FastAPIInstrumentor()

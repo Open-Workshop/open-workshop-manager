@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, insert, select, func
+from sqlalchemy import create_engine, event, insert, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -225,7 +225,7 @@ class ModBatchQueryTests(unittest.TestCase):
             with self.subTest(condition=condition, game=game):
                 self.session.execute(
                     insert(catalog.Mod).values(
-                        id=mod_id, name="test", size_direct=0, size_torrent=0, rating=0, condition=condition,
+                        id=mod_id, name="test", rating=0, condition=condition,
                         public=0, source="local", downloads=0, game=game, adult=False,
                     )
                 )
@@ -259,7 +259,7 @@ class ModBatchQueryTests(unittest.TestCase):
         for mod_id, condition in ((10, 0), (11, 1)):
             with self.subTest(condition=condition):
                 self.session.execute(insert(catalog.Mod).values(
-                    id=mod_id, name="test", size_direct=0, size_torrent=0, rating=0, condition=condition,
+                    id=mod_id, name="test", rating=0, condition=condition,
                     public=0, source="local", downloads=0, game=1, adult=False,
                 ))
                 self.session.commit()
@@ -495,7 +495,7 @@ class ModBatchQueryTests(unittest.TestCase):
         catalog.game_genres.create(self.engine)
         with self.engine.begin() as connection:
             for mod_id in (1, 2):
-                connection.exec_driver_sql("INSERT INTO mods (id, name, size_direct, rating, `condition`, public, source, downloads, adult) VALUES (?, 'x', 0, 0, 0, 0, 'local', 0, 0)", (mod_id,))
+                connection.exec_driver_sql("INSERT INTO mods (id, name, rating, `condition`, public, source, downloads, adult) VALUES (?, 'x', 0, 0, 0, 'local', 0, 0)", (mod_id,))
             connection.execute(insert(catalog.Genre), [dict(language="en", id=1, name="Action"), dict(language="en", id=2, name="Strategy")])
             connection.execute(insert(catalog.game_genres), [dict(game_id=1, genre_id=1), dict(game_id=1, genre_id=2), dict(game_id=2, genre_id=2)])
         async def check():
@@ -532,7 +532,7 @@ class ModBatchQueryTests(unittest.TestCase):
         old = datetime.datetime(2020, 1, 1)
         with self.engine.begin() as connection:
             for mod_id in (1, 2):
-                connection.exec_driver_sql("INSERT INTO mods (id, name, size_direct, rating, `condition`, public, source, downloads, adult, date_creation) VALUES (?, 'x', 0, 0, 1, 0, 'local', 0, 0, ?)", (mod_id, old))
+                connection.exec_driver_sql("INSERT INTO mods (id, name, rating, `condition`, public, source, downloads, adult, date_creation) VALUES (?, 'x', 0, 1, 0, 'local', 0, 0, ?)", (mod_id, old))
             connection.execute(insert(catalog.UploadJob), [dict(id="pending", kind="mod_archive", status="created", transfer_url="x", ws_url="x", expires_at=old, owner_id=1, mode="create")])
         async def check():
             with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), patch.object(account, "AsyncSessionLocal", return_value=self.adapter):
@@ -550,7 +550,7 @@ class ModBatchQueryTests(unittest.TestCase):
         catalog.UploadJob.__table__.create(self.engine)
         with self.engine.begin() as connection:
             connection.execute(insert(catalog.Mod).values(
-                id=2, name="draft", size_direct=0, size_torrent=0, rating=0, condition=1, public=0,
+                id=2, name="draft", rating=0, condition=1, public=0,
                 source="local", downloads=0, adult=False,
                 date_creation=datetime.datetime(2020, 1, 1),
             ))
@@ -587,7 +587,7 @@ class ModBatchQueryTests(unittest.TestCase):
                 mods_downloads=0, source="local",
             ))
             connection.execute(insert(catalog.Mod), [
-                dict(id=index, name=name, size_direct=1, size_torrent=1, rating=0, condition=0, public=0,
+                dict(id=index, name=name, rating=0, condition=0, public=0,
                      source="local", downloads=index // 2, game=1 if index <= 3 else 2,
                      adult=index % 2 == 0)
                 for index, name in enumerate(names, 1)
@@ -655,13 +655,30 @@ class ModBatchQueryTests(unittest.TestCase):
         statuses = dict(self.session.execute(select(catalog.UploadJob.id, catalog.UploadJob.status)).all())
         self.assertEqual(statuses, {"abandoned": "failed", "active": "created", "unavailable": "created", "fresh": "created"})
 
+    def _insert_card(self, connection, mid, size, unpacked, *, game=1, public=0, condition=0):
+        connection.execute(insert(catalog.Mod).values(
+            id=mid, name="mod", condition=condition, public=public, game=game,
+            source="local", rating=0, downloads=0, adult=False,
+        ))
+        connection.execute(insert(catalog.ModVersion).values(
+            id=mid, mod_id=mid, game_id=game, name="v", request_id="v",
+            status="published" if not condition else "draft",
+            version_order=None if condition else 1,
+        ))
+        connection.execute(insert(catalog.ModBuild).values(
+            id=mid, mod_id=mid, game_id=game, version_id=mid, request_id="b",
+            status="published" if not condition else "draft",
+            size_direct=size, size_unpacked=unpacked, filename="file.zip",
+            pack_format="zip", file_ref=f"mods/{mid}/file",
+        ))
+
     def test_catalog_statistics_aggregates_including_missing_unpacked_sizes(self):
         catalog.Mod.__table__.create(self.engine)
         with self.engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY)")
             connection.exec_driver_sql("INSERT INTO accounts (id) VALUES (1), (2)")
             for mod_id, condition, size, unpacked in [(1, 0, 12, None), (2, 0, 30, 50), (3, 1, 100, 200)]:
-                connection.exec_driver_sql("INSERT INTO mods (id, name, size_direct, size_unpacked, rating, `condition`, public, source, downloads, adult) VALUES (?, 'x', ?, ?, 0, ?, 0, 'local', 0, 0)", (mod_id, size, unpacked, condition))
+                self._insert_card(connection, mod_id, size, unpacked, condition=condition)
         async def check():
             with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), patch.object(account, "AsyncSessionLocal", return_value=self.adapter):
                 return await api_catalog_statistics.get_catalog_statistics()
@@ -695,7 +712,7 @@ class ModBatchQueryTests(unittest.TestCase):
     def test_mod_list_loads_long_text_only_when_requested(self):
         catalog.Mod.__table__.create(self.engine)
         with self.engine.begin() as connection:
-            connection.exec_driver_sql("INSERT INTO mods (id,name,short_description,description,size_direct,rating,`condition`,public,source,downloads,adult) VALUES (1,'one','short','long text',1,0,0,0,'local',1,0)")
+            connection.exec_driver_sql("INSERT INTO mods (id,name,short_description,description,rating,`condition`,public,source,downloads,adult) VALUES (1,'one','short','long text',0,0,0,'local',1,0)")
         statements = []
         def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
             if statement.lstrip().upper().startswith("SELECT MODS.ID,"):
@@ -747,15 +764,19 @@ class ModBatchQueryTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response.json()["items"], ["https://example.org/2", "https://example.org/1"])
 
-    def test_feed_aggregate_matches_individual_queries_and_empty_results(self):
+    def test_feed_uses_visible_builds_and_handles_empty_results(self):
         catalog.Mod.__table__.create(self.engine)
         with self.engine.begin() as connection:
-            for mod_id, game, public, size, unpacked in [(10, 1, 0, 12, None), (11, 1, 0, 30, 50), (12, 1, 2, 1, 2), (13, 2, 0, 100, 200)]:
-                connection.exec_driver_sql("INSERT INTO mods (id, name, size_direct, size_unpacked, rating, `condition`, public, source, downloads, game, adult) VALUES (?, 'x', ?, ?, 0, 0, ?, 'local', 0, ?, 0)", (mod_id, size, unpacked, public, game))
-        for game in (1, 999):
-            filters = (catalog.Mod.condition == 0, catalog.Mod.public == 0, catalog.Mod.game == game)
-            aggregate = select(func.count(), func.min(catalog.Mod.size_direct), func.max(catalog.Mod.size_direct), func.min(catalog.Mod.size_unpacked), func.max(catalog.Mod.size_unpacked)).where(*filters)
-            actual = tuple(self.session.execute(aggregate).one())
-            original = tuple(self.session.scalar(select(expr).select_from(catalog.Mod).where(*filters)) for expr in (func.count(), func.min(catalog.Mod.size_direct), func.max(catalog.Mod.size_direct), func.min(catalog.Mod.size_unpacked), func.max(catalog.Mod.size_unpacked)))
-            self.assertEqual(actual, original)
-        self.assertEqual(actual, (0, None, None, None, None))
+            self._insert_card(connection, 10, 12, None)
+            self._insert_card(connection, 11, 30, 50)
+            self._insert_card(connection, 12, 1, 2, public=2)
+            self._insert_card(connection, 13, 100, 200, game=2)
+        with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter):
+            client = TestClient(app_main.app)
+            for game, expected in [(1, (2, 12, 30, 50, 50)), (999, (0, None, None, None, None))]:
+                response = client.get("/mods/feed", params={"game": game})
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                direct, unpacked = data["size_direct"], data["size_unpacked"]
+                self.assertEqual((data["count"], direct.get("min"), direct.get("max"),
+                                  unpacked.get("min"), unpacked.get("max")), expected)

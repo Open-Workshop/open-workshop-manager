@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.relations import RelationKind
 
 
 class ApiModel(BaseModel):
@@ -264,14 +265,13 @@ class BuildRelationRead(ReadModel):
     id: int
     build_id: int
     target_mod_id: int
-    kind: Literal["required", "optional", "conflict"]
+    kind: RelationKind
     target_build_id: int | None = None
     any_of_group_id: int | None = None
     lower_version_id: int | None = None
     upper_version_id: int | None = None
     lower_inclusive: bool
     upper_inclusive: bool
-    severity: Literal["blocking", "unstable"] | None = None
     target_load_order: Literal["before", "after"] | None = None
     order_strength: Literal["required", "recommended"] | None = None
     target_build_tag_ids: list[int]

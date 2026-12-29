@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from sqlalchemy import func, select
 
+from open_workshop_manager.mods.versions import with_card_build
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -18,17 +19,21 @@ async def get_catalog_statistics():
     async with catalog.AsyncSessionLocal() as catalog_session:
         mods_count, mods_direct_size, mods_torrent_size, mods_size_unpacked = (
             await catalog_session.execute(
-                select(
-                    func.count(catalog.Mod.id),
-                    func.coalesce(func.sum(catalog.Mod.size_direct), 0),
-                    func.coalesce(func.sum(catalog.Mod.size_torrent), 0),
-                    func.coalesce(func.sum(catalog.Mod.size_unpacked), 0),
+                with_card_build(
+                    select(
+                        func.count(catalog.Mod.id),
+                        func.coalesce(func.sum(catalog.ModBuild.size_direct), 0),
+                        func.coalesce(func.sum(catalog.ModBuild.size_torrent), 0),
+                        func.coalesce(func.sum(catalog.ModBuild.size_unpacked), 0),
+                    ).select_from(catalog.Mod)
                 ).where(catalog.Mod.condition == 0)
             )
         ).one()
 
         resources_size = (
-            await catalog_session.scalar(select(func.coalesce(func.sum(catalog.Resource.size), 0)))
+            await catalog_session.scalar(
+                select(func.coalesce(func.sum(catalog.Resource.size), 0))
+            )
             or 0
         )
 

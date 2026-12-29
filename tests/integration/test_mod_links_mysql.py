@@ -85,8 +85,6 @@ class ModLinksMySQLTests(unittest.IsolatedAsyncioTestCase):
                     catalog.Mod(
                         id=i,
                         name=f"mod {i}",
-                        size_direct=0,
-                        size_torrent=0,
                         rating=0,
                         condition=0,
                         public=0,

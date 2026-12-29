@@ -16,7 +16,6 @@ from open_workshop_manager.limits import LIMITS
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.build_models import (
     BuildEdit,
-    BuildEditRead,
     Id,
     Publish,
     Rename,
@@ -25,10 +24,10 @@ from open_workshop_manager.mods.build_models import (
     VersionRead,
     VersionsPage,
 )
+from open_workshop_manager.mods.relations import CONFLICT_KINDS
 from open_workshop_manager.sql_logic import sql_catalog as db
 from open_workshop_manager.sql_logic.sql_catalog import BuildRelation as R
 from open_workshop_manager.sql_logic.sql_catalog import (
-    DependencyGroup,
     Mod,
 )
 from open_workshop_manager.sql_logic.sql_catalog import ModBuild as B
@@ -116,20 +115,44 @@ def active():
     return (B.status == "published", V.status == "published")
 
 
+def latest_version_id(mod_id):
+    """Release order is independent of file dates and numeric version IDs."""
+    return (
+        select(V.id)
+        .where(V.mod_id == mod_id, V.status == "published")
+        .order_by(V.version_order.desc())
+        .limit(1)
+        .correlate(Mod, B)
+        .scalar_subquery()
+    )
+
+
+def newest_build_first():
+    return B.published_at.desc(), B.id.desc()
+
+
+def card_build_id(mod_id):
+    """Pick one published file for card metadata, filters and statistics."""
+    return (
+        select(B.id)
+        .where(B.version_id == latest_version_id(mod_id), B.status == "published")
+        .order_by(*newest_build_first())
+        .limit(1)
+        .correlate(Mod)
+        .scalar_subquery()
+    )
+
+
+def with_card_build(stmt):
+    return stmt.outerjoin(B, B.id == card_build_id(Mod.id))
+
+
 def latest_builds():
-    """Correlate by mod, never by file creation time or numeric version ID."""
-    last = V.__table__.alias("latest")
+    """Expose all published variants of the same release as the card."""
     return (
         select(B.id, B.mod_id, V.version_order)
         .join(V, V.id == B.version_id)
-        .where(
-            *active(),
-            V.version_order
-            == select(func.max(last.c.version_order))
-            .where(last.c.mod_id == B.mod_id, last.c.status == "published")
-            .correlate(B)
-            .scalar_subquery(),
-        )
+        .where(B.status == "published", B.version_id == latest_version_id(B.mod_id))
         .subquery()
     )
 
@@ -206,7 +229,7 @@ async def read_rules(session, request, build_ids, *, editor=False):
         session, relation_tags, relation_tags.c.relation_id, [r.id for r, _ in rows]
     )
     visible_groups = Counter(
-        r.any_of_group_id
+        (r.build_id, r.any_of_group_id)
         for r, _ in rows
         if r.target_mod_id in visible and r.any_of_group_id
     )
@@ -220,7 +243,11 @@ async def read_rules(session, request, build_ids, *, editor=False):
             for c in R.__table__.columns
             if c.name not in ("game_id", "mod_id")
         }
-        if not editor and r.any_of_group_id and visible_groups[r.any_of_group_id] < 2:
+        if (
+            not editor
+            and r.any_of_group_id
+            and visible_groups[r.build_id, r.any_of_group_id] < 2
+        ):
             item["any_of_group_id"] = None
         item["target_build_tag_ids"] = tags[r.id]
         if editor and public == 2:
@@ -438,8 +465,10 @@ async def validate_rules(session, b, rules):
             invalid("Reversed range.")
         if groups[r.any_of_group_id] == 1:
             r.any_of_group_id = None
+        # A given target scope can have one dependency and one conflict rule.
+        # Required/optional and blocking/warning are mutually exclusive pairs.
         key = (
-            r.kind,
+            r.kind in CONFLICT_KINDS,
             r.any_of_group_id,
             r.target_mod_id,
             r.target_build_id,
@@ -457,22 +486,13 @@ async def validate_rules(session, b, rules):
 async def replace_rules(session, b, rules):
     await validate_rules(session, b, rules)
     await session.execute(delete(R).where(R.build_id == b.id))
-    await session.execute(
-        delete(DependencyGroup).where(DependencyGroup.build_id == b.id)
-    )
-    groups = {}
-    for key in sorted({r.any_of_group_id for r in rules if r.any_of_group_id}):
-        groups[key] = DependencyGroup(build_id=b.id)
-        session.add(groups[key])
-    await session.flush()
     rows = []
     for r in rules:
         row = R(
             build_id=b.id,
             mod_id=b.mod_id,
             game_id=b.game_id,
-            any_of_group_id=groups[r.any_of_group_id].id if r.any_of_group_id else None,
-            **r.model_dump(exclude={"any_of_group_id", "target_build_tag_ids"}),
+            **r.model_dump(exclude={"target_build_tag_ids"}),
         )
         session.add(row)
         rows.append(row)
@@ -487,10 +507,10 @@ async def replace_rules(session, b, rules):
 
 
 @router.patch(
-    "/builds/{build_id}", response_model=BuildEditRead, summary="Update mod build"
+    "/builds/{build_id}", response_model=BuildDetail, summary="Update mod build"
 )
 async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildEdit):
-    """Replace the supplied tag list and/or complete rules atomically. Group keys are local to this payload."""
+    """Replace tags and/or rules atomically. Alternative group IDs are local to this build."""
     rights = []
     if payload.tag_ids is not None:
         rights.append("tags")
@@ -565,27 +585,13 @@ async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildE
         await session.flush()
         updated = (await _build_details(session, request, [b], editor=True))[0]
         await session.commit()
-        return {
-            **updated,
-            "warnings": [
-                {"code": "PRIVATE_TARGET", "mod_id": m.id}
-                for m in mods
-                if m.id != mod_id and m.public == 2
-            ],
-        }
+        return updated
 
 
 async def refresh_card(session, mod):
-    """Update the cached sizes and publication counters under the mod lock."""
+    """Update publication counters and notify consumers under the mod lock."""
     await session.flush()
-    current = await session.scalar(
-        select(B)
-        .join(V, V.id == B.version_id)
-        .where(B.mod_id == mod.id, *active())
-        .order_by(V.version_order.desc(), B.published_at.desc(), B.id.desc())
-        .limit(1)
-    )
-    if current is None:
+    if await session.scalar(select(card_build_id(mod.id))) is None:
         invalid(
             "The last available build cannot be withdrawn. Publish a replacement or delete the mod."
         )
@@ -609,10 +615,6 @@ async def refresh_card(session, mod):
         if is_listed(mod.condition, mod.public):
             await adjust_author_counts(session, mod.id, 1)
         await adjust_game_mod_count(session, mod.game, 1)
-    mod.size_direct = current.size_direct
-    mod.size_torrent = current.size_torrent
-    mod.size_unpacked = current.size_unpacked
-    mod.date_update_file = current.published_at
     await mod_events.enqueue_mod_event(
         session,
         mod_events.MOD_EVENT_ADDED if first else mod_events.MOD_EVENT_CHANGED,

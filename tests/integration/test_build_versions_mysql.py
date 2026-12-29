@@ -3,17 +3,20 @@
 import asyncio
 import os
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI
+from migration_scripts import backfill_builds_size_unpacked as backfill
+from migration_scripts import mod_versions as migration
 from sqlalchemy import inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from migration_scripts import mod_versions as migration
 from open_workshop_manager import standarts, tools
+from open_workshop_manager.app import api_catalog_statistics
 from open_workshop_manager.modpacks import api_modpack
 from open_workshop_manager.mods import api_mod, api_mod_build, versions
 from open_workshop_manager.sql_logic import sql_catalog as db
@@ -65,7 +68,6 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
                         id=mid,
                         game=1,
                         name=f"Mod {mid}",
-                        size_direct=10,
                         condition=int(mid == 3),
                         public=0,
                         source="local",
@@ -267,7 +269,6 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
         await self.file(1, "second")
         url = f"/mods/1/builds/{original}"
         updated = await self.call("PATCH", url, {"tag_ids": [1]})
-        self.assertEqual(updated.pop("warnings"), [])
         self.assertEqual(updated, await self.call("GET", url))
         self.assertEqual(
             (await self.call("GET", location.split("?")[0]))["builds"], [updated]
@@ -509,9 +510,208 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
             reverse = api_mod._filter_builds(q, False, {}, {}, {2})
             self.assertEqual(set(await session.scalars(reverse)), {2})
 
+    async def test_card_sizes_and_dates_follow_one_published_build(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        first, original = await self.file(1, "original")
+        _, current = await self.file(1, "current", version=first)
+        _, backfill = await self.file(1, "backfill", before=first)
+        _, other = await self.file(2, "other")
+        _, draft = await self.file(3, "draft", publish=False)
+        async with self.sessions.begin() as session:
+            for bid, value in [
+                (original, 10),
+                (current, 30),
+                (backfill, 50),
+                (other, 20),
+                (draft, 80),
+            ]:
+                build = await session.get(db.ModBuild, bid)
+                build.size_direct = value
+                build.size_torrent = value - 1
+                build.size_unpacked = value + 1
+                if bid != draft:
+                    build.published_at = datetime(2026, 1, 1, 0, 0, value)
+        with (
+            patch.object(
+                api_mod, "_load_mod_vote_state", AsyncMock(return_value=(None, 0))
+            ),
+            patch.object(api_mod, "_load_mod_vote_counts", AsyncMock(return_value={})),
+        ):
+            keys = ("size_direct", "size_torrent", "size_unpacked", "file_updated_at")
+
+            def meta(card):
+                return tuple(card.get(k) for k in keys)
+
+            card = await self.call("GET", "/mods/1?include=dates&include=builds")
+            self.assertEqual(meta(card), (30, 29, 31, "2026-01-01T00:00:30"))
+            self.assertEqual(card["builds"][0]["id"], current)
+            self.assertEqual(meta(await self.call("GET", "/mods/3")), (None,) * 4)
+            for sort in [
+                "size_direct",
+                "size_torrent",
+                "size_unpacked",
+                "file_updated_at",
+            ]:
+                page = await self.call("GET", f"/mods?sort=-{sort}&include=dates")
+                self.assertEqual([m["id"] for m in page["items"]], [1, 2])
+                self.assertEqual(meta(page["items"][0]), meta(card))
+            for sizes in [
+                "size_direct_min=30&size_direct_max=40",
+                "size_torrent_min=29",
+                "size_unpacked_min=31",
+            ]:
+                page = await self.call("GET", "/mods?" + sizes)
+                self.assertEqual(page["pagination"]["total"], 1)
+                self.assertEqual([m["id"] for m in page["items"]], [1])
+            self.assertEqual(
+                (await self.call("GET", "/mods/feed"))["size_direct"],
+                {"min": 20, "max": 30},
+            )
+            account_session = AsyncMock()
+            account_session.__aenter__.return_value.scalar.return_value = 1
+            with patch.object(
+                api_catalog_statistics.account,
+                "AsyncSessionLocal",
+                return_value=account_session,
+            ):
+                stats = await api_catalog_statistics.get_catalog_statistics()
+            self.assertEqual(stats["mods_count"], 2)
+            self.assertEqual(stats["database_size_direct_bytes"], 50)
+            self.assertEqual(stats["database_size_torrent_bytes"], 48)
+            self.assertEqual(stats["database_size_unpacked_bytes"], 52)
+            await self.call("POST", f"/mods/1/builds/{current}/withdraw")
+            self.assertEqual(
+                meta(await self.call("GET", "/mods/1")),
+                (10, 9, 11, "2026-01-01T00:00:10"),
+            )
+            self.assertEqual(
+                (await self.call("GET", "/mods/feed"))["size_direct"],
+                {"min": 10, "max": 20},
+            )
+
+    async def test_unpack_backfill_targets_a_specific_published_file(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        v, first = await self.file(1, "first")
+        _, second = await self.file(1, "second", version=v)
+        _, draft = await self.file(1, "draft", version=v, publish=False)
+        async with self.sessions.begin() as s:
+            build = await s.get(db.ModBuild, second)
+            ref = build.file_ref
+            build.size_unpacked = None
+            (await s.get(db.ModBuild, draft)).size_unpacked = None
+        self.assertEqual(await backfill.load_builds(0), [(second, ref)])
+        updated = await backfill.flush_updates(
+            [{"id": bid, "size_unpacked": 333} for bid in (first, second, draft)],
+            dry_run=False,
+        )
+        self.assertEqual(updated, 1)
+        async with self.sessions() as s:
+            self.assertEqual((await s.get(db.ModBuild, first)).size_unpacked, 120)
+            self.assertEqual((await s.get(db.ModBuild, second)).size_unpacked, 333)
+            self.assertIsNone((await s.get(db.ModBuild, draft)).size_unpacked)
+
+    async def test_unstable_is_not_a_dependency_or_a_blocker(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        _, a = await self.file(1, "a")
+        _, b = await self.file(2, "b")
+        path = f"/mods/1/builds/{a}"
+        warning = dict(kind="unstable", target_mod_id=2)
+        edited = await self.call("PATCH", path, {"relations": [warning]})
+        self.assertEqual(edited, await self.call("GET", path + "?editor=true"))
+        self.assertEqual(edited["relations"][0]["kind"], "unstable")
+        self.assertNotIn("severity", edited["relations"][0])
+        for kinds in (("conflict", "unstable"), ("required", "optional")):
+            await self.call(
+                "PATCH",
+                path,
+                {"relations": [dict(warning, kind=kind) for kind in kinds]},
+                409,
+            )
+        await self.call(
+            "PATCH",
+            path,
+            {"relations": [dict(warning, kind="conflict", severity="unstable")]},
+            422,
+        )
+        report = await self.call(
+            "POST", "/mods/build/check", dict(game_id=1, build_ids=[a, b])
+        )
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual([w["code"] for w in report["warnings"]], ["UNSTABLE"])
+        await self.call(
+            "PUT",
+            "/modpacks/1/mods",
+            dict(items=[dict(mod_id=1, build_id=a), dict(mod_id=2, build_id=b)]),
+        )
+        async with self.sessions() as s:
+            q = select(db.Mod.id).where(db.Mod.id == 1)
+            self.assertEqual(
+                await s.scalar(api_mod._filter_builds(q, True, {}, {}, {2})), 1
+            )
+            self.assertIsNone(
+                await s.scalar(
+                    api_mod._filter_builds(q, False, {"any": {2}}, {}, set())
+                )
+            )
+
+    async def test_alternative_groups_are_local_to_each_build(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db.Base.metadata.create_all)
+        version, a = await self.file(1, "a")
+        _, b = await self.file(1, "b", version=version)
+        _, lib = await self.file(2, "lib")
+        async with self.sessions.begin() as s:
+            (await s.get(db.Mod, 3)).public = 2
+        _, extra = await self.file(3, "extra")
+        links = [
+            dict(
+                kind="required",
+                target_mod_id=mid,
+                target_build_id=bid,
+                any_of_group_id=7,
+            )
+            for mid, bid in [(2, lib), (3, extra)]
+        ]
+        for bid in (a, b):
+            path = f"/mods/1/builds/{bid}"
+            edited = await self.call("PATCH", path, {"relations": links})
+            self.assertEqual(edited, await self.call("GET", path + "?editor=true"))
+            self.assertNotIn("warnings", edited)
+            self.assertEqual(edited["relations"][1]["warning"], "PRIVATE_TARGET")
+            self.assertEqual(
+                [r["any_of_group_id"] for r in edited["relations"]], [7, 7]
+            )
+        self.hidden = {3}
+        data = await self.call("GET", f"/mods/1/versions/{version}")
+        self.assertEqual(len(data["builds"]), 2)
+        for build in data["builds"]:
+            self.assertEqual(len(build["relations"]), 1)
+            self.assertIsNone(build["relations"][0]["any_of_group_id"])
+
+    async def test_startup_rejects_partially_updated_catalog(self):
+        async with self.engine.begin() as c:
+            await c.run_sync(db._initialize_catalog)
+            for table, field in (
+                ("mods", "size_direct"),
+                ("mod_build_relations", "severity"),
+            ):
+                await c.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {field} INT")
+                with self.assertRaisesRegex(RuntimeError, "offline mod_versions"):
+                    await c.run_sync(db._initialize_catalog)
+                await c.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {field}")
+            await c.run_sync(db._initialize_catalog)
+
     async def test_offline_migration(self):
         async with self.engine.connect() as c:
             for sql in (
+                "ALTER TABLE mods ADD COLUMN size_direct BIGINT, ADD COLUMN size_torrent BIGINT, "
+                "ADD COLUMN size_unpacked BIGINT, ADD COLUMN date_update_file DATETIME, "
+                "ADD INDEX ix_mods_feed_bounds (`condition`,public,game,size_direct,size_torrent,size_unpacked)",
+                "UPDATE mods SET size_direct=10, size_torrent=9, size_unpacked=20, "
+                "date_update_file='2026-03-01 12:34:56' WHERE `condition`=0",
                 "CREATE TABLE unity_mods_dependencies(mod_id INT, dependence INT, optional BOOL)",
                 "CREATE TABLE unity_mods_conflicts(mod_id INT, conflict INT)",
                 "CREATE TABLE modpacks_and_mods(modpack_id INT,mod_id INT,sort_order INT,auto_added BOOL,PRIMARY KEY(modpack_id,mod_id))",
@@ -548,6 +748,15 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
                 await c.run_sync(migration.migrate)
             await c.run_sync(migration.rollback)
             self.assertEqual(
+                (
+                    await c.exec_driver_sql(
+                        "SELECT size_direct,size_torrent,size_unpacked,DATE_FORMAT(date_update_file,'%%H:%%i:%%s') "
+                        "FROM mods WHERE id=1"
+                    )
+                ).one(),
+                (10, 9, 20, "12:34:56"),
+            )
+            self.assertEqual(
                 (await c.exec_driver_sql("SELECT * FROM modpacks_and_mods")).all(),
                 [(1, 1, 0, 1)],
             )
@@ -559,14 +768,49 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
             for change in (
                 "UPDATE modpacks_and_mods SET sort_order=3",
                 "UPDATE mod_build_relations SET kind='optional' WHERE kind='required'",
-                "UPDATE mod_build_relations SET severity='unstable' WHERE kind='conflict'",
+                "UPDATE mod_build_relations SET kind='unstable' WHERE kind='conflict'",
                 "UPDATE mod_builds SET file_ref='moved' WHERE mod_id=1",
+                "UPDATE mod_builds SET size_unpacked=55 WHERE mod_id=1",
+                "UPDATE mod_builds SET published_at=NULL WHERE mod_id=1",
             ):
                 await c.exec_driver_sql(change)
                 with self.assertRaisesRegex(RuntimeError, "Migration mismatch"):
                     await c.run_sync(migration.finalize)
                 await c.rollback()
+
+            def interrupt_cleanup(conn):
+                execute = conn.exec_driver_sql
+
+                def stop_after_alter(sql, *args, **kwargs):
+                    if sql.startswith(f"DROP TABLE {migration.MARKER},"):
+                        raise RuntimeError("Simulated interruption")
+                    return execute(sql, *args, **kwargs)
+
+                with patch.object(
+                    conn, "exec_driver_sql", side_effect=stop_after_alter
+                ):
+                    migration.finalize(conn)
+
+            with self.assertRaisesRegex(RuntimeError, "Simulated interruption"):
+                await c.run_sync(interrupt_cleanup)
+            with self.assertRaisesRegex(RuntimeError, "Finalization started"):
+                await c.run_sync(migration.rollback)
+            with self.assertRaises(RuntimeError):
+                await c.run_sync(db._initialize_catalog)
             await c.run_sync(migration.finalize)
+            columns = await c.run_sync(lambda s: inspect(s).get_columns("mods"))
+            self.assertFalse(
+                set(migration.FILE_COLUMNS) & {col["name"] for col in columns}
+            )
+            self.assertEqual(
+                (
+                    await c.exec_driver_sql(
+                        "SELECT size_direct,size_torrent,size_unpacked,DATE_FORMAT(published_at,'%%H:%%i:%%s') "
+                        "FROM mod_builds WHERE id=1"
+                    )
+                ).one(),
+                (10, 9, 20, "12:34:56"),
+            )
             await c.run_sync(db._initialize_catalog)
             with self.assertRaises(RuntimeError):
                 await c.run_sync(migration.rollback)

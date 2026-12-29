@@ -25,7 +25,10 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
                 or url.database != "ow_test_modsearch_api"):
             self.fail("test requires the local isolated ow_test_modsearch_api database")
         self.engine = create_async_engine(url)
-        self.tables = [catalog.Game.__table__, catalog.Mod.__table__]
+        self.tables = [
+            catalog.Game.__table__, catalog.Mod.__table__,
+            catalog.ModVersion.__table__, catalog.ModBuild.__table__,
+        ]
         async with self.engine.begin() as conn:
             if await conn.run_sync(lambda sync: inspect(sync).get_table_names()):
                 self.fail("MySQL test database must be empty")
@@ -40,7 +43,7 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
             names = ["Mod Alpha", "another mod", "Мод", "mod_foo", "mod%bar", "Café", "nothing"]
             for index, name in enumerate(names, 1):
                 session.add(catalog.Mod(id=index, name=name, short_description=f"description {index}",
-                                        size_direct=1, size_torrent=1, rating=0, condition=0, public=0, source="local",
+                                        rating=0, condition=0, public=0, source="local",
                                         downloads=index // 2, game=1 if index <= 4 else 2,
                                         adult=index % 2 == 0))
 

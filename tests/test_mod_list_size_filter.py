@@ -115,6 +115,10 @@ class _RecordingSession:
             and getattr(selected_columns[0], "name", None) == "id"
         ):
             return _DummyResult([int(getattr(row, "id", row)) for row in self.rows])
+        if [c.get("entity") for c in getattr(stmt, "column_descriptions", ())] == [
+            common_tools.catalog.Mod, common_tools.catalog.ModBuild
+        ]:
+            return _DummyResult([(row, row.card_build) for row in self.rows])
         return _DummyResult(self.rows)
 
     async def get(self, *args, **kwargs) -> object | None:
@@ -179,11 +183,13 @@ def _mod(
         condition=condition,
         downloads=downloads,
         rating=rating,
-        size_direct=size,
-        size_torrent=size // 2,
-        size_unpacked=size_unpacked,
+        card_build=types.SimpleNamespace(
+            size_direct=size,
+            size_torrent=size // 2,
+            size_unpacked=size_unpacked,
+            published_at=datetime.datetime(2026, 4, 27, 12, 5, 0),
+        ) if condition == 0 else None,
         date_creation=datetime.datetime(2026, 4, 27, 12, 0, 0),
-        date_update_file=datetime.datetime(2026, 4, 27, 12, 5, 0),
         date_edit=datetime.datetime(2026, 4, 27, 12, 10, 0),
     )
 
@@ -596,8 +602,15 @@ class ModListSizeFilterTests(unittest.TestCase):
             self.assertIn("not (exists", sql)
             self.assertIn("mod_build_relations.build_id =", sql)
             self.assertIn("mods.game = 1", sql)
-        self.assertNotIn("limit", str(session.scalar_statements[0]).lower())
-        self.assertIn("limit", str(session.execute_statements[0]).lower())
+        # LIMIT 1 selects the latest release inside both queries. Only the
+        # result page may carry the requested pagination limit and offset.
+        count, page = [
+            str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
+            for stmt in (session.scalar_statements[0], session.execute_statements[0])
+        ]
+        self.assertNotIn("limit 20", count)
+        self.assertNotIn("offset 20", count)
+        self.assertIn("limit 20 offset 20", page)
 
     def test_mod_list_treats_bare_dependency_as_any(self) -> None:
         bare_session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -724,8 +737,9 @@ class ModListSizeFilterTests(unittest.TestCase):
         ).lower()
         self.assertIn("mod_build_relations", count_sql)
         self.assertIn("mod_build_relations", list_sql)
-        self.assertIn("blocking", count_sql)
-        self.assertIn("blocking", list_sql)
+        for sql in (count_sql, list_sql):
+            self.assertIn("kind = 'conflict'", sql)
+            self.assertNotIn("severity", sql)
         self.assertIn("8", count_sql)
         self.assertIn("9", count_sql)
         self.assertIn("8", list_sql)

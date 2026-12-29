@@ -54,7 +54,9 @@ def run(files, links, *, available=(), sort=False, budget=None):
         dict(kind="conflict", order_strength="required", target_load_order="after"),
         dict(target_load_order="before"),
         dict(order_strength="recommended"),
-        dict(severity="unstable"),
+        dict(kind="conflict", severity="unstable"),
+        dict(kind="unstable", any_of_group_id=1),
+        dict(kind="unstable", target_load_order="before", order_strength="required"),
         dict(target_build_id=2, lower_version_id=3),
         dict(target_build_id=2, target_build_tag_ids=[3]),
         dict(lower_inclusive=True),
@@ -74,6 +76,13 @@ def test_build_specific_repair_and_optional():
     conflict = rule(kind="conflict", target_build_id=B.id)
     assert run([A, ALT], [conflict])["status"] == "ok"
     assert run([B, A], [conflict])["status"] == "invalid"
+
+
+def test_hidden_alternative_cannot_replace_a_pinned_build():
+    remaining = rule(any_of_group_id=3, target_build_id=B.id)
+    report = run([A, ALT], [remaining], available=[B])
+    assert report["status"] == "invalid"
+    assert report["errors"][0]["code"] == "BUILD_MISMATCH"
 
 
 def test_intersect_all_constraints_on_one_build():
@@ -132,7 +141,7 @@ def test_backtrack_conflicting_transitive_dependency():
 
 
 def test_warnings_respect_pins_and_strongest_conflict():
-    warn = rule(kind="conflict", severity="unstable", target_build_id=B.id)
+    warn = rule(kind="unstable", target_build_id=B.id)
     assert run([A], [rule(), warn], available=[B, ALT])["added"] == [ALT.id]
     result = run([A, B], [warn], available=[ALT])
     assert result["status"] == "ok" and result["warnings"][0]["code"] == "UNSTABLE"
