@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from open_workshop_manager import permissions, standarts, tools
 from open_workshop_manager.api_helpers import make_list_response
-from open_workshop_manager.api_models import ApiModel, ListResponse, ReadModel
+from open_workshop_manager.api_models import ApiModel, ListResponse, PermissionChanges, ReadModel
 from open_workshop_manager.sql_logic import sql_account as account
 
 router = APIRouter()
@@ -29,7 +29,7 @@ class RightsSetCreate(ApiModel):
 
 class RightsSetPatch(ApiModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    permissions: str | None = None
+    permissions: PermissionChanges | None = None
 
 
 class PermissionDefinitionCreate(ApiModel):
@@ -203,9 +203,10 @@ async def patch_rights_set(
                 detail="Rights set not found.", instance=str(request.url)
             )
         if "permissions" in data:
-            data["permissions"] = await _validated(
-                session, data["permissions"], request
-            )
+            try:
+                data["permissions"] = await permissions.apply_changes(session, row.permissions, payload.permissions)
+            except ValueError as exc:
+                raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
         for key, value in data.items():
             setattr(row, key, value)
         try:

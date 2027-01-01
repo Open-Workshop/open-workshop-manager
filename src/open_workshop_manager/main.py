@@ -55,7 +55,7 @@ CLEANUP_INTERVAL_SECONDS = 600
 CLEANUP_STALE_SECONDS = 2 * 60 * 60
 # A created job may be waiting in Storage or processing after its browser
 # disconnected. Deleting it based on the JWT expiry can lose a real upload.
-UPLOAD_JOB_CLEANUP_STATUSES = {"failed", "completed"}
+UPLOAD_JOB_CLEANUP_STATUSES = {"failed", "completed", "expired"}
 _cleanup_task: asyncio.Task | None = None
 _provider_avatar_task: asyncio.Task | None = None
 _game_deletion_task: asyncio.Task | None = None
@@ -80,7 +80,7 @@ async def _cleanup_stale_mods_once() -> None:
                 ~select(catalog.ModBuild.id)
                 .where(
                     catalog.ModBuild.mod_id == catalog.Mod.id,
-                    catalog.ModBuild.status == "draft",
+                    catalog.ModBuild.status.in_(("staging", "draft")),
                 )
                 .exists()
             )
@@ -104,6 +104,16 @@ async def _cleanup_stale_mods_once() -> None:
 
 
 async def _cleanup_expired_upload_jobs_once() -> None:
+    build = catalog.ModBuild
+    has_settings = or_(
+        select(catalog.build_tags.c.build_id)
+        .where(catalog.build_tags.c.build_id == build.id).exists(),
+        select(catalog.BuildRelation.id)
+        .where(catalog.BuildRelation.build_id == build.id).exists(),
+    )
+    staging = select(build.id).where(
+        build.job_id == catalog.UploadJob.id, build.status == "staging"
+    )
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(
         seconds=CLEANUP_STALE_SECONDS
     )
@@ -113,6 +123,9 @@ async def _cleanup_expired_upload_jobs_once() -> None:
             .where(catalog.UploadJob.expires_at.is_not(None))
             .where(catalog.UploadJob.expires_at < cutoff)
             .where(catalog.UploadJob.status.in_(UPLOAD_JOB_CLEANUP_STATUSES))
+            # Configured builds can be waiting indefinitely. Don't load their
+            # old credentials into memory on every cleanup pass.
+            .where(~staging.where(has_settings).exists())
         )
         stale_jobs = list(stale_result.scalars().all())
 
@@ -139,27 +152,33 @@ async def _cleanup_expired_upload_jobs_once() -> None:
                     or_(catalog.Resource.url == "", catalog.Resource.url.is_(None)),
                 )
             )
-        failed_archives = [
+        abandoned = [
             job.id
             for job in stale_jobs
-            if job.kind == "mod_archive" and job.status == "failed"
+            if job.kind == "mod_archive" and job.status in ("expired", "failed")
         ]
-        if failed_archives:
+        if abandoned:
+            # Decide under the build lock used by PATCH. Saved fields belong
+            # to the editor, independently of the temporary archive.
             await session.execute(
-                delete(catalog.ModBuild).where(
-                    catalog.ModBuild.job_id.in_(failed_archives),
-                    catalog.ModBuild.status == "staging",
-                )
+                delete(build).where(
+                    build.job_id.in_(abandoned), build.status == "staging", ~has_settings,
+                ).execution_options(synchronize_session=False)
             )
-        await session.execute(
-            delete(catalog.UploadJob).where(catalog.UploadJob.id.in_(stale_ids))
+        cleanup = delete(catalog.UploadJob).where(
+            catalog.UploadJob.id.in_(stale_ids),
+            catalog.UploadJob.status.in_(UPLOAD_JOB_CLEANUP_STATUSES),
         )
+        if abandoned:
+            # The editor needs the old job id to restart on the same build.
+            cleanup = cleanup.where(~staging.exists())
+        await session.execute(cleanup.execution_options(synchronize_session=False))
         await session.commit()
 
     for upload_id in stale_ids:
         upload_api.UPLOAD_JOBS.pop(upload_id, None)
 
-    logger.info("Cleanup expired upload jobs deleted count=%s", len(stale_ids))
+    logger.info("Checked expired upload jobs count=%s", len(stale_ids))
 
 
 async def _retire_abandoned_upload_jobs_once() -> None:
@@ -198,7 +217,8 @@ async def _retire_abandoned_upload_jobs_once() -> None:
                     continue
                 if not await tools.storage_retire_abandoned_job(str(job_id)):
                     continue
-                job.status = "failed"
+                # Only Loader can confirm the old ticket cannot be used again.
+                job.status = "expired" if job.kind == "mod_archive" else "failed"
                 await session.commit()
                 upload_api.UPLOAD_JOBS.pop(str(job_id), None)
         except Exception:

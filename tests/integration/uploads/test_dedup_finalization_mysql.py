@@ -47,6 +47,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                         catalog.Mod.__table__,
                         catalog.ModVersion.__table__,
                         catalog.ModBuild.__table__,
+                        catalog.search_builds,
                         catalog.Modpack.__table__,
                         catalog.modpacks_and_mods,
                         catalog.mods_tags,
@@ -101,7 +102,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 job_id=self.job_id,
                 filename="x.zip",
                 pack_format="zip",
-                file_ref=self.job_id,
+                file_ref=f"mods/{mod.id}/builds/{self.job_id}",
                 request_id="b1",
             )
             session.add(build)
@@ -124,9 +125,20 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                     owner_type="mod",
                     owner_id=mod.id,
                     mode="create",
+                    build_id=build.id,
+                    request_id=build.request_id,
+                    pack_format=build.pack_format,
+                    filename=build.filename,
                 )
             )
             await session.commit()
+        self.receipt = {
+            "direct_bytes": 321,
+            "torrent_bytes": 321,
+            "unpacked_bytes": 654,
+            "content_hash": "a" * 64,
+            "final_path": f"archive/mods/{self.mod_id}/builds/{self.job_id}",
+        }
         self.payload = {
             "job_id": self.job_id,
             "mod_id": self.mod_id,
@@ -182,7 +194,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             if count == 2:
                 ready.set()
             await asyncio.wait_for(ready.wait(), timeout=10)
-            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
+            return 200, self.receipt, True
 
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
@@ -260,7 +272,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
         async def move(**_kwargs):
             move_started.set()
             await asyncio.wait_for(release.wait(), 5)
-            return 200, {"direct_bytes": 321, "torrent_bytes": 321, "unpacked_bytes": 654}, True
+            return 200, self.receipt, True
 
         with (
             patch.object(api_uploads.catalog, "AsyncSessionLocal", self.sessions),
@@ -311,17 +323,7 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 api_uploads.tools,
                 "storage_job_move",
-                AsyncMock(
-                    return_value=(
-                        200,
-                        {
-                            "direct_bytes": 321,
-                            "torrent_bytes": 321,
-                            "unpacked_bytes": 654,
-                        },
-                        True,
-                    )
-                ),
+                AsyncMock(return_value=(200, self.receipt, True)),
             ),
             patch.object(versions.mod_events, "_enabled", return_value=True),
         ):
@@ -563,7 +565,8 @@ class DedupFinalizationMySQLTests(unittest.IsolatedAsyncioTestCase):
                 result = await api_uploads._handle_dedup_image_completion(
                     self.request, payload, image_job
                 )
-            self.assertEqual(result.status_code, 202)
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn("retry-after", result.headers)
             async with self.sessions() as session:
                 self.assertEqual(
                     (await session.get(catalog.UploadJob, image_job)).status, "failed"

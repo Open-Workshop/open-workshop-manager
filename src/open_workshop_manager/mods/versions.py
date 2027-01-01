@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from datetime import datetime
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
+from pydantic import ValidationError
 from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import delete, func, insert, select, text
 
@@ -13,17 +14,29 @@ from open_workshop_manager import mod_events, standarts, tools
 from open_workshop_manager.api_models import BuildDetail, BuildRead
 from open_workshop_manager.games.mod_counts import adjust_game_mod_count
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods import catalog_search
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
+from open_workshop_manager.mods.build_lifecycle import (
+    require_idle_file,
+    require_unreferenced,
+)
 from open_workshop_manager.mods.build_models import (
     BuildEdit,
+    BuildEdited,
+    Rule,
+    FileLookup,
     Id,
     Publish,
     Rename,
+    ResolvedFile,
     VersionCreate,
     VersionDetail,
     VersionRead,
     VersionsPage,
 )
+from open_workshop_manager.mods.build_sizes import LISTED, PUBLISHED, BuildSizes, select_files
+from open_workshop_manager.mods.file_deletion import retire_file
+from open_workshop_manager.mods.filenames import archive_format, archive_suffix
 from open_workshop_manager.mods.relations import CONFLICT_KINDS
 from open_workshop_manager.sql_logic import sql_catalog as db
 from open_workshop_manager.sql_logic.sql_catalog import BuildRelation as R
@@ -36,6 +49,11 @@ from open_workshop_manager.sql_logic.sql_catalog import (
     build_tags,
     relation_tags,
 )
+
+RelationLimit = Annotated[
+    int | None,
+    Query(ge=1, le=50, description="Preview up to this many public targets per category with totals. Omit for complete rules."),
+]
 
 BUILD_ERRORS: dict[int | str, dict[str, Any]] = {
     401: standarts.UNAUTHORIZED_RESPONSE_SPEC,
@@ -112,49 +130,21 @@ async def owned(session, model, key, mod_id):
 
 
 def active():
-    return (B.status == "published", V.status == "published")
-
-
-def latest_version_id(mod_id):
-    """Release order is independent of file dates and numeric version IDs."""
-    return (
-        select(V.id)
-        .where(V.mod_id == mod_id, V.status == "published")
-        .order_by(V.version_order.desc())
-        .limit(1)
-        .correlate(Mod, B)
-        .scalar_subquery()
-    )
-
-
-def newest_build_first():
-    return B.published_at.desc(), B.id.desc()
+    return PUBLISHED
 
 
 def card_build_id(mod_id):
-    """Pick one published file for card metadata, filters and statistics."""
+    current = db.search_builds.c
     return (
-        select(B.id)
-        .where(B.version_id == latest_version_id(mod_id), B.status == "published")
-        .order_by(*newest_build_first())
-        .limit(1)
+        select(current.build_id)
+        .where(current.mod_id == mod_id, current.priority == 1)
         .correlate(Mod)
         .scalar_subquery()
     )
 
 
 def with_card_build(stmt):
-    return stmt.outerjoin(B, B.id == card_build_id(Mod.id))
-
-
-def latest_builds():
-    """Expose all published variants of the same release as the card."""
-    return (
-        select(B.id, B.mod_id, V.version_order)
-        .join(V, V.id == B.version_id)
-        .where(B.status == "published", B.version_id == latest_version_id(B.mod_id))
-        .subquery()
-    )
+    return stmt.outerjoin(B, (B.mod_id == Mod.id) & (B.id == card_build_id(Mod.id)))
 
 
 def version_view(v):
@@ -177,7 +167,7 @@ def build_view(b):
             "version_id",
             "filename",
             "status",
-            "supersedes_id",
+            "file_replaced_at",
             "pack_format",
             "content_hash",
             "size_direct",
@@ -212,27 +202,76 @@ async def visible_targets(request, ids):
     return allowed
 
 
-async def read_rules(session, request, build_ids, *, editor=False):
+async def _catalog_preview(session, build_ids, limit):
+    # Preview only links whose targets can appear in the public catalog.
+    # Work with narrow columns, then load tags and version names for the preview only.
+    counts = {bid: dict(required=0, optional=0, conflicts=0, requirements=0) for bid in build_ids}
+    rows = await session.execute(
+        select(R.id, R.build_id, R.kind, R.target_mod_id, R.any_of_group_id)
+        .join(Mod, Mod.id == R.target_mod_id)
+        .where(R.build_id.in_(build_ids), *LISTED)
+        .order_by(R.id)
+    )
+    picked, targets, requirements = [], set(), set()
+    groups = Counter()
+    for rid, bid, kind, target, group in rows:
+        if group:
+            groups[bid, group] += 1
+        if kind == "required":
+            key = (bid, "group", group) if group else (bid, "mod", target)
+            if key not in requirements:
+                counts[bid]["requirements"] += 1
+                requirements.add(key)
+        category = "conflicts" if kind in CONFLICT_KINDS else kind
+        key = (bid, category, target)
+        if key in targets:
+            continue
+        targets.add(key)
+        counts[bid][category] += 1
+        if counts[bid][category] <= limit:
+            picked.append(rid)
+    return picked, counts, groups
+
+
+async def read_rules(session, request, build_ids, *, editor=False, relation_limit=None):
     by_build = defaultdict(list)
     if not build_ids:
-        return by_build
-    rows = (
-        await session.execute(
-            select(R, Mod.public)
-            .join(Mod, Mod.id == R.target_mod_id)
-            .where(R.build_id.in_(build_ids))
-            .order_by(R.id)
+        return by_build, {}
+    query = select(R, Mod.public).join(Mod, Mod.id == R.target_mod_id).where(R.build_id.in_(build_ids))
+    counts = {}
+    if relation_limit is not None:
+        if editor:
+            invalid("Editor responses must include all rules.")
+        picked, counts, visible_groups = await _catalog_preview(session, build_ids, relation_limit)
+        if not picked:
+            return by_build, counts
+        query = query.where(R.id.in_(picked), *LISTED)
+    rows = (await session.execute(query.order_by(R.id))).all()
+    if relation_limit is None:
+        visible = await visible_targets(request, [r.target_mod_id for r, _ in rows])
+        visible_groups = Counter(
+            (r.build_id, r.any_of_group_id)
+            for r, _ in rows
+            if r.target_mod_id in visible and r.any_of_group_id
         )
-    ).all()
-    visible = await visible_targets(request, [r.target_mod_id for r, _ in rows])
+    else:
+        visible = {r.target_mod_id for r, _ in rows}
     tags = await tags_by(
         session, relation_tags, relation_tags.c.relation_id, [r.id for r, _ in rows]
     )
-    visible_groups = Counter(
-        (r.build_id, r.any_of_group_id)
-        for r, _ in rows
-        if r.target_mod_id in visible and r.any_of_group_id
-    )
+    # Resolve display names once for the page. IDs remain the canonical constraints.
+    bounds = {
+        key
+        for r, _ in rows if r.target_mod_id in visible
+        for key in (r.lower_version_id, r.upper_version_id) if key
+    }
+    exact = {r.target_build_id for r, _ in rows if r.target_mod_id in visible and r.target_build_id}
+    version_names = dict((await session.execute(
+        select(V.id, V.name).where(V.id.in_(bounds), V.version_order.is_not(None))
+    )).all()) if bounds else {}
+    filenames = dict((await session.execute(
+        select(B.id, B.filename).where(B.id.in_(exact), B.status == "published")
+    )).all()) if exact else {}
     for r, public in rows:
         if r.target_mod_id not in visible:
             if editor:
@@ -250,10 +289,13 @@ async def read_rules(session, request, build_ids, *, editor=False):
         ):
             item["any_of_group_id"] = None
         item["target_build_tag_ids"] = tags[r.id]
+        item["lower_version_name"] = version_names.get(r.lower_version_id)
+        item["upper_version_name"] = version_names.get(r.upper_version_id)
+        item["target_filename"] = filenames.get(r.target_build_id)
         if editor and public == 2:
             item["warning"] = "PRIVATE_TARGET"
         by_build[r.build_id].append(item)
-    return by_build
+    return by_build, counts
 
 
 async def _check_read(request: Request, mod_id: int, editor: bool) -> None:
@@ -263,17 +305,42 @@ async def _check_read(request: Request, mod_id: int, editor: bool) -> None:
         await tools.access_mods(request=request, mods_ids=[mod_id])
 
 
-async def _build_details(session, request: Request, builds, *, editor: bool):
+async def _build_details(session, request: Request, builds, *, editor: bool, relation_limit=None):
     ids = [b.id for b in builds]
     tags = await tags_by(session, build_tags, build_tags.c.build_id, ids)
-    rules = await read_rules(session, request, ids, editor=editor)
+    rules, counts = await read_rules(session, request, ids, editor=editor, relation_limit=relation_limit)
     return [
-        dict(**build_view(b), tag_ids=tags[b.id], relations=rules[b.id]) for b in builds
+        dict(
+            **build_view(b), edit_revision=b.edit_revision, tag_ids=tags[b.id],
+            relations=rules[b.id], relation_counts=counts.get(b.id),
+        )
+        for b in builds
     ]
 
 
+@router.get("/sizes", response_model=BuildSizes, summary="Get mod sizes across versions")
+async def get_mod_sizes(request: Request, response: Response, mod_id: Id):
+    """Authors, moderators of this game and site admins only.
+
+    Counts every completed build across releases, including withdrawn files and
+    drafts. Direct and unpacked bytes count each file. Torrent bytes count each
+    distinct compressed chunk or whole JAR once. An unknown total is null.
+    """
+    access = await tools.access_mod_action(request=request, mod_id=mod_id)
+    tools.require_access_right(request, access, access.sizes)
+    response.headers["Cache-Control"] = "private, no-store"
+    async with db.AsyncSessionLocal() as session:
+        if await session.scalar(select(Mod.id).where(Mod.id == mod_id)) is None:
+            raise standarts.NotFoundError(code="MOD_NOT_FOUND", detail="Mod not found.")
+        files = await select_files(session, mod_id=mod_id, include_unpublished=True)
+    return await files.sizes()
+
+
 @router.get("/builds/{build_id}", response_model=BuildDetail, summary="Get mod build")
-async def get_build(request: Request, mod_id: Id, build_id: Id, editor: bool = False):
+async def get_build(
+    request: Request, mod_id: Id, build_id: Id, editor: bool = False,
+    relation_limit: RelationLimit = None,
+):
     """Read the exact file pinned by a modpack, including its current rules."""
     await _check_read(request, mod_id, editor)
     async with db.AsyncSessionLocal() as session:
@@ -287,14 +354,15 @@ async def get_build(request: Request, mod_id: Id, build_id: Id, editor: bool = F
         build = await session.scalar(query)
         if build is None:
             missing()
-        return (await _build_details(session, request, [build], editor=editor))[0]
+        return (await _build_details(session, request, [build], editor=editor, relation_limit=relation_limit))[0]
 
 
 @router.get(
     "/versions/{version_id}", response_model=VersionDetail, summary="Get mod version"
 )
 async def get_version(
-    request: Request, mod_id: Id, version_id: Id, editor: bool = False
+    request: Request, mod_id: Id, version_id: Id, editor: bool = False,
+    relation_limit: RelationLimit = None,
 ):
     """Read one release and its files by permanent version ID."""
     await _check_read(request, mod_id, editor)
@@ -309,10 +377,12 @@ async def get_version(
         query = select(B).where(B.version_id == version_id)
         if not editor:
             query = query.where(B.status == "published")
-        builds = (await session.scalars(query.order_by(B.id.desc()))).all()
+        builds = (
+            await session.scalars(query.order_by(*catalog_search.newest_build_first()))
+        ).all()
         return dict(
             **version_view(version),
-            builds=await _build_details(session, request, builds, editor=editor),
+            builds=await _build_details(session, request, builds, editor=editor, relation_limit=relation_limit),
         )
 
 
@@ -368,6 +438,7 @@ async def list_versions(
     before_id: Id | None = Query(None),
     limit: int = Query(20, ge=LIMITS.page.min, le=LIMITS.page.max),
     editor: bool = False,
+    relation_limit: RelationLimit = None,
 ):
     """Read versions by descending release order. Editor mode includes unpublished files."""
     await _check_read(request, mod_id, editor)
@@ -407,13 +478,15 @@ async def list_versions(
         builds = (
             (
                 await session.execute(
-                    files.where(B.version_id.in_(items.keys())).order_by(B.id.desc())
+                    files.where(B.version_id.in_(items.keys())).order_by(
+                        *catalog_search.newest_build_first()
+                    )
                 )
             )
             .scalars()
             .all()
         )
-        for build in await _build_details(session, request, builds, editor=editor):
+        for build in await _build_details(session, request, builds, editor=editor, relation_limit=relation_limit):
             items[build["version_id"]]["builds"].append(build)
         return {
             "items": list(items.values()),
@@ -425,7 +498,14 @@ async def list_versions(
         }
 
 
-async def validate_rules(session, b, rules):
+def scope(r, tags):
+    return (
+        r.kind in CONFLICT_KINDS, r.any_of_group_id, r.target_mod_id, r.target_build_id,
+        r.lower_version_id, r.upper_version_id, r.lower_inclusive, r.upper_inclusive, tuple(tags),
+    )
+
+
+async def validate_rules(session, b, rules, replaced):
     bounds = {v for r in rules for v in (r.lower_version_id, r.upper_version_id) if v}
     versions = {
         v.id: v
@@ -436,7 +516,6 @@ async def validate_rules(session, b, rules):
         f.id: f
         for f in (await session.execute(select(B).where(B.id.in_(ids)))).scalars()
     }
-    groups = Counter(r.any_of_group_id for r in rules if r.any_of_group_id)
     seen = set()
     for r in rules:
         if r.target_mod_id == b.mod_id:
@@ -463,61 +542,130 @@ async def validate_rules(session, b, rules):
             > versions[r.upper_version_id].version_order
         ):
             invalid("Reversed range.")
-        if groups[r.any_of_group_id] == 1:
-            r.any_of_group_id = None
-        # A given target scope can have one dependency and one conflict rule.
-        # Required/optional and blocking/warning are mutually exclusive pairs.
-        key = (
-            r.kind in CONFLICT_KINDS,
-            r.any_of_group_id,
-            r.target_mod_id,
-            r.target_build_id,
-            r.lower_version_id,
-            r.upper_version_id,
-            r.lower_inclusive,
-            r.upper_inclusive,
-            tuple(r.target_build_tag_ids),
-        )
+        key = scope(r, r.target_build_tag_ids)
         if key in seen:
             invalid("Duplicate rule.")
         seen.add(key)
+    if seen:
+        peers = list(await session.scalars(select(R).where(
+            R.build_id == b.id, R.target_mod_id.in_({r.target_mod_id for r in rules}),
+            R.id.not_in(replaced),
+        )))
+        tags = await tags_by(session, relation_tags, relation_tags.c.relation_id, [r.id for r in peers])
+        if any(scope(r, tags[r.id]) in seen for r in peers):
+            invalid("Duplicate rule.")
 
 
-async def replace_rules(session, b, rules):
-    await validate_rules(session, b, rules)
-    await session.execute(delete(R).where(R.build_id == b.id))
-    rows = []
-    for r in rules:
-        row = R(
-            build_id=b.id,
-            mod_id=b.mod_id,
-            game_id=b.game_id,
-            **r.model_dump(exclude={"target_build_tag_ids"}),
+async def change_rules(session, request, b, delta):
+    """The build row serializes this delta with other editors."""
+    ids = set(delta.remove) | {r.id for r in delta.update}
+    rows = {
+        row.id: row for row in await session.scalars(
+            select(R).where(R.build_id == b.id, R.id.in_(ids)).with_for_update()
         )
+    } if ids else {}
+    previous = {row.target_mod_id for row in rows.values()}
+    if rows.keys() != ids or (previous and await visible_targets(request, previous) != previous):
+        invalid("Rule unavailable.", "INACCESSIBLE_TARGET")
+
+    previous_tags = await tags_by(session, relation_tags, relation_tags.c.relation_id, list(ids))
+    changed = []
+    for patch in delta.update:
+        old = rows[patch.id]
+        values = {k: getattr(old, k) for k in Rule.model_fields if k != "target_build_tag_ids"}
+        values.update(patch.model_dump(exclude_unset=True, exclude={"id","target_build_tag_ids"}))
+        tags = set(previous_tags[patch.id])
+        changes = patch.target_build_tag_ids
+        if changes:
+            if tags.intersection(changes.add) or not tags.issuperset(changes.remove):
+                invalid("Tag selection has changed.", "STALE_EDIT")
+            tags.difference_update(changes.remove)
+            tags.update(changes.add)
+        try:
+            changed.append(Rule(**values, target_build_tag_ids=sorted(tags)))
+        except ValidationError:
+            invalid("Invalid rule after applying changes.")
+    changed.extend(delta.add)
+    # Validate only groups affected by a membership change. A singleton must be
+    # converted explicitly, so a hidden peer cannot silently become mandatory.
+    groups = {r.any_of_group_id for r in [*rows.values(), *changed] if r.any_of_group_id}
+    if groups:
+        counts = Counter(r.any_of_group_id for r in changed if r.any_of_group_id)
+        counts.update(dict((await session.execute(
+            select(R.any_of_group_id, func.count()).where(
+                R.build_id == b.id, R.any_of_group_id.in_(groups), R.id.not_in(ids)
+            ).group_by(R.any_of_group_id)
+        )).all()))
+        if 1 in counts.values():
+            invalid("An alternative group needs at least two rules.")
+    await validate_rules(session, b, changed, ids)
+    if delta.remove:
+        await session.execute(delete(R).where(R.build_id == b.id, R.id.in_(delta.remove)))
+    saved = []
+    for i, r in enumerate(changed):
+        row = rows[delta.update[i].id] if i < len(delta.update) else R(
+            build_id=b.id, mod_id=b.mod_id, game_id=b.game_id
+        )
+        for field in Rule.model_fields:
+            if field != "target_build_tag_ids":
+                setattr(row, field, getattr(r, field))
         session.add(row)
-        rows.append(row)
+        saved.append(row)
     await session.flush()
-    tags = [
-        dict(relation_id=row.id, tag_id=t, game_id=b.game_id)
-        for row, rule in zip(rows, rules)
-        for t in rule.target_build_tag_ids
-    ]
+    tags = []
+    for row, rule in zip(saved, changed):
+        old = set(previous_tags[row.id])
+        current = set(rule.target_build_tag_ids)
+        if old - current:
+            await session.execute(delete(relation_tags).where(
+                relation_tags.c.relation_id == row.id, relation_tags.c.tag_id.in_(old-current)
+            ))
+        tags.extend(dict(relation_id=row.id, tag_id=t, game_id=b.game_id) for t in current-old)
     if tags:
         await session.execute(insert(relation_tags), tags)
+    return [r.id for r in saved[len(delta.update):]]
+
+
+async def change_tags(session, b, delta):
+    tags = set(await session.scalars(
+        select(build_tags.c.tag_id).where(build_tags.c.build_id == b.id)
+    ))
+    if tags.intersection(delta.add) or not tags.issuperset(delta.remove):
+        invalid("Tag selection has changed.", "STALE_EDIT")
+    if len(tags) + len(delta.add) - len(delta.remove) > LIMITS.build.tags_max:
+        invalid("Too many tags.")
+    if delta.remove:
+        await session.execute(delete(build_tags).where(
+            build_tags.c.build_id == b.id, build_tags.c.tag_id.in_(delta.remove)
+        ))
+    if delta.add:
+        await session.execute(insert(build_tags), [
+            dict(build_id=b.id, tag_id=t, game_id=b.game_id) for t in delta.add
+        ])
 
 
 @router.patch(
-    "/builds/{build_id}", response_model=BuildDetail, summary="Update mod build"
+    "/builds/{build_id}", response_model=BuildEdited, summary="Update mod build"
 )
 async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildEdit):
-    """Replace tags and/or rules atomically. Alternative group IDs are local to this build."""
+    """Edit a build atomically. Renaming requires version access and a completed upload.
+
+    Editing any unpublished build also requires version access. Editing never publishes a file.
+    Send edit_revision as revision (0 for a new build). A stale edit returns 409.
+    The limit applies to add + update + remove, not the existing rule count.
+    Each update supplies an ID and only changed fields. Nested tags use add/remove.
+    Alternative group IDs are local to this build.
+    """
     rights = []
     if payload.tag_ids is not None:
         rights.append("tags")
+    if payload.filename is not None:
+        rights.append("new_version")
     if payload.relations is not None:
         rights.append("dependencies")
     access = await require_edit(request, mod_id, *rights)
-    targets = {r.target_mod_id for r in payload.relations or []}
+    changed = payload.relations.add + payload.relations.update if payload.relations else []
+    targets = {r.target_mod_id for r in changed if r.target_mod_id is not None}
     if targets:
         await tools.access_mods(request=request, mods_ids=sorted(targets))
     async with db.AsyncSessionLocal() as session:
@@ -534,16 +682,27 @@ async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildE
             .all()
         )
         b = await owned(session, B, build_id, mod_id)
-        if b.status == "draft":
+        if b.edit_revision != payload.revision:
+            invalid("Reload the build before editing.", "STALE_EDIT")
+        if b.status != "published":
             tools.require_access_right(request, access, access.edit.new_version)
-        if b.status not in ("draft", "published"):
-            invalid("Build is not editable.")
+        if payload.filename is not None:
+            if b.status == "staging":
+                invalid("Wait for the upload to finish.", "UPLOAD_IN_PROGRESS")
+            if archive_suffix(payload.filename) != archive_suffix(b.filename) or (
+                b.pack_format != "unknown"
+                and archive_format(payload.filename) != b.pack_format
+            ):
+                invalid("Keep the original file extension.", "INVALID_EXTENSION")
+            await require_idle_file(session, b)
+            b.filename = payload.filename
         if len(mods) != len(targets | {mod_id}) or any(
             m.game != b.game_id or (m.id != mod_id and m.condition != 0) for m in mods
         ):
             invalid("Invalid target game or unpublished mod.")
-        tag_ids = set(payload.tag_ids or []) | {
-            t for r in payload.relations or [] for t in r.target_build_tag_ids
+        tag_ids = set(payload.tag_ids.add if payload.tag_ids else []) | {
+            t for r in changed for t in (r.target_build_tag_ids if isinstance(r, Rule)
+            else r.target_build_tag_ids.add if r.target_build_tag_ids else [])
         }
         if tag_ids:
             found = await session.execute(
@@ -553,47 +712,21 @@ async def edit_build(request: Request, mod_id: Id, build_id: Id, payload: BuildE
             )
             if set(found.scalars()) != tag_ids:
                 invalid("Unknown or cross-game tag.")
-        if payload.tag_ids is not None:
-            await session.execute(
-                delete(build_tags).where(build_tags.c.build_id == b.id)
-            )
-            if payload.tag_ids:
-                await session.execute(
-                    insert(build_tags),
-                    [
-                        dict(build_id=b.id, tag_id=t, game_id=b.game_id)
-                        for t in set(payload.tag_ids)
-                    ],
-                )
-        if payload.relations is not None:
-            current = (
-                set(
-                    (
-                        await session.scalars(
-                            select(R.target_mod_id).where(R.build_id == b.id)
-                        )
-                    )
-                )
-                - targets
-            )
-            if current and await visible_targets(request, current) != current:
-                invalid(
-                    "Cannot replace rules containing hidden targets.",
-                    "INACCESSIBLE_TARGET",
-                )
-            await replace_rules(session, b, payload.relations)
-        await session.flush()
-        updated = (await _build_details(session, request, [b], editor=True))[0]
+        if payload.tag_ids:
+            await change_tags(session, b, payload.tag_ids)
+        added = await change_rules(session, request, b, payload.relations) if payload.relations else []
+        b.edit_revision += 1
+        updated = BuildEdited(revision=b.edit_revision, added_ids=added)
         await session.commit()
         return updated
 
 
-async def refresh_card(session, mod):
+async def refresh_card(session, mod, *, publish_stub: bool = False):
     """Update publication counters and notify consumers under the mod lock."""
-    await session.flush()
-    if await session.scalar(select(card_build_id(mod.id))) is None:
+    await catalog_search.refresh(session, mod.id)
+    if not publish_stub and await session.scalar(select(card_build_id(mod.id))) is None:
         invalid(
-            "The last available build cannot be withdrawn. Publish a replacement or delete the mod."
+            "Keep at least one published build or delete the mod.", "LAST_PUBLISHED_BUILD"
         )
     first = mod.condition != 0
     if first:
@@ -625,9 +758,30 @@ async def refresh_card(session, mod):
     )
 
 
+@router.post("/resolve-file", summary="Resolve a published mod file")
+async def resolve_file(request: Request, mod_id: Id, payload: FileLookup) -> ResolvedFile:
+    """Authorize the exact live object again at download time, without counting it twice."""
+    await tools.access_mods(request=request, mods_ids=[mod_id])
+    async with db.AsyncSessionLocal() as session:
+        build = await session.scalar(
+            select(B)
+            .join(V, V.id == B.version_id)
+            .join(Mod, Mod.id == B.mod_id)
+            .where(
+                Mod.id == mod_id,
+                Mod.condition == 0,
+                *active(),
+                B.file_ref == payload.file_ref,
+            )
+        )
+        if not build or build.file_ref != payload.file_ref:
+            missing()
+        return ResolvedFile(pack_format=build.pack_format, filename=build.filename)
+
+
 @router.post("/builds/{build_id}/publish", response_model=BuildRead)
 async def publish(request: Request, mod_id: Id, build_id: Id, payload: Publish):
-    """Publish a staged file. Only the first file can set the release position."""
+    """Publish a processed draft or restore a withdrawn file in its original release."""
     await require_edit(request, mod_id, "new_version")
     async with db.AsyncSessionLocal() as session:
         mod = await lock_mod(session, mod_id)
@@ -635,8 +789,12 @@ async def publish(request: Request, mod_id: Id, build_id: Id, payload: Publish):
         v = await owned(session, V, b.version_id, mod_id)
         if b.status == "published":
             return build_view(b)
-        if b.status != "draft" or v.status == "withdrawn" or not b.size_direct:
+        if b.status not in ("draft", "withdrawn") or not b.size_direct:
             invalid("File is not ready to publish.")
+        if b.status == "withdrawn":
+            if v.version_order is None or not b.published_at:
+                invalid("The file has no previous publication.")
+            await require_idle_file(session, b)
         now = datetime.now()
         if v.status == "draft":
             if payload.before_version_id:
@@ -660,15 +818,27 @@ async def publish(request: Request, mod_id: Id, build_id: Id, payload: Publish):
                     or 0
                 ) + 1
             v.version_order = position
-            v.status = "published"
             v.published_at = now
         elif payload.before_version_id:
             invalid("An existing release keeps its position.")
+        v.status = "published"
+        if b.status == "draft":
+            b.published_at = now
         b.status = "published"
-        b.published_at = now
         await refresh_card(session, mod)
         await session.commit()
         return build_view(b)
+
+
+async def _unpublish(session, mod, build, version):
+    """Remove a file from public selection and refresh the card in the same transaction."""
+    build.status = "withdrawn"
+    await session.flush()
+    if not await session.scalar(
+        select(B.id).where(B.version_id == version.id, B.status == "published").limit(1)
+    ):
+        version.status = "withdrawn"
+    await refresh_card(session, mod)
 
 
 @router.post("/builds/{build_id}/withdraw", response_model=BuildRead)
@@ -682,15 +852,40 @@ async def withdraw(request: Request, mod_id: Id, build_id: Id):
             return build_view(b)
         if b.status != "published":
             invalid("Only published files can be withdrawn.")
-        b.status = "withdrawn"
-        await session.flush()
-        if not await session.scalar(
-            select(B.id)
-            .where(B.version_id == b.version_id, B.status == "published")
-            .limit(1)
-        ):
-            version = await owned(session, V, b.version_id, mod_id)
-            version.status = "withdrawn"
-        await refresh_card(session, mod)
+        version = await owned(session, V, b.version_id, mod_id)
+        await require_idle_file(session, b)
+        await _unpublish(session, mod, b, version)
         await session.commit()
         return build_view(b)
+
+
+@router.delete(
+    "/builds/{build_id}", status_code=204, summary="Permanently delete a mod build"
+)
+async def delete_build(request: Request, mod_id: Id, build_id: Id) -> Response:
+    """Remove an unreferenced file and its metadata. Storage cleanup runs after commit.
+
+    Requires version editing and mod deletion rights. An unfinished transfer must be
+    cancelled separately. The last published build cannot be removed.
+    """
+    access = await require_edit(request, mod_id, "new_version")
+    tools.require_access_right(request, access, access.delete)
+    async with db.AsyncSessionLocal.begin() as session:
+        mod = await lock_mod(session, mod_id)
+        b = await owned(session, B, build_id, mod_id)
+        if b.status == "staging":
+            invalid("Cancel the upload first.", "UPLOAD_IN_PROGRESS")
+        version = await owned(session, V, b.version_id, mod_id)
+        await require_idle_file(session, b)
+        empty = not await session.scalar(
+            select(B.id).where(B.version_id == version.id, B.id != b.id).limit(1)
+        )
+        await require_unreferenced(session, b, version, removing_version=empty)
+        if b.status == "published":
+            await _unpublish(session, mod, b, version)
+        retire_file(session, b.file_ref, b.pack_format)
+        await session.delete(b)
+        if empty:
+            await session.flush()
+            await session.delete(version)
+    return Response(status_code=204)

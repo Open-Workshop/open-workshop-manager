@@ -24,19 +24,21 @@ async def lock_resource_owner(session: AsyncSession, mod_id: int) -> None:
         raise standarts.NotFoundError(code="MOD_NOT_FOUND", detail="Mod not found.")
 
 
+def archive_kind(fmt: str) -> str:
+    return "jar" if fmt == "jar" else "archive"
+
+
+def retire_file(session: AsyncSession, path: str, fmt: str) -> None:
+    session.add(db.ModFileDeletion(id=str(uuid4()), kind=archive_kind(fmt), path=path, retry_at=_now()))
+
+
 async def enqueue(session: AsyncSession, mod_id: int) -> None:
     """Called under the mod lock, in the same transaction as the catalog delete."""
-    archives = (
-        (
-            await session.execute(
-                select(db.ModBuild.file_ref).where(
-                    db.ModBuild.mod_id == mod_id, db.ModBuild.status != "staging"
-                )
-            )
+    archives = (await session.execute(
+        select(db.ModBuild.file_ref, db.ModBuild.pack_format).where(
+            db.ModBuild.mod_id == mod_id, db.ModBuild.status != "staging"
         )
-        .scalars()
-        .all()
-    )
+    )).all()
     owned = (db.Resource.owner_type == "mods", db.Resource.owner_id == mod_id)
     media = (
         await session.execute(
@@ -57,7 +59,7 @@ async def enqueue(session: AsyncSession, mod_id: int) -> None:
         )
 
     now = _now()
-    paths = {("archive", path) for path in archives}
+    paths = {(archive_kind(fmt), path) for path, fmt in archives}
     paths.update(
         ("resource", url.removeprefix("local/"))
         for _, url in media

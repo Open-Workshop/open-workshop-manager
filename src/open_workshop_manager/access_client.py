@@ -88,6 +88,7 @@ class ModResponse(AccessState):
     edit: ModEditResponse
     delete: BaseRight
     download: BaseRight
+    sizes: BaseRight
 
 
 class ModpackResponse(AccessState):
@@ -128,6 +129,7 @@ class GameEditResponse(AccessModel):
 
 
 class GameResponse(AccessState):
+    publish_stub: BaseRight
     edit: GameEditResponse
     delete: BaseRight
 

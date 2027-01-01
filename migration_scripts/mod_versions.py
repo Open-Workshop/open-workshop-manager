@@ -9,11 +9,13 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import make_url
 
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods import catalog_search
 from open_workshop_manager.sql_logic import sql_catalog as db
 
 TABLES = [
     db.ModVersion.__table__,
     db.ModBuild.__table__,
+    db.search_builds,
     db.build_tags,
     db.BuildRelation.__table__,
     db.relation_tags,
@@ -27,13 +29,55 @@ FILE_COLUMNS = ("size_direct", "size_torrent", "size_unpacked", "date_update_fil
 SOURCE = (*LINKS, OLD)
 # Existing archive keys are retained as immutable file references.
 READY = "`condition`=0 AND size_direct>0 AND game IS NOT NULL"
+MIGRATED_FILENAME = """CONCAT(COALESCE(
+    NULLIF(TRIM(BOTH '_' FROM REGEXP_REPLACE(m.name,'[^[:alnum:]_-]+','_')), ''),
+    CONCAT('mod_',m.id)), '.zip')"""
 
 
 def count(c, sql):
     return c.exec_driver_sql(sql).scalar_one()
 
 
+UPLOAD_COLUMNS = {
+    "build_id": "INT",
+    "request_id": "VARCHAR(64)",
+    "filename": "VARCHAR(255)",
+    "pack_format": "VARCHAR(16)",
+    "previous_ref": "VARCHAR(255)",
+}
+
+
+def upload_state(c):
+    schema = inspect(c)
+    present = {col["name"] for col in schema.get_columns("upload_jobs")}
+    constraints = {i["name"]: i for i in schema.get_indexes("upload_jobs")}
+    index = constraints.get("uq_archive_request")
+    if not present.intersection(UPLOAD_COLUMNS) and not index:
+        return False
+    if (
+        set(UPLOAD_COLUMNS) <= present
+        and index
+        and index["unique"]
+        and index["column_names"] == ["owner_type", "owner_id", "request_id"]
+    ):
+        return True
+    raise RuntimeError("Unexpected upload_jobs schema. Restore the offline backup.")
+
+
+def extend_uploads(c):
+    columns = [f"ADD COLUMN {name} {typ} NULL" for name, typ in UPLOAD_COLUMNS.items()]
+    columns.append("ADD UNIQUE KEY uq_archive_request(owner_type,owner_id,request_id)")
+    c.exec_driver_sql("ALTER TABLE upload_jobs " + ", ".join(columns))
+
+
+def restore_uploads(c):
+    changes = ["DROP INDEX uq_archive_request"]
+    changes.extend(f"DROP COLUMN {name}" for name in UPLOAD_COLUMNS)
+    c.exec_driver_sql("ALTER TABLE upload_jobs " + ", ".join(changes))
+
+
 def preflight(c):
+    upload_state(c)
     names = set(inspect(c).get_table_names())
     if (
         not set(SOURCE) <= names
@@ -55,12 +99,6 @@ def preflight(c):
             SELECT modpack_id FROM modpacks_and_mods
             GROUP BY modpack_id HAVING COUNT(*) > {LIMITS.build.members_max}
         ) p""",
-        "too many build rules": f"""SELECT COUNT(*) FROM (
-            SELECT mod_id FROM (
-                SELECT mod_id FROM unity_mods_dependencies
-                UNION ALL SELECT mod_id FROM unity_mods_conflicts
-            ) r GROUP BY mod_id HAVING COUNT(*) > {LIMITS.build.rules_max}
-        ) b""",
         "invalid members": """SELECT COUNT(*) FROM modpacks_and_mods a LEFT JOIN mods m ON a.mod_id=m.id
             LEFT JOIN modpacks p ON p.id=a.modpack_id WHERE m.id IS NULL OR p.id IS NULL
             OR m.`condition`<>0 OR p.game IS NULL OR p.game<>m.game""",
@@ -89,6 +127,8 @@ def preflight(c):
 
 
 def verify(c, *, swapped):
+    if not upload_state(c):
+        raise RuntimeError("Missing build upload fields.")
     """Match every old key, file and link before switching or discarding backups."""
     suffix = "_backup" if swapped else ""
     members = OLD if swapped else "pack_builds_next"
@@ -97,6 +137,7 @@ def verify(c, *, swapped):
     for table, source in (
         ("mod_versions", ready + " m"),
         ("mod_builds", ready + " m"),
+        ("mod_search_builds", ready + " m"),
         (
             "mod_build_relations",
             f"(SELECT mod_id FROM {dependencies} UNION ALL SELECT mod_id FROM {conflicts}) r",
@@ -111,11 +152,16 @@ def verify(c, *, swapped):
         "files": f"""SELECT COUNT(*) FROM {ready} m
             LEFT JOIN mod_versions v ON v.id=m.id AND v.mod_id=m.id
             LEFT JOIN mod_builds b ON b.id=m.id AND b.version_id=v.id AND b.mod_id=m.id
+            LEFT JOIN mod_search_builds s ON s.build_id=b.id AND s.mod_id=m.id
             WHERE v.id IS NULL OR b.id IS NULL OR v.version_order<>1
+            OR s.build_id IS NULL OR s.priority<>1 OR s.version_order<>1
+            OR NOT (s.size_direct <=> b.size_direct AND s.size_torrent <=> b.size_torrent
+                    AND s.size_unpacked <=> b.size_unpacked)
             OR v.status<>'published' OR b.status<>'published'
             OR NOT (b.published_at <=> COALESCE(m.date_update_file,m.date_creation))
             OR NOT (v.published_at <=> b.published_at)
             OR BINARY b.file_ref<>BINARY CONCAT('mods/',m.id,'/main.zip')
+            OR BINARY b.filename<>BINARY {MIGRATED_FILENAME}
             OR NOT (m.size_direct <=> b.size_direct AND m.size_torrent <=> b.size_torrent
                     AND m.size_unpacked <=> b.size_unpacked)""",
         "dependencies": f"""SELECT COUNT(*) FROM {dependencies} d
@@ -141,10 +187,20 @@ def migrate(c, *, apply=False):
     # DDL commits implicitly. Only this migration may authorize cleanup of
     # partially created tables if the process stops before the atomic rename.
     c.exec_driver_sql(f"CREATE TABLE {MARKER} (id INT PRIMARY KEY)")
+    if not upload_state(c):
+        c.exec_driver_sql(f"INSERT INTO {MARKER} (id) VALUES (2)")
+        c.commit()
+        extend_uploads(c)
+    if "composition_revision" not in {col["name"] for col in inspect(c).get_columns("modpacks")}:
+        c.exec_driver_sql(f"INSERT INTO {MARKER} (id) VALUES (3)")
+        c.commit()
+        c.exec_driver_sql("ALTER TABLE modpacks ADD composition_revision INT NOT NULL DEFAULT 0")
     for table in TABLES:
         table.create(c)
     # CREATE LIKE does not copy foreign keys. Add them explicitly before the swap.
     c.exec_driver_sql("CREATE TABLE pack_builds_next LIKE modpacks_and_mods")
+    if "checked_revision" not in {col["name"] for col in inspect(c).get_columns("pack_builds_next")}:
+        c.exec_driver_sql("ALTER TABLE pack_builds_next ADD checked_revision INT NULL")
     c.exec_driver_sql("""ALTER TABLE pack_builds_next ADD build_id INT NOT NULL,
         ADD FOREIGN KEY (mod_id) REFERENCES mods(id) ON DELETE CASCADE,
         ADD FOREIGN KEY (modpack_id) REFERENCES modpacks(id) ON DELETE CASCADE,
@@ -153,12 +209,12 @@ def migrate(c, *, apply=False):
         (id,mod_id,game_id,name,request_id,version_order,status,published_at)
         SELECT id,id,game,'Без номера','migration',1,'published',COALESCE(date_update_file,date_creation)
         FROM mods WHERE """ + READY)
-    c.exec_driver_sql("""INSERT INTO mod_builds
+    c.exec_driver_sql(f"""INSERT INTO mod_builds
         (id,mod_id,version_id,game_id,request_id,file_ref,filename,pack_format,status,published_at,
          size_direct,size_torrent,size_unpacked)
-        SELECT id,id,id,game,'migration',CONCAT('mods/',id,'/main.zip'),'main.zip','unknown','published',
+        SELECT id,id,id,game,'migration',CONCAT('mods/',id,'/main.zip'),{MIGRATED_FILENAME},'unknown','published',
                COALESCE(date_update_file,date_creation),size_direct,size_torrent,size_unpacked
-        FROM mods WHERE """ + READY)
+        FROM mods m WHERE """ + READY)
     c.exec_driver_sql(
         """INSERT INTO mod_build_relations (build_id,mod_id,game_id,target_mod_id,kind)
         SELECT d.mod_id,d.mod_id,m.game,d.dependence,IF(d.optional,'optional','required')
@@ -170,6 +226,7 @@ def migrate(c, *, apply=False):
         """INSERT INTO pack_builds_next(modpack_id,mod_id,sort_order,auto_added,build_id)
         SELECT modpack_id,mod_id,sort_order,auto_added,mod_id FROM modpacks_and_mods"""
     )
+    c.execute(catalog_search.populate(db.search_builds))
     verify(c, swapped=False)
     c.commit()
     c.exec_driver_sql(
@@ -234,6 +291,12 @@ def rollback(c):
     c.exec_driver_sql("DROP TABLE IF EXISTS pack_builds_next")
     for table in reversed(TABLES):
         table.drop(c, checkfirst=True)
+    if count(c, f"SELECT COUNT(*) FROM {MARKER} WHERE id=3") and "composition_revision" in {
+        col["name"] for col in inspect(c).get_columns("modpacks")
+    }:
+        c.exec_driver_sql("ALTER TABLE modpacks DROP COLUMN composition_revision")
+    if count(c, f"SELECT COUNT(*) FROM {MARKER} WHERE id=2") and upload_state(c):
+        restore_uploads(c)
     c.exec_driver_sql(f"DROP TABLE {MARKER}")
 
 

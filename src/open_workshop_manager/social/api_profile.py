@@ -19,7 +19,6 @@ from open_workshop_manager.api_models import (
     ProfileGeneralRead,
     ProfilePatch,
     ProfilePasswordPatch,
-    ProfilePermissionPatch,
     ProfilePrivateRead,
     ProfileSearchListResponse,
     ProfileSearchRead,
@@ -616,41 +615,11 @@ async def patch_profile_rights(
                 raise standarts.NotFoundError(detail="Rights set not found.", instance=str(request.url))
         if "permissions_override" in data:
             try:
-                data["permissions_override"] = await permissions.validate_rules(session, data["permissions_override"])
+                data["permissions_override"] = await permissions.apply_changes(session, row.permissions_override, payload.permissions_override)
             except ValueError as exc:
                 raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
         for key, value in data.items():
             setattr(row, key, value)
-        result = await _profile_rights_payload(session, row)
-        await session.commit()
-        return result
-
-
-@router.put(
-    "/profiles/{user_id}/rights/permissions/{code}",
-    tags=["Profile"],
-    summary="Set an individual permission override",
-    description="Set a permission to true or false, or use null to inherit it from the account's rights set.",
-    response_model=ProfileRightsRead,
-)
-async def put_profile_permission(request: Request, user_id: int, code: str, payload: ProfilePermissionPatch) -> ProfileRightsRead:
-    access_result = await tools.access_profile(request=request, profile_id=user_id)
-    if not access_result.authenticated:
-        raise standarts.UnauthorizedError(instance=str(request.url))
-    if not access_result.edit.rights.value:
-        raise standarts.ForbiddenError(detail=access_result.edit.rights.reason, instance=str(request.url))
-    async with account.AsyncSessionLocal() as session:
-        row = await _lock_active_profile(session, request, user_id)
-        try:
-            await permissions.validate_rules(session, f"{code}=0")
-        except ValueError as exc:
-            raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
-        rules = permissions.parse_rules(row.permissions_override)
-        if payload.value is None:
-            rules.pop(code, None)
-        else:
-            rules[code] = payload.value
-        row.permissions_override = permissions.serialize_rules(rules)
         result = await _profile_rights_payload(session, row)
         await session.commit()
         return result

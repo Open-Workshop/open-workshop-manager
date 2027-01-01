@@ -24,11 +24,10 @@ STATE = pathlib.Path('/var/lib/ow-ci')
 RETENTION_FILE = pathlib.Path('/etc/ow-ci/retention-hours')
 SERVICES = {
     'manager': ('open-workshop-manager', '/var/www/open-workshop-manager', 7776),
-    'website': ('open-workshop-website', '/var/www/open-workshop-website', 6660),
     'access': ('open-workshop-access', '/var/www/open-workshop-access', 7778),
     'storage': ('open-workshop-storage', None, None),
 }
-ALLOWED = {'base': {'manager', 'website', 'access', 'botfilter'},
+ALLOWED = {'base': {'manager', 'access', 'botfilter'},
            'storage': {'access', 'storage', 'botfilter'}}
 BOTFILTER_TARGETS = pathlib.Path('/etc/ow-ci/botfilter-assets.json')
 BOTFILTER_MANAGED = STATE / 'botfilter-managed.json'
@@ -312,8 +311,7 @@ def stage(role, service, runid, commit, expected_digest):
                 '--no-index', '--no-cache-dir', '--only-binary=:all:', '--find-links', str(directory / 'wheels'),
                 '-r', str(directory / 'requirements.lock'))
             imports = {'manager': 'import aiohttp, aiomysql, granian, pydantic_core',
-                       'access': 'import granian, httpx, pydantic_core',
-                       'website': 'import MySQLdb, aiohttp, flask'}
+                       'access': 'import granian, httpx, pydantic_core'}
             run('/usr/sbin/runuser', '-u', 'nobody', '--', str(venv / 'bin/python'), '-c', imports[service])
             run('/usr/bin/chown', '-R', 'root:root', str(venv))
             os.chown(directory, 0, 0)
@@ -339,7 +337,7 @@ def healthy(unit, port, path):
 
 
 def base_health_path(service):
-    return {'manager': '/tags?page_size=1', 'website': '/', 'access': '/openapi.json'}[service]
+    return {'manager': '/tags?page_size=1', 'access': '/openapi.json'}[service]
 
 
 def base_dropin(service):
@@ -350,7 +348,7 @@ def base_dropin(service):
         command = (f'/usr/bin/env PYTHONPATH={repo}/src {repo}/venv/bin/granian --interface asgi '
                    '--host 127.0.0.1 --port 7778 open_workshop_access:app')
     else:
-        command = f'/usr/bin/env PYTHONPATH={repo} {repo}/venv/bin/python {repo}/main.py'
+        raise ValueError("Unsupported service")
     path = pathlib.Path('/etc/systemd/system') / f'{unit}.service.d' / 'zzzzzzzzzz-ow-ci.conf'
     return path, f'[Service]\nExecStart=\nExecStart={command}\n'
 

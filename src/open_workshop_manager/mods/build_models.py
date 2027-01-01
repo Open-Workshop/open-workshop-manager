@@ -7,8 +7,9 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from open_workshop_manager.api_models import ApiModel, BuildDetail
+from open_workshop_manager.api_models import ApiModel, BuildDetail, TagRead
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.filenames import ArchiveFilename
 from open_workshop_manager.mods.relations import CONFLICT_KINDS, RelationKind
 
 Id = Annotated[int, Field(gt=0, le=2147483647)]
@@ -43,6 +44,10 @@ class VersionsPage(ApiModel):
 
 
 class BuildNode(ApiModel):
+    tag_ids: Tags
+    filename: str | None = None
+    version_name: str | None = None
+    size_direct: int | None = None
     mod_id: int
     build_id: int
     version_id: int
@@ -58,6 +63,7 @@ class BuildEdge(ApiModel):
 class BuildReport(ApiModel):
     status: Literal["ok", "invalid", "incomplete", "choice"]
     nodes: list[BuildNode] = Field(default_factory=list)
+    tags: list[TagRead] = Field(default_factory=list)
     edges: list[BuildEdge] = Field(default_factory=list)
     build_ids: list[int] = Field(default_factory=list)
     warnings: list[dict]
@@ -120,19 +126,84 @@ class Rule(ApiModel):
         return self
 
 
+class FileLookup(ApiModel):
+    file_ref: str = Field(min_length=1, max_length=255)
+
+
+class ResolvedFile(ApiModel):
+    filename: str
+    pack_format: str
+
+
+class TagChanges(ApiModel):
+    add: Tags = Field(default_factory=list)
+    remove: Tags = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def distinct(self):
+        ids = self.add + self.remove
+        if not ids or len(ids) != len(set(ids)):
+            raise ValueError("Provide distinct tag changes.")
+        return self
+
+
+class RuleUpdate(ApiModel):
+    id: Id
+    target_mod_id: Id | None = None
+    kind: RelationKind | None = None
+    target_build_id: Id | None = None
+    lower_version_id: Id | None = None
+    lower_inclusive: bool | None = None
+    upper_version_id: Id | None = None
+    upper_inclusive: bool | None = None
+    target_build_tag_ids: TagChanges | None = None
+    any_of_group_id: Id | None = None
+    target_load_order: Literal["before", "after"] | None = None
+    order_strength: Literal["required", "recommended"] | None = None
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        if not self.model_fields_set - {"id"}:
+            raise ValueError("Provide changed rule fields.")
+        for field in ("target_mod_id", "kind", "target_build_tag_ids", "lower_inclusive", "upper_inclusive"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null.")
+        return self
+
+
+class RuleChanges(ApiModel):
+    add: list[Rule] = Field(default_factory=list, max_length=LIMITS.build.rule_changes_max)
+    update: list[RuleUpdate] = Field(default_factory=list, max_length=LIMITS.build.rule_changes_max)
+    remove: list[Id] = Field(default_factory=list, max_length=LIMITS.build.rule_changes_max)
+
+    @model_validator(mode="after")
+    def distinct(self):
+        ids = [r.id for r in self.update] + self.remove
+        if not 0 < len(ids) + len(self.add) <= LIMITS.build.rule_changes_max:
+            raise ValueError(f"Supply 1 to {LIMITS.build.rule_changes_max} changes.")
+        if len(ids) != len(set(ids)):
+            raise ValueError("Each rule may be changed once.")
+        return self
+
+
 class BuildEdit(ApiModel):
-    tag_ids: Tags | None = None
-    relations: list[Rule] | None = Field(
-        default=None, max_length=LIMITS.build.rules_max
-    )
+    revision: int = Field(ge=0)
+    filename: ArchiveFilename | None = None
+    tag_ids: TagChanges | None = None
+    relations: RuleChanges | None = None
 
     @model_validator(mode="after")
     def check_edit(self):
-        if not self.model_fields_set or any(
+        if not self.model_fields_set - {"revision"} or any(
             getattr(self, k) is None for k in self.model_fields_set
         ):
-            raise ValueError("Supply tag_ids or relations. Use [] to clear.")
+            raise ValueError("Supply filename, tag_ids or relations.")
         return self
+
+
+class BuildEdited(ApiModel):
+    revision: int
+    added_ids: list[int] = Field(description="Rule IDs in the order of relations.add.")
 
 
 class CheckBuilds(ApiModel):

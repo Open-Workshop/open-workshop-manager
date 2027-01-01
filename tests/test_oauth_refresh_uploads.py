@@ -21,7 +21,9 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-if "aiomysql" not in sys.modules:
+try:
+    import aiomysql  # noqa: F401
+except ModuleNotFoundError:
     aiomysql_stub = types.ModuleType("aiomysql")
     aiomysql_stub.__version__ = "0"
     aiomysql_stub.paramstyle = "pyformat"
@@ -839,7 +841,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(captured_payload["target_path"], "7.webp")
         access_profile.assert_awaited_once()
 
-    def test_existing_mod_file_cannot_be_overwritten(self):
+    def test_replacement_requires_exact_build_not_version(self):
         with patch.object(api_uploads.config, "TRANSFER_JWT_SECRET", "secret"):
             response = self.client.post(
                 "/uploads",
@@ -883,7 +885,14 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         session = _MutableSession(get_map={sql_catalog.UploadJob: upload_row})
         access_mods = AsyncMock(return_value=True)
 
+        progress = {
+            "state": "processing", "bytes": 1048576, "total": 1048576,
+            "work": {"phase": "unpacking", "attempt": 2, "elapsed_seconds": 19,
+                     "processed_bytes": 2148000, "files": 4},
+        }
+        fetch_progress = AsyncMock(return_value=progress)
         with (
+            patch.object(api_uploads.tools, "storage_upload_progress", fetch_progress),
             patch.object(
                 api_uploads.versions,
                 "require_edit",
@@ -900,7 +909,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["status"], "created")
-        self.assertEqual(set(body.keys()), {"status", "expires_at"})
+        self.assertEqual(set(body.keys()), {"status", "expires_at", "progress"})
+        self.assertEqual(body["progress"], progress)
+        fetch_progress.assert_awaited_once_with("job-db")
         self.assertEqual(api_uploads.UPLOAD_JOBS["job-db"].status, "created")
         access_mods.assert_awaited_once()
         self.assertEqual(access_mods.await_args.args[1:], (7, "new_version"))
@@ -922,7 +933,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             "build_id": 13,
         }
         expired = api_uploads.jwt.encode(old_claims, secret, algorithm="HS256")
-        job = UploadRead(id="abcd1234", kind="mod_archive", status="created", transfer_url=f"https://storage.example/transfer/upload?token={expired}", ws_url="", owner_type="mod", owner_id=7, mode="create")
+        job = UploadRead(id="abcd1234", kind="mod_archive", status="created", transfer_url=f"https://storage.example/transfer/upload?token={expired}", ws_url="", owner_type="mod", owner_id=7, mode="create", build_id=13)
         access = AsyncMock(return_value=True)
         row = SimpleNamespace(**job.model_dump())
         session = _MutableSession(get_map={sql_catalog.UploadJob: row})
@@ -943,11 +954,11 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         token = api_uploads.parse_qs(api_uploads.urlsplit(response.json()["transfer_url"]).query)["token"][0]
         renewed = api_uploads.jwt.decode(token, secret, algorithms=["HS256"], audience="storage", issuer="manager")
         self.assertEqual(response.json()["build_id"], 13)
+        self.assertNotIn("mode", renewed)
         for name in (
             "job_id",
             "transfer_kind",
             "mod_id",
-            "mode",
             "pack_format",
             "target_path",
             "build_id",
@@ -1241,7 +1252,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
         api_uploads.UPLOAD_JOBS[job.id] = job
         row = SimpleNamespace(
             id=job.id, status="created", kind=job.kind, owner_type=job.owner_type,
-            owner_id=job.owner_id, mode=job.mode,
+            owner_id=job.owner_id, mode=job.mode, build_id=1, pack_format="zip",
         )
         build = SimpleNamespace(id=1, status="staging", mod_id=7, pack_format="zip")
         session = _MutableSession(
@@ -1259,7 +1270,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
             # The fake session does not implement database rollback.
             row.status = "created"
             response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
-            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn("retry-after", response.headers)
             self.assertEqual(api_uploads.UPLOAD_JOBS[job.id].status, "failed")
             self.assertEqual(row.status, "failed")
             response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
@@ -1311,18 +1323,17 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
                                       game=None)
-                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive", build_id=1, pack_format="zip",
                                       owner_type="mod", owner_id=7, mode="create")
                 build = SimpleNamespace(
                     id=1,
                     status="staging",
                     mod_id=7,
                     pack_format="zip",
-                    file_ref="mods/7/builds/abc",
+                    file_ref="mods/7/builds/job-archive",
                 )
                 session = _MutableSession(
-                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
-                    scalar_values=[build, build, build],
+                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row, sql_catalog.ModBuild: build},
                 )
                 api_uploads.UPLOAD_JOBS["job-archive"] = UploadRead(
                     id="job-archive", kind="mod_archive", status="created",
@@ -1348,6 +1359,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                                         "direct_bytes": 321,
                                         "torrent_bytes": 250,
                                         "unpacked_bytes": 654,
+                                        "content_hash": "digest",
+                                        "final_path": "archive/mods/7/builds/job-archive",
                                     },
                                     True,
                                 ),
@@ -1364,7 +1377,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     ),
                 ):
                     response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
-                    self.assertEqual(response.status_code, 503)
+                    expected = 202 if isinstance(first, tuple) and first[0] == 202 else 503
+                    self.assertEqual(response.status_code, expected)
                     self.assertEqual(response.headers["retry-after"], "2")
                     self.assertEqual(api_uploads.UPLOAD_JOBS["job-archive"].status, "created")
                     self.assertEqual(mod.condition, 1)
@@ -1394,7 +1408,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 mod = SimpleNamespace(id=7, name="Mod", description="Desc", public=0,
                                       condition=1, source="local", source_id=None,
                                       game=None)
-                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+                row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive", build_id=1, pack_format="zip",
                                       owner_type="mod", owner_id=7, mode="create",
                                       transfer_url="https://storage.example/transfer/upload",
                                       ws_url="wss://storage.example/transfer/ws/job-archive")
@@ -1403,11 +1417,10 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     status="staging",
                     mod_id=7,
                     pack_format="zip",
-                    file_ref="mods/7/builds/abc",
+                    file_ref="mods/7/builds/job-archive",
                 )
                 session = _MutableSession(
-                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
-                    scalar_values=[build, build, build],
+                    get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row, sql_catalog.ModBuild: build},
                 )
                 callback = {"job_id": row.id, "transfer_kind": "archive", "status": "success",
                             "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip",
@@ -1436,18 +1449,23 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 self.assertEqual(mod.condition, 1)
                 publish.assert_not_awaited()
 
-    def test_dedup_move_conflict_does_not_overwrite_concurrent_success(self) -> None:
+    def test_dedup_move_conflict_acknowledges_only_durable_outcomes(self) -> None:
+        for state in ("created", "completed", "failed"):
+            with self.subTest(state=state):
+                self._check_archive_move_conflict(state)
+
+    def _check_archive_move_conflict(self, state: str) -> None:
         mod = SimpleNamespace(id=7, name="Mod", description=None, public=0,
                               condition=1, source="local", source_id=None,
                               game=None)
-        row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive",
+        row = SimpleNamespace(id="job-archive", status="created", kind="mod_archive", build_id=1, pack_format="zip",
                               owner_type="mod", owner_id=7, mode="create")
         build = SimpleNamespace(
             id=1,
             status="staging",
             mod_id=7,
             pack_format="zip",
-            file_ref="mods/7/builds/abc",
+            file_ref="mods/7/builds/job-archive",
         )
         session = _MutableSession(
             get_map={sql_catalog.Mod: mod, sql_catalog.UploadJob: row},
@@ -1462,7 +1480,7 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                     "mod_id": 7, "build_id": 1, "mode": "create", "pack_format": "zip", "storage_layout": "dedup-v1"}
 
         async def conflicting_move(**_kwargs):
-            row.status = "completed"  # Another worker committed first.
+            row.status = state  # A concurrent callback may have committed first.
             return 409, {}, False
 
         with patch.object(api_uploads.tools, "decode_transfer_jwt", return_value=callback), \
@@ -1470,7 +1488,9 @@ class OAuthRefreshUploadTests(unittest.TestCase):
              patch.object(api_uploads.catalog, "AsyncSessionLocal", return_value=session):
             response = self.client.post("/internal/storage/transfer-completions", headers={"Authorization": "Bearer callback-token"})
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(row.status, "completed")
+        expected = "completed" if state == "completed" else "failed"
+        self.assertEqual(row.status, expected)
+        self.assertEqual(api_uploads.UPLOAD_JOBS[row.id].status, expected)
 
     def test_dedup_avatar_waits_for_confirmed_move(self) -> None:
         row = SimpleNamespace(
@@ -1524,7 +1544,8 @@ class OAuthRefreshUploadTests(unittest.TestCase):
                 "/internal/storage/transfer-completions",
                 headers={"Authorization": "Bearer callback-token"},
             )
-            self.assertEqual(first.status_code, 503)
+            self.assertEqual(first.status_code, 202)
+            self.assertEqual(first.headers["retry-after"], "2")
             self.assertEqual(user.avatar_url, "")
             self.assertEqual(row.status, "created")
             second = self.client.post(

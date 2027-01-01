@@ -5,11 +5,10 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Any, Literal, NoReturn, Sequence
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from opentelemetry import trace
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import aliased, joinedload, load_only
 
 from open_workshop_manager import mod_events, reputation, standarts, tools
@@ -33,10 +32,10 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.games.mod_counts import adjust_game_mod_count
 from open_workshop_manager.limits import LIMITS
-from open_workshop_manager.mods import file_deletion, versions
+from open_workshop_manager.mods import catalog_search, file_deletion, versions
 from open_workshop_manager.mods.author_counts import adjust_author_counts, is_listed
 from open_workshop_manager.mods.build_models import Id
-from open_workshop_manager.mods.relations import DEPENDENCY_KINDS, DependencyKind
+from open_workshop_manager.mods.relations import CONFLICT_KINDS, DEPENDENCY_KINDS, DependencyKind
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import (
     serialize_tag,
@@ -215,7 +214,7 @@ def _raise_unsupported_sort(request: Request, field: str) -> NoReturn:
                 "size_torrent",
                 "size_unpacked",
                 "created_at",
-                "file_updated_at",
+                "file_date",
                 "updated_at",
                 "source",
                 "downloads",
@@ -352,125 +351,6 @@ def _collect_dependency_filter_groups(
     return grouped
 
 
-def _filter_builds(stmt, independent, included, excluded, conflicts):
-    """Match all filters on one file of the latest release."""
-    files = versions.latest_builds()
-    rule = catalog.BuildRelation
-    target = aliased(catalog.Mod)
-    deps = (
-        select(rule.target_mod_id)
-        .select_from(rule)
-        .join(target, target.id == rule.target_mod_id)
-        .where(
-            rule.build_id == files.c.id,
-            rule.kind.in_(DEPENDENCY_KINDS),
-            target.condition == 0,
-            target.public == 0,
-        )
-        .correlate(files)
-    )
-    matching = select(files.c.mod_id).where(files.c.mod_id == catalog.Mod.id)
-    if independent:
-        matching = matching.where(~deps.exists())
-    for groups, positive in ((included, True), (excluded, False)):
-        for mode, ids in groups.items():
-            if not ids:
-                continue
-            subset = deps.where(rule.target_mod_id.in_(sorted(ids)))
-            if mode != "any":
-                subset = subset.where(rule.kind == mode)
-            if positive:
-                matching = matching.where(
-                    subset.having(
-                        func.count(func.distinct(rule.target_mod_id)) == len(ids)
-                    )
-                    .with_only_columns(func.count())
-                    .exists()
-                )
-            else:
-                matching = matching.where(~subset.exists())
-    if conflicts:
-        other = versions.latest_builds()
-        other_mod = aliased(catalog.Mod)
-
-        def blocks(source, target_file):
-            """Match a directed rule against the other file, including its tags."""
-
-            def boundary(key):
-                return (
-                    select(catalog.ModVersion.version_order)
-                    .where(catalog.ModVersion.id == key)
-                    .correlate(rule)
-                    .scalar_subquery()
-                )
-
-            lo = boundary(rule.lower_version_id)
-            hi = boundary(rule.upper_version_id)
-            tags = catalog.relation_tags
-            assigned = catalog.build_tags
-            missing_tag = (
-                select(1)
-                .select_from(tags)
-                .where(
-                    tags.c.relation_id == rule.id,
-                    ~select(1)
-                    .select_from(assigned)
-                    .where(
-                        assigned.c.build_id == target_file.c.id,
-                        assigned.c.tag_id == tags.c.tag_id,
-                    )
-                    .correlate(tags, target_file)
-                    .exists(),
-                )
-                .correlate(rule, target_file)
-                .exists()
-            )
-            order = target_file.c.version_order
-            return (
-                select(1)
-                .select_from(rule)
-                .where(
-                    rule.build_id == source.c.id,
-                    rule.target_mod_id == target_file.c.mod_id,
-                    rule.kind == "conflict",
-                    or_(
-                        rule.target_build_id.is_(None),
-                        rule.target_build_id == target_file.c.id,
-                    ),
-                    or_(
-                        rule.lower_version_id.is_(None),
-                        order > lo,
-                        and_(rule.lower_inclusive, order == lo),
-                    ),
-                    or_(
-                        rule.upper_version_id.is_(None),
-                        order < hi,
-                        and_(rule.upper_inclusive, order == hi),
-                    ),
-                    ~missing_tag,
-                )
-                .correlate(source, target_file)
-                .exists()
-            )
-
-        # Keep a file when each excluded mod has at least one compatible variant.
-        incompatible = (
-            select(1)
-            .select_from(other)
-            .join(other_mod, other_mod.id == other.c.mod_id)
-            .where(
-                other.c.mod_id.in_(conflicts),
-                other_mod.public == 0,
-                other_mod.condition == 0,
-            )
-            .group_by(other.c.mod_id)
-            .having(func.min(or_(blocks(files, other), blocks(other, files))) == 1)
-            .correlate(files)
-        )
-        matching = matching.where(~incompatible.exists())
-    return stmt.where(matching.exists())
-
-
 async def _load_mod_feed_tag_groups(session, game: int) -> list[dict[str, object]]:
     tag_exists = (
         select(1)
@@ -497,9 +377,11 @@ def _card_query(stmt, *, joined=False):
     return stmt.add_columns(build).options(
         load_only(
             build.size_direct,
+            build.version_id,
             build.size_torrent,
             build.size_unpacked,
             build.published_at,
+            build.file_replaced_at,
             raiseload=True,
         )
     )
@@ -525,6 +407,8 @@ def _serialize_mod_base(
         "downloads": int(getattr(row, "downloads", 0) or 0),
         "rating": int(getattr(row, "rating", 0) or 0),
         "votes_count": int(getattr(row, "votes_count", 0) or 0),
+        "build_id": build.id if build else None,
+        "version_id": build.version_id if build else None,
         "size_direct": build.size_direct if build else None,
         "size_torrent": build.size_torrent if build else None,
         "size_unpacked": build.size_unpacked if build else None,
@@ -535,12 +419,13 @@ def _serialize_mod_base(
         payload["description"] = getattr(row, "description", None)
     if include is None or "dates" in include:
         payload["created_at"] = getattr(row, "date_creation", None)
-        payload["file_updated_at"] = build.published_at if build else None
+        payload["file_published_at"] = build.published_at if build else None
+        payload["file_replaced_at"] = build.file_replaced_at if build else None
         payload["updated_at"] = getattr(row, "date_edit", None)
     return payload
 
 
-async def _load_mod_includes_batch(session, rows, include: set[str], request: Request):
+async def _load_mod_includes_batch(session, rows, include: set[str], request: Request, *, relation_limit=None):
     """Load each requested relation once for the whole page of mods."""
     data: dict[int, dict[str, Any]] = {int(row.id): {} for row in rows}
     ids = list(data)
@@ -571,21 +456,21 @@ async def _load_mod_includes_batch(session, rows, include: set[str], request: Re
             data[int(mod_id)]["tags"].append(tag)
 
     if "builds" in include:
-        latest = versions.latest_builds()
+        latest = catalog.search_builds
         builds = (
             await session.execute(
                 select(catalog.ModBuild, catalog.ModVersion.name)
-                .join(latest, latest.c.id == catalog.ModBuild.id)
+                .join(latest, latest.c.build_id == catalog.ModBuild.id)
                 .join(
                     catalog.ModVersion,
                     catalog.ModVersion.id == catalog.ModBuild.version_id,
                 )
                 .where(latest.c.mod_id.in_(ids))
-                .order_by(*versions.newest_build_first())
+                .order_by(latest.c.mod_id, latest.c.priority)
             )
         ).all()
         file_ids = [b.id for b, _ in builds]
-        rules = await versions.read_rules(session, request, file_ids)
+        rules, counts = await versions.read_rules(session, request, file_ids, relation_limit=relation_limit)
         table = catalog.build_tags
         tags = await versions.tags_by(session, table, table.c.build_id, file_ids)
         for mod_id in ids:
@@ -594,8 +479,10 @@ async def _load_mod_includes_batch(session, rows, include: set[str], request: Re
             data[b.mod_id]["builds"].append(
                 dict(
                     **versions.build_view(b),
+                    edit_revision=b.edit_revision,
                     version_name=name,
                     relations=rules[b.id],
+                    relation_counts=counts.get(b.id),
                     tag_ids=tags[b.id],
                 )
             )
@@ -633,6 +520,7 @@ async def _serialize_mod_with_includes(
     current_vote: int | None = None,
     votes_count: int = 0,
     preloaded: dict[str, Any] | None = None,
+    relation_limit: int | None = None,
     build: catalog.ModBuild | None = None,
 ) -> ModRead:
     payload = _serialize_mod_base(row, include, build=build)
@@ -647,7 +535,8 @@ async def _serialize_mod_with_includes(
         payload.pop("description", None)
     if "dates" not in include:
         payload.pop("created_at", None)
-        payload.pop("file_updated_at", None)
+        payload.pop("file_replaced_at", None)
+        payload.pop("file_published_at", None)
         payload.pop("updated_at", None)
 
     if "game" in include and game_id is not None:
@@ -689,7 +578,7 @@ async def _serialize_mod_with_includes(
     if "builds" in include:
         if preloaded is None:
             payload["builds"] = (
-                await _load_mod_includes_batch(session, [row], {"builds"}, request)
+                await _load_mod_includes_batch(session, [row], {"builds"}, request, relation_limit=relation_limit)
             )[row.id]["builds"]
         else:
             payload["builds"] = preloaded["builds"]
@@ -723,18 +612,6 @@ async def _serialize_mod_with_includes(
     return ModRead.model_validate(payload)
 
 
-def _sanitize_filename(name: str, mod_id: int) -> str:
-    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
-    safe_chars: list[str] = []
-    for ch in name:
-        if ch in allowed:
-            safe_chars.append(ch)
-        elif ch.isspace():
-            safe_chars.append("_")
-    safe_name = "".join(safe_chars).strip("_")
-    return safe_name or f"mod_{mod_id}"
-
-
 @router.get(
     "/mods",
     dependencies=[Depends(tag_language)],
@@ -748,6 +625,9 @@ def _sanitize_filename(name: str, mod_id: int) -> str:
         "Use filters for IDs, tags, independent mods, dependency rules, conflict exclusions, source fields, "
         "game, size ranges, and `include` to opt into extra fields such as `description`, `dates`, `game`, "
         "`tags`, `builds`, `authors`, and `resources`.\n\n"
+        "The returned version_id and build_id identify the newest published build of the latest "
+        "release matching all dependency, conflict and size filters. Tags filter the mod itself. "
+        "Card sizes and file dates describe that same build.\n\n"
         "Sorting also supports `rating`, which uses the approval percentage stored in the database.\n\n"
         "Dependency filters accept bare mod IDs as `any`, or explicit rules such as "
         "`123:required`, `123:optional`, and `123:any` so each mod can be configured independently."
@@ -774,6 +654,8 @@ async def list_mods(
     ids: list[int] = Query(default_factory=list, description="Limit results to these mod IDs."),
     tags: list[int] = Query(default_factory=list, description="Require all of these tag IDs."),
     excluded_tags: list[int] = Query(default_factory=list, description="Exclude any mod that has one of these tags."),
+    relation_build_id: Id | None = None,
+    relation_kind: Literal["required", "optional", "conflicts"] | None = None,
     independent: bool = Query(
         False, description="Only return mods without any required or optional dependencies."
     ),
@@ -821,6 +703,11 @@ async def list_mods(
     ),
 ):
     include_set = _normalize_include(request, include)
+    if (relation_build_id is None) != (relation_kind is None):
+        raise standarts.BadRequestError(
+            detail="Provide relation_build_id and relation_kind together.",
+            instance=str(request.url), code="INVALID_RELATION_FILTER",
+        )
     source_ids = [item for item in (stringify_source_id(value) for value in source_ids) if item is not None]
     if size_direct_min is not None and size_direct_max is not None and size_direct_min > size_direct_max:
         raise standarts.BadRequestError(
@@ -849,11 +736,11 @@ async def list_mods(
     show_not_public = bool(show_not_public and author_id is not None)
 
     dependent_mod = aliased(catalog.Mod)
-    latest = versions.latest_builds()
+    latest = catalog.search_builds
     rule = catalog.BuildRelation
     dependents_count_stmt = (
         select(func.count(func.distinct(rule.mod_id)))
-        .join(latest, latest.c.id == rule.build_id)
+        .join(latest, latest.c.build_id == rule.build_id)
         .join(dependent_mod, dependent_mod.id == rule.mod_id)
         .where(
             rule.target_mod_id == catalog.Mod.id,
@@ -872,7 +759,23 @@ async def list_mods(
 
     async with catalog.AsyncSessionLocal() as session:
         stmt = select(catalog.Mod).where(catalog.Mod.condition == 0)
-        if author_id is None:
+        if relation_build_id is not None:
+            # Opposite direction to dependencies: targets of one exact published build.
+            source = await session.scalar(
+                select(catalog.ModBuild.mod_id)
+                .join(catalog.ModVersion, catalog.ModVersion.id == catalog.ModBuild.version_id)
+                .where(catalog.ModBuild.id == relation_build_id, *versions.active())
+            )
+            if source is None or not await tools.access_mods(
+                request=request, mods_ids=[source], check_mode=True
+            ):
+                versions.missing()
+            kinds = CONFLICT_KINDS if relation_kind == "conflicts" else (relation_kind,)
+            targets = select(rule.target_mod_id).where(
+                rule.build_id == relation_build_id, rule.kind.in_(kinds)
+            )
+            stmt = stmt.where(catalog.Mod.id.in_(targets))
+        if not show_not_public:
             stmt = stmt.where(catalog.Mod.public == 0)
         if ids:
             stmt = stmt.where(catalog.Mod.id.in_(ids))
@@ -895,18 +798,17 @@ async def list_mods(
         if name:
             stmt = stmt.where(catalog.Mod.name.ilike(f"%{name}%"))
         ranges = (
-            (catalog.ModBuild.size_direct, size_direct_min, size_direct_max),
-            (catalog.ModBuild.size_torrent, size_torrent_min, size_torrent_max),
-            (catalog.ModBuild.size_unpacked, size_unpacked_min, size_unpacked_max),
+            (catalog.search_builds.c.size_direct, size_direct_min, size_direct_max),
+            (catalog.search_builds.c.size_torrent, size_torrent_min, size_torrent_max),
+            (catalog.search_builds.c.size_unpacked, size_unpacked_min, size_unpacked_max),
         )
-        by_size = any(lo is not None or hi is not None for _, lo, hi in ranges)
-        if by_size:
-            stmt = versions.with_card_build(stmt)
-            for column, lo, hi in ranges:
-                if lo is not None:
-                    stmt = stmt.where(column >= lo)
-                if hi is not None:
-                    stmt = stmt.where(column <= hi)
+        filtered_build = bool(
+            independent
+            or dependencies
+            or excluded_dependencies
+            or excluded_conflicts
+            or any(lo is not None or hi is not None for _, lo, hi in ranges)
+        )
         if tags:
             for tag_id in tags:
                 stmt = stmt.where(catalog.Mod.tags.any(catalog.Tag.id == tag_id))
@@ -919,9 +821,10 @@ async def list_mods(
                 )
                 .exists()
             )
-        if independent or dependencies or excluded_dependencies or excluded_conflicts:
-            stmt = _filter_builds(
-                stmt,
+        page_by_downloads = sort.strip() in {"downloads", "-downloads"}
+        early_page = None
+        if filtered_build:
+            criteria = (
                 independent,
                 _collect_dependency_filter_groups(
                     request, field="dependencies", values=dependencies
@@ -930,7 +833,12 @@ async def list_mods(
                     request, field="excluded_dependencies", values=excluded_dependencies
                 ),
                 excluded_conflicts,
+                ranges,
             )
+            narrow = bool(name or ids or author_id is not None or tags or source_ids or relation_build_id)
+            if page_by_downloads and not narrow and not show_not_public:
+                early_page = stmt
+            stmt = catalog_search.filter_mods(stmt, *criteria, narrow=narrow)
         if show_not_public:
             candidate_ids = [
                 int(mod_id)
@@ -954,16 +862,23 @@ async def list_mods(
                 return make_list_response([], page=page, page_size=page_size, total=0)
 
             stmt = stmt.where(catalog.Mod.id.in_(allowed_ids))
-        else:
-            stmt = stmt.where(catalog.Mod.public == 0)
 
-        count_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
+        count_stmt = stmt.with_only_columns(func.count(), maintain_column_froms=True)
         # SQL spans begin only after pool checkout. Make that wait visible so a
         # saturated pool or slow connection cannot masquerade as SQL latency.
         with trace.get_tracer(__name__).start_as_current_span("db.connection.acquire catalog"):
             await session.connection()
         total = int((await session.scalar(count_stmt)) or 0)
         offset = page * page_size
+        if offset >= total:
+            return make_list_response([], page=page, page_size=page_size, total=total)
+
+        # For early pages, scan the downloads index only until the page fills.
+        # Beyond the first quarter, reusing the bulk filter avoids thousands
+        # of per-file conflict checks for rows discarded by OFFSET.
+        if early_page is not None and offset + page_size <= total // 4:
+            stmt = catalog_search.filter_mods(early_page, *criteria, narrow=True)
+
         # A stable tie-breaker prevents duplicates or omissions between pages when
         # many imported mods share the same timestamp or download count.
         id_order = catalog.Mod.id.desc() if sort.strip().startswith("-") else catalog.Mod.id.asc()
@@ -978,20 +893,8 @@ async def list_mods(
             columns.append(catalog.Mod.description)
         if "dates" in include_set:
             columns.extend([catalog.Mod.date_creation, catalog.Mod.date_edit])
-        # A covering index can filter names and pick the page without reading
-        # every matching full mod row. Keep uncommon, more complex filters on
-        # their existing query path until their plans have been measured.
-        indexed_name_search = (
-            bool(name)
-            and sort.strip() in {"downloads", "-downloads"}
-            and author_id is None
-            and not any((
-                ids, tags, excluded_tags, dependencies, excluded_dependencies,
-                excluded_conflicts, sources, source_ids,
-            ))
-            and not by_size
-        )
-        if indexed_name_search:
+        # Select IDs before reading wide rows or joining the build used by the card.
+        if page_by_downloads:
             page_rows = (
                 stmt.with_only_columns(catalog.Mod.id, catalog.Mod.downloads)
                 .order_by(sort_clause, id_order)
@@ -1017,7 +920,14 @@ async def list_mods(
                 stmt.options(load_only(*columns, raiseload=True))
                 .order_by(sort_clause, id_order).offset(offset).limit(page_size)
             )
-        cards = (await session.execute(_card_query(list_stmt, joined=by_size))).all()
+        if filtered_build:
+            choice = catalog_search.chosen_build(*criteria)
+            list_stmt = list_stmt.join(
+                catalog.ModBuild,
+                (catalog.ModBuild.mod_id == catalog.Mod.id)
+                & (catalog.ModBuild.id == choice),
+            )
+        cards = (await session.execute(_card_query(list_stmt, joined=filtered_build))).all()
         rows = [row for row, _ in cards]
         mod_ids = [int(row.id) for row in rows]
         vote_counts = await _load_mod_vote_counts(mod_ids)
@@ -1050,7 +960,8 @@ async def list_mods(
                 payload.pop("short_description", None)
                 payload.pop("description", None)
                 payload.pop("created_at", None)
-                payload.pop("file_updated_at", None)
+                payload.pop("file_replaced_at", None)
+                payload.pop("file_published_at", None)
                 payload.pop("updated_at", None)
                 items.append(payload)
 
@@ -1145,16 +1056,21 @@ async def get_mod_feed(
         else:
             stmt = stmt.where(catalog.Mod.public == 0)
 
-        # Aggregate all bounds in one database scan, without selecting whole mod rows.
-        bounds_stmt = versions.with_card_build(stmt).with_only_columns(
-            func.count(),
-            func.min(catalog.ModBuild.size_direct),
-            func.max(catalog.ModBuild.size_direct),
-            func.min(catalog.ModBuild.size_torrent),
-            func.max(catalog.ModBuild.size_torrent),
-            func.min(catalog.ModBuild.size_unpacked),
-            func.max(catalog.ModBuild.size_unpacked),
-        ).order_by(None)
+        # Include every selectable variant in the ranges. Count a mod only once.
+        files = catalog.search_builds
+        bounds_stmt = (
+            stmt.outerjoin(files, files.c.mod_id == catalog.Mod.id)
+            .with_only_columns(
+                func.count(func.distinct(catalog.Mod.id)),
+                func.min(files.c.size_direct),
+                func.max(files.c.size_direct),
+                func.min(files.c.size_torrent),
+                func.max(files.c.size_torrent),
+                func.min(files.c.size_unpacked),
+                func.max(files.c.size_unpacked),
+            )
+            .order_by(None)
+        )
         mods_count, size_direct_min, size_direct_max, size_torrent_min, size_torrent_max, size_unpacked_min, size_unpacked_max = (
             await session.execute(bounds_stmt)
         ).one()
@@ -1196,6 +1112,7 @@ async def get_mod_feed(
 async def get_mod(
     request: Request,
     mod_id: int,
+    relation_limit: versions.RelationLimit = None,
     include: list[ModIncludeField] = Query(
         default_factory=list,
         description="Additional fields to include in the mod object.",
@@ -1223,6 +1140,7 @@ async def get_mod(
                 include_set,
                 current_vote=current_vote,
                 votes_count=votes_count,
+                relation_limit=relation_limit,
                 build=build,
             )
         payload = _serialize_mod_base(row, build=build)
@@ -1325,6 +1243,9 @@ async def create_mod(
     access_result = await tools.access_mod_add(request=request)
     required_right = access_result.anonymous_add if payload.without_author else access_result.add
     tools.require_access_right(request, access_result, required_right)
+    if payload.publish_stub:
+        game_access = await tools.access_game_action(request=request, game_id=payload.game_id)
+        tools.require_access_right(request, game_access, game_access.publish_stub)
 
     if not await tools.check_game_exists(payload.game_id):
         raise standarts.StandardAPIError(
@@ -1390,6 +1311,8 @@ async def create_mod(
                     mod_id=mod.id, user_id=access_result.owner_id, owner=True
                 )
             )
+        if payload.publish_stub:
+            await versions.refresh_card(session, mod, publish_stub=True)
         await session.commit()
         response.headers["Location"] = f"/mods/{mod.id}"
         return ModRead.model_validate(_serialize_mod_base(mod))
@@ -1671,7 +1594,7 @@ async def delete_mod(request: Request, mod_id: int) -> Response:
 
 async def _register_download(
     request: Request, mod_id: int, build_id: int
-) -> dict[str, str]:
+) -> str:
     await tools.access_mods(request=request, mods_ids=[mod_id])
 
     async with catalog.AsyncSessionLocal() as session:
@@ -1715,15 +1638,7 @@ async def _register_download(
         )
         await session.commit()
 
-    filename = (
-        build.filename
-        if build.pack_format == "jar"
-        else _sanitize_filename(getattr(mod, "name", "") or "", mod_id)
-    )
-    return {
-        "download_url": f"{STORAGE_URL}/download/archive/{build.file_ref}?filename={quote(filename, safe='')}",
-        "filename": filename,
-    }
+    return f"{STORAGE_URL}/download/archive/{build.file_ref}"
 
 
 @router.post(
@@ -1748,8 +1663,7 @@ async def download_url(
     return ModDownloadUrlRead(
         mod_id=mod_id,
         build_id=build_id,
-        download_url=download["download_url"],
-        filename=download["filename"],
+        download_url=download,
         expires_at=None,
     )
 

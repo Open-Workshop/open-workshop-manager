@@ -21,7 +21,7 @@ runs:
         MIGRATIONS_PREPARED: ${{ inputs.migrations_prepared }}
       run: |
         set -euo pipefail
-        case "$ROLE:$COMPONENT" in base:manager|base:website|base:access|base:botfilter|storage:access|storage:storage|storage:botfilter) ;; *) exit 1 ;; esac
+        case "$ROLE:$COMPONENT" in base:manager|base:access|base:botfilter|storage:access|storage:storage|storage:botfilter) ;; *) exit 1 ;; esac
         case "$PHASE" in probe|stage|activate|discard|rollback) ;; *) exit 1 ;; esac
         umask 077
         mkdir -p "$HOME/.ssh"

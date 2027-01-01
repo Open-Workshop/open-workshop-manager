@@ -183,6 +183,7 @@ def _mod_response(catalog: bool, download: bool) -> access_client.ModResponse:
                 "reason": "delete",
                 "reason_code": "forbidden",
             },
+            "sizes": {"value": False, "reason": "denied", "reason_code": "forbidden"},
             "download": {
                 "value": download,
                 "reason": "download" if download else "hidden",
@@ -328,6 +329,7 @@ class AccessServicePassThroughTests(unittest.TestCase):
 
     def test_resolve_game_uses_access_post_endpoint(self) -> None:
         access_payload = {
+            "publish_stub": {"value": True, "reason":"owner","reason_code":"owner"},
             "authenticated": True,
             "owner_id": 42,
             "edit": {

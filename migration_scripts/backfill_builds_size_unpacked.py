@@ -105,7 +105,7 @@ async def load_builds(limit: int) -> list[tuple[int, str]]:
         return [(build_id, file_ref) for build_id, file_ref in result]
 
 
-async def flush_updates(rows: list[dict[str, int]], dry_run: bool) -> int:
+async def flush_updates(rows: list[dict[str, int | str]], dry_run: bool) -> int:
     if not rows:
         return 0
     if dry_run:
@@ -117,7 +117,16 @@ async def flush_updates(rows: list[dict[str, int]], dry_run: bool) -> int:
             text(
                 "UPDATE mod_builds "
                 "SET size_unpacked=:size_unpacked "
-                "WHERE id=:id AND status='published' AND size_unpacked IS NULL"
+                "WHERE id=:id AND file_ref=:file_ref AND status='published' AND size_unpacked IS NULL"
+            ),
+            rows,
+        )
+        # A file may have been replaced between HEAD and this transaction.
+        # Mirror only the value actually accepted by the authoritative build.
+        await connection.execute(
+            text(
+                "UPDATE mod_search_builds s JOIN mod_builds b ON b.id=s.build_id "
+                "SET s.size_unpacked=b.size_unpacked WHERE b.id=:id AND b.file_ref=:file_ref"
             ),
             rows,
         )
@@ -224,7 +233,8 @@ async def run(args: argparse.Namespace) -> int:
 
     updated = 0
     processed = 0
-    pending_updates: list[dict[str, int]] = []
+    references = dict(builds)
+    pending_updates: list[dict[str, int | str]] = []
 
     counters = {
         "ok": 0,
@@ -259,7 +269,11 @@ async def run(args: argparse.Namespace) -> int:
 
             if result.status == "ok" and result.unpacked_bytes is not None:
                 pending_updates.append(
-                    {"id": result.build_id, "size_unpacked": int(result.unpacked_bytes)}
+                    {
+                        "id": result.build_id,
+                        "file_ref": references[result.build_id],
+                        "size_unpacked": int(result.unpacked_bytes),
+                    }
                 )
                 logging.info(
                     "Build %s -> unpacked=%s (%s)",

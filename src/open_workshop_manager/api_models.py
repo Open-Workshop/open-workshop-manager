@@ -3,10 +3,11 @@ from __future__ import annotations
 import datetime
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from open_workshop_manager.limits import LIMITS
+from open_workshop_manager.mods.filenames import ArchiveFilename
 from open_workshop_manager.mods.relations import RelationKind
 
 
@@ -262,6 +263,9 @@ class ResourceListResponse(ListResponse[ResourceRead | str]):
 
 
 class BuildRelationRead(ReadModel):
+    target_filename: str | None = None
+    lower_version_name: str | None = None
+    upper_version_name: str | None = None
     id: int
     build_id: int
     target_mod_id: int
@@ -294,10 +298,19 @@ class BuildRead(ReadModel):
     size_torrent: int | None = None
     size_unpacked: int | None = None
     published_at: datetime.datetime | None = None
-    supersedes_id: int | None = None
+    file_replaced_at: datetime.datetime | None = None
+
+
+class RelationCounts(ReadModel):
+    required: int
+    optional: int
+    conflicts: int
+    requirements: int
 
 
 class BuildDetail(BuildRead):
+    relation_counts: RelationCounts | None = None
+    edit_revision: int = 0
     tag_ids: list[int]
     relations: list[BuildRelationRead | HiddenBuildTarget]
 
@@ -335,11 +348,18 @@ class ModRead(ReadModel):
     )
     current_vote: int | None = None
     downloads: int | None = None
+    version_id: int | None = Field(
+        default=None, description="Release of the selected card build."
+    )
+    build_id: int | None = Field(
+        default=None, description="Published file used for card sizes and dates."
+    )
     size_direct: int | None = None
     size_torrent: int | None = None
     size_unpacked: int | None = None
     created_at: datetime.datetime | None = None
-    file_updated_at: datetime.datetime | None = None
+    file_published_at: datetime.datetime | None = None
+    file_replaced_at: datetime.datetime | None = None
     updated_at: datetime.datetime | None = None
     game: GameRead | None = None
     tags: list[TagRead] | None = None
@@ -394,6 +414,10 @@ class ModpackRead(ReadModel):
 
 
 class ModpackModRead(ReadModel):
+    available: bool = Field(description="The pinned build is currently published.")
+    filename: str | None = None
+    version_name: str | None = None
+    size_direct: int | None = None
     build_id: int
     mod_id: int
     sort_order: int = 0
@@ -401,6 +425,7 @@ class ModpackModRead(ReadModel):
 
 
 class ModpackModsRead(ReadModel):
+    revision: int
     modpack_id: int
     items: list[ModpackModRead]
 
@@ -411,11 +436,51 @@ class ModpackModUpsert(ApiModel):
     auto_added: bool = False
 
 
-class ModpackModsUpsert(ApiModel):
+class Composition(ApiModel):
     items: list[ModpackModUpsert] = Field(max_length=LIMITS.build.members_max)
 
 
+MemberId = Annotated[int, Field(ge=1, le=2147483647)]
+MemberPosition = Annotated[int, Field(ge=0, lt=LIMITS.build.members_max)]
+
+
+class MemberAdd(ModpackModUpsert):
+    sort_order: MemberPosition | None = None
+
+
+class MemberUpdate(ApiModel):
+    mod_id: MemberId
+    build_id: MemberId | None = None
+    auto_added: bool | None = None
+    sort_order: MemberPosition | None = None
+
+    @model_validator(mode="after")
+    def check_fields(self):
+        if not self.model_fields_set - {"mod_id"} or None in self.model_dump(exclude_unset=True).values():
+            raise ValueError("Provide non-null member changes.")
+        return self
+
+
+class ModpackModsPatch(ApiModel):
+    revision: int = Field(ge=0)
+    add: list[MemberAdd] = Field(default_factory=list, max_length=LIMITS.build.members_max)
+    update: list[MemberUpdate] = Field(default_factory=list, max_length=LIMITS.build.members_max)
+    remove: list[MemberId] = Field(default_factory=list, max_length=LIMITS.build.members_max)
+
+    @model_validator(mode="after")
+    def check_changes(self):
+        entries = [*self.add, *self.update]
+        ids = [m.mod_id for m in entries] + self.remove
+        positions = [m.sort_order for m in entries if m.sort_order is not None]
+        if not ids or len(ids) != len(set(ids)) or len(entries) > LIMITS.build.members_max:
+            raise ValueError("Supply one operation per mod.")
+        if len(set(positions)) != len(positions):
+            raise ValueError("Duplicate final position.")
+        return self
+
+
 class ModCreate(ApiModel):
+    publish_stub: bool = False
     name: str = Field(min_length=1, max_length=LIMITS.mod.name_max)
     short_description: str | None = Field(
         default=None, max_length=LIMITS.mod.short_desc_max
@@ -540,9 +605,25 @@ class ModAuthorUpsert(ApiModel):
     owner: bool = False
 
 
+PermissionCode = Annotated[str, Field(min_length=3, max_length=128, pattern=r"^[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*){1,2}$")]
+
+
+class PermissionChanges(ApiModel):
+    add: dict[PermissionCode, bool] = Field(default_factory=dict)
+    update: dict[PermissionCode, bool] = Field(default_factory=dict)
+    remove: list[PermissionCode] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_codes(self):
+        codes = [*self.add,*self.update,*self.remove]
+        if not codes or len(codes) != len(set(codes)):
+            raise ValueError("Supply one operation per permission.")
+        return self
+
+
 class GameModeratorUpsert(ApiModel):
     rights_set_id: int | None = Field(default=None, gt=0)
-    permissions_override: str | None = None
+    permissions_override: PermissionChanges | None = None
 
 
 class GameModeratorRead(ReadModel):
@@ -634,7 +715,6 @@ class ModDownloadUrlRead(ApiModel):
     mod_id: int
     build_id: int
     download_url: str
-    filename: str
     expires_at: datetime.datetime | None = None
 
 
@@ -652,17 +732,86 @@ class UploadRead(ReadModel):
     resource_id: int | None = None
 
 
+class UploadWork(ReadModel):
+    phase: Literal[
+        "restoring", "checking", "unpacking", "checking_jar", "preparing", "storing",
+        "retrying", "publishing", "waiting",
+    ]
+    attempt: int = Field(ge=0, description="Processing attempts started, zero while first queued.")
+    elapsed_seconds: int = Field(ge=0, description="Time since acceptance, including queue and retries.")
+    processed_bytes: int | None = Field(
+        default=None, ge=0, description="Source bytes restored or checked, or decoded bytes when unpacking.",
+    )
+    files: int | None = Field(default=None, ge=0, description="Regular files fully decoded.")
+    verified_bytes: int | None = Field(
+        default=None, ge=0, description="New compressed bytes verified for this job alone.",
+    )
+    write_bytes: int | None = Field(
+        default=None, gt=0, description="Total new compressed bytes for this archive after deduplication.",
+    )
+
+    @model_validator(mode="after")
+    def consistent_write(self):
+        if self.write_bytes is not None:
+            if self.phase != "storing" or self.verified_bytes is None or self.verified_bytes > self.write_bytes:
+                raise ValueError("Invalid archive write progress")
+        if self.verified_bytes is not None and self.phase not in ("storing", "retrying"):
+            raise ValueError("Verified bytes require a write or retry")
+        return self
+
+
+class UploadProgress(ReadModel):
+    work: UploadWork | None = None
+    state: Literal[
+        "receiving", "paused", "queued", "processing", "finalizing", "interrupted", "expired",
+        "recovering", "failed", "unavailable",
+    ]
+    bytes: int = Field(ge=0, description="Bytes confirmed by Storage, excluding incomplete parts.")
+    total: int | None = Field(default=None, gt=0, description="Original file size in bytes, if known.")
+    resume_seconds: int | None = Field(
+        default=None, gt=0,
+        description="Seconds remaining until the paused upload expires. Reading does not extend it.",
+    )
+
+    @model_validator(mode="after")
+    def consistent_progress(self):
+        if self.work:
+            if self.state not in ("queued", "processing", "finalizing"):
+                raise ValueError("Work requires an accepted upload")
+            if self.work.phase in ("checking", "restoring") and self.work.processed_bytes is not None:
+                if self.total is None or self.work.processed_bytes > self.total:
+                    raise ValueError("Invalid source byte count")
+        if self.total is not None and self.bytes > self.total:
+            raise ValueError("Confirmed bytes exceed the file size")
+        if self.state == "paused":
+            if self.total is None or not self.bytes or self.resume_seconds is None:
+                raise ValueError("Paused uploads require size, saved bytes and remaining time")
+        elif self.resume_seconds is not None:
+            raise ValueError("Only paused uploads have a resume deadline")
+        return self
+
+
+class BuildUploadRead(UploadProgress):
+    id: str
+    build_id: int
+    mode: Literal["create", "replace"]
+    filename: str
+
+
+class BuildUploadListResponse(ListResponse[BuildUploadRead]):
+    pass
+
+
 class UploadStatusRead(ReadModel):
     status: str
+    progress: UploadProgress | None = None
     expires_at: datetime.datetime | None = None
 
 
 class UploadCreate(ApiModel):
     version_id: int | None = Field(default=None, ge=1, le=2147483647)
-    supersedes_id: int | None = Field(default=None, ge=1, le=2147483647)
-    filename: str | None = Field(
-        default=None, min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+$"
-    )
+    build_id: int | None = Field(default=None, ge=1, le=2147483647)
+    filename: ArchiveFilename | None = None
     request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     kind: Literal["mod_archive", "resource_image", "profile_avatar"]
     owner_type: Literal["mod", "resource", "profile"]
@@ -763,11 +912,7 @@ class ProfilePasswordPatch(ApiModel):
 class ProfileRightsPatch(ApiModel):
     admin: bool | None = None
     rights_set_id: int | None = Field(default=None, gt=0)
-    permissions_override: str | None = None
-
-
-class ProfilePermissionPatch(ApiModel):
-    value: bool | None
+    permissions_override: PermissionChanges | None = None
 
 
 class SessionCreate(ApiModel):

@@ -9,11 +9,13 @@ from contextlib import asynccontextmanager
 from time import monotonic
 
 from fastapi import APIRouter, Request
-from sqlalchemy import select
+from sqlalchemy import or_, select, tuple_
 
 from open_workshop_manager import standarts
 from open_workshop_manager.mods.build_models import BuildReport, CheckBuilds
 from open_workshop_manager.mods.solver import Budget, Exhausted, File, solve
+from open_workshop_manager.mods.tag_serialization import serialize_tag
+from open_workshop_manager.mods.catalog_search import newest_build_first
 from open_workshop_manager.mods.versions import (
     BUILD_ERRORS,
     active,
@@ -88,7 +90,7 @@ async def admission(request: Request) -> AsyncIterator[None]:
             del _running[key]
 
 
-async def resolve(session, request, payload, budget, authorized_mods=None):
+async def resolve(session, request, payload, budget, authorized_mods=None, affected=None):
     async def read(query):
         budget.spend()
         rows = (await session.execute(query.limit(budget.rows + 1))).all()
@@ -108,7 +110,7 @@ async def resolve(session, request, payload, budget, authorized_mods=None):
         select(B.id, B.mod_id, B.version_id, V.version_order)
         .join(V, V.id == B.version_id)
         .where(B.game_id == payload.game_id, *active())
-        .order_by(V.version_order.desc(), B.id.desc())
+        .order_by(V.version_order.desc(), *newest_build_first())
     )
     pins = (
         await read(base.where(B.id.in_(payload.build_ids))) if payload.build_ids else []
@@ -142,9 +144,25 @@ async def resolve(session, request, payload, budget, authorized_mods=None):
             file = File(bid, mid, vid, pos, frozenset(tags[bid]))
             candidates[mid].append(file)
             by_id[bid] = file
-        rows = [
-            r for r, in await read(select(R).where(R.build_id.in_(ids)).order_by(R.id))
-        ]
+        query = select(R).where(R.build_id.in_(ids))
+        if not payload.resolve and not payload.mod_ids:
+            # Absent optional/conflicting targets cannot affect a fixed selection.
+            query = query.where(or_(R.kind == "required", R.target_mod_id.in_(roots)))
+            if affected is not None:
+                # A previously hidden required dependency may now be visible.
+                # Revalidate its group as a unit, including unchanged alternatives.
+                touched = or_(
+                    R.target_mod_id.in_(affected),
+                    (R.kind == "required") & R.target_mod_id.not_in(roots),
+                )
+                groups = select(R.build_id, R.any_of_group_id).where(
+                    R.build_id.in_(ids), R.any_of_group_id.is_not(None), touched
+                ).correlate(None)
+                query = query.where(or_(
+                    R.build_id.in_([bid for bid, mid, *_ in batch if mid in affected]),
+                    touched, tuple_(R.build_id, R.any_of_group_id).in_(groups),
+                ))
+        rows = [r for r, in await read(query.order_by(R.id))]
         targets = {r.target_mod_id for r in rows}
         if targets - checked:
             visible.update(await visible_targets(request, targets - checked))
@@ -185,23 +203,44 @@ async def resolve(session, request, payload, budget, authorized_mods=None):
         sort=payload.sort,
         budget=budget,
     )
+    metadata = {
+        bid: dict(filename=name, version_name=version, size_direct=size)
+        for bid, name, size, version in await read(
+            select(B.id, B.filename, B.size_direct, V.name)
+            .join(V, V.id == B.version_id)
+            .where(B.id.in_(result["build_ids"]))
+        )
+    } if result["build_ids"] else {}
     result["nodes"] = [
         {
             "mod_id": by_id[i].mod_id,
             "build_id": i,
             "version_id": by_id[i].version_id,
+            "tag_ids": sorted(by_id[i].tags),
             "selected": i in payload.build_ids,
+            **metadata[i],
         }
         for i in result["build_ids"]
     ]
+    # Resolve each label only once, and only for the visible files in the result.
+    # Internal checks on save do not render a graph.
+    if authorized_mods is None:
+        tag_ids = {tag for bid in result["build_ids"] for tag in by_id[bid].tags}
+        if tag_ids:
+            tags = await read(
+                select(catalog.Tag)
+                .where(catalog.Tag.game_id == payload.game_id, catalog.Tag.id.in_(tag_ids))
+                .order_by(catalog.Tag.id)
+            )
+            result["tags"] = [serialize_tag(tag) for (tag,) in tags]
     return result
 
 
-async def check(session, request, payload, *, authorized_mods=None):
+async def check(session, request, payload, *, authorized_mods=None, affected=None):
     budget = Budget(monotonic() + SECONDS, MAX_STEPS, MAX_ROWS)
     try:
         return await asyncio.wait_for(
-            resolve(session, request, payload, budget, authorized_mods), SECONDS
+            resolve(session, request, payload, budget, authorized_mods, affected), SECONDS
         )
     except asyncio.CancelledError:
         budget.deadline = 0

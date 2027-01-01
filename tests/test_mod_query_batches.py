@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, insert, select
 from sqlalchemy.orm import Session
@@ -68,6 +68,7 @@ class ModBatchQueryTests(unittest.TestCase):
             catalog.mods_tags,
             catalog.ModVersion.__table__,
             catalog.ModBuild.__table__,
+            catalog.search_builds,
             catalog.ModFileDeletion.__table__,
             catalog.BuildRelation.__table__,
             catalog.build_tags,
@@ -130,6 +131,8 @@ class ModBatchQueryTests(unittest.TestCase):
         self.session.add(
             catalog.UploadJob(
                 id="create",
+                build_id=1,
+                pack_format="zip",
                 kind="mod_archive",
                 status="created",
                 owner_type="mod",
@@ -150,7 +153,7 @@ class ModBatchQueryTests(unittest.TestCase):
         allowed = SimpleNamespace(value=True)
         access = SimpleNamespace(authenticated=True, owner_id=42, edit=SimpleNamespace(authors=allowed), delete=allowed)
         payload = api_association_control.ModAuthorUpsert(owner=False)
-        move = (200, {"direct_bytes": 100, "torrent_bytes": 90, "unpacked_bytes": 125}, True)
+        move = (200, {"direct_bytes": 100, "torrent_bytes": 90, "unpacked_bytes": 125, "content_hash":"digest", "final_path":"archive/mods/1/builds/create"}, True)
 
         async def upload(mode):
             event = dict(
@@ -414,6 +417,8 @@ class ModBatchQueryTests(unittest.TestCase):
                 id=1, build_id=1, game_id=1, mod_id=1, target_mod_id=2, kind="optional"
             )
         )
+        self.session.flush()
+        self.session.execute(api_mod.catalog_search.populate(catalog.search_builds))
         self.session.commit()
         async def check():
             includes = {
@@ -672,18 +677,28 @@ class ModBatchQueryTests(unittest.TestCase):
             pack_format="zip", file_ref=f"mods/{mid}/file",
         ))
 
-    def test_catalog_statistics_aggregates_including_missing_unpacked_sizes(self):
+        connection.execute(api_mod.catalog_search.populate(catalog.search_builds, mid))
+
+    def test_catalog_statistics_does_not_report_partial_totals(self):
         catalog.Mod.__table__.create(self.engine)
         with self.engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY)")
             connection.exec_driver_sql("INSERT INTO accounts (id) VALUES (1), (2)")
             for mod_id, condition, size, unpacked in [(1, 0, 12, None), (2, 0, 30, 50), (3, 1, 100, 200)]:
                 self._insert_card(connection, mod_id, size, unpacked, condition=condition)
-        async def check():
-            with patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter), patch.object(account, "AsyncSessionLocal", return_value=self.adapter):
-                return await api_catalog_statistics.get_catalog_statistics()
-        actual = asyncio.run(check())
-        self.assertEqual(actual, {"mods_count": 2, "users_count": 2, "database_size_direct_bytes": 42, "database_size_torrent_bytes": 0, "database_size_unpacked_bytes": 50, "resources_size_bytes": 0})
+            self._insert_card(connection, 4, 33, 99, public=2)
+            self._insert_card(connection, 5, 33, 99, public=1)
+        with (
+            patch.object(catalog, "AsyncSessionLocal", return_value=self.adapter),
+            patch.object(account, "AsyncSessionLocal", return_value=self.adapter),
+            patch.object(api_catalog_statistics.tools, "storage_torrent_bytes", AsyncMock(return_value=None)) as union,
+        ):
+            actual = asyncio.run(api_catalog_statistics.get_catalog_statistics(SimpleNamespace(app=FastAPI()), Response()))
+        union.assert_awaited_once_with(b'["archive/mods/1/file","archive/mods/2/file"]')
+        self.assertEqual(actual, {
+            "mods_count": 2, "builds_count": 2, "users_count": 2, "database_size_direct_bytes": 42,
+            "database_size_torrent_bytes": None, "database_size_unpacked_bytes": None, "resources_size_bytes": 0,
+        })
 
     def test_static_association_routes_are_not_shadowed_by_id_routes(self):
         catalog.Genre.__table__.create(self.engine)

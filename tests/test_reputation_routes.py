@@ -298,7 +298,7 @@ class ReputationRouteTests(unittest.TestCase):
 
     def test_get_modpack_includes_current_vote_state_for_authenticated_user(self) -> None:
         modpack = SimpleNamespace(
-            id=17,
+            composition_revision=0, id=17,
             name="Cool Pack",
             short_description="Short",
             description="Long",
@@ -349,7 +349,7 @@ class ReputationRouteTests(unittest.TestCase):
 
     def test_get_modpack_includes_tags_and_resources(self) -> None:
         modpack = SimpleNamespace(
-            id=17,
+            composition_revision=0, id=17,
             name="Cool Pack",
             short_description="Short",
             description="Long",
@@ -447,7 +447,7 @@ class ReputationRouteTests(unittest.TestCase):
 
     def test_get_modpack_mods_returns_stored_mod_list(self) -> None:
         modpack = SimpleNamespace(
-            id=17,
+            composition_revision=0, id=17,
             name="Cool Pack",
             short_description="Short",
             description="Long",
@@ -463,7 +463,7 @@ class ReputationRouteTests(unittest.TestCase):
         )
         catalog_session = _RatingSession(
             get_map={sql_catalog.Modpack: modpack},
-            execute_results=[[(17, 11, 111, 0, False), (17, 7, 107, 1, True)]],
+            execute_results=[[(17, 11, 111, 0, False, True, "demo.jar", 321, "1.1"), (17, 7, 107, 1, True, True, "demo.jar", 321, "1.1")]],
         )
 
         with patch.object(
@@ -479,14 +479,14 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertEqual(
             body["items"],
             [
-                {"mod_id": 11, "build_id": 111, "sort_order": 0, "auto_added": False},
-                {"mod_id": 7, "build_id": 107, "sort_order": 1, "auto_added": True},
+                {"mod_id": 11, "build_id": 111, "sort_order": 0, "auto_added": False, "available": True, "filename": "demo.jar", "version_name": "1.1", "size_direct": 321},
+                {"mod_id": 7, "build_id": 107, "sort_order": 1, "auto_added": True, "available": True, "filename": "demo.jar", "version_name": "1.1", "size_direct": 321},
             ],
         )
 
     def test_put_modpack_tag_adds_association(self) -> None:
         modpack = SimpleNamespace(
-            id=17,
+            composition_revision=0, id=17,
             name="Cool Pack",
             short_description="Short",
             description="Long",
@@ -519,9 +519,9 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertTrue(any(getattr(stmt, "table", None) is not None and stmt.table.name == "modpacks_tags" for stmt in catalog_session.execute_statements))
         self.assertEqual(catalog_session.commit_count, 1)
 
-    def test_put_modpack_mods_persists_mod_list_and_auto_added_flags(self) -> None:
+    def test_patch_modpack_mods_persists_mod_list_and_auto_added_flags(self) -> None:
         modpack = SimpleNamespace(
-            id=17,
+            composition_revision=0, id=17,
             name="Cool Pack",
             short_description="Short",
             description="Long",
@@ -538,9 +538,11 @@ class ReputationRouteTests(unittest.TestCase):
         catalog_session = _RatingSession(
             get_map={sql_catalog.Modpack: modpack},
             execute_results=[
+                [],
                 [(11, 1), (7, 1)],
                 [],  # Existing composition
-                [(17, 7, 107, 0, False), (17, 11, 111, 1, True)],
+                [SimpleNamespace(id=bid,mod_id=mid,edit_revision=0) for bid,mid in [(107,7),(111,11)]],
+                [(17, 7, 107, 0, False, True, "demo.jar", 321, "1.1"), (17, 11, 111, 1, True, True, "demo.jar", 321, "1.1")],
             ],
         )
         access_result = SimpleNamespace(
@@ -574,10 +576,10 @@ class ReputationRouteTests(unittest.TestCase):
                 api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session
             ),
         ):
-            response = self.client.put(
+            response = self.client.patch(
                 "/modpacks/17/mods",
                 json={
-                    "items": [
+                    "revision":0, "add": [
                         {"mod_id": 7, "build_id": 107, "auto_added": False},
                         {"mod_id": 11, "build_id": 111, "auto_added": True},
                     ]
@@ -590,8 +592,8 @@ class ReputationRouteTests(unittest.TestCase):
         self.assertEqual(
             body["items"],
             [
-                {"mod_id": 7, "build_id": 107, "sort_order": 0, "auto_added": False},
-                {"mod_id": 11, "build_id": 111, "sort_order": 1, "auto_added": True},
+                {"mod_id": 7, "build_id": 107, "sort_order": 0, "auto_added": False, "available": True, "filename": "demo.jar", "version_name": "1.1", "size_direct": 321},
+                {"mod_id": 11, "build_id": 111, "sort_order": 1, "auto_added": True, "available": True, "filename": "demo.jar", "version_name": "1.1", "size_direct": 321},
             ],
         )
         self.assertEqual(catalog_session.commit_count, 1)

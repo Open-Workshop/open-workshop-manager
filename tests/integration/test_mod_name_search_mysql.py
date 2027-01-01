@@ -27,7 +27,7 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
         self.engine = create_async_engine(url)
         self.tables = [
             catalog.Game.__table__, catalog.Mod.__table__,
-            catalog.ModVersion.__table__, catalog.ModBuild.__table__,
+            catalog.ModVersion.__table__, catalog.ModBuild.__table__, catalog.search_builds,
         ]
         async with self.engine.begin() as conn:
             if await conn.run_sync(lambda sync: inspect(sync).get_table_names()):
@@ -61,14 +61,15 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
             patch.object(api_mod, "_load_mod_vote_counts", AsyncMock(return_value={})),
         ):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://local.test") as client:
-                for name in ("mod", "мод", "cafe", "%", "_", "missing"):
+                for name in (None, "mod", "мод", "cafe", "%", "_", "missing"):
                     for sort in ("downloads", "-downloads"):
                         for adult in (-1, 0, 1):
                             for page in (0, 1, 5):
                                 for game_id in (None, 1):
                                     with self.subTest(name=name, sort=sort, adult=adult, page=page, game_id=game_id):
-                                        filters = [catalog.Mod.condition == 0, catalog.Mod.public == 0,
-                                                   catalog.Mod.name.ilike(f"%{name}%")]
+                                        filters = [catalog.Mod.condition == 0, catalog.Mod.public == 0]
+                                        if name is not None:
+                                            filters.append(catalog.Mod.name.ilike(f"%{name}%"))
                                         if game_id is not None:
                                             filters.append(catalog.Mod.game == game_id)
                                         if adult != -1:
@@ -81,8 +82,10 @@ class ModNameSearchMySQLTests(unittest.IsolatedAsyncioTestCase):
                                                 select(catalog.Mod).where(*filters).order_by(*ordering)
                                             )).scalars().all()
                                             expected_ids = [row.id for row in expected]
-                                        params = {"name": name, "adult": adult, "sort": sort, "page": page,
+                                        params = {"adult": adult, "sort": sort, "page": page,
                                                   "page_size": 2, "include": "short_description"}
+                                        if name is not None:
+                                            params["name"] = name
                                         if game_id is not None:
                                             params["game_id"] = game_id
                                         response = await client.get("/mods", params=params)

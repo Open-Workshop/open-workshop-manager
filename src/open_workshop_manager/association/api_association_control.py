@@ -41,10 +41,10 @@ async def list_game_mod_moderators(request: Request, game_id: int, page: int = Q
         return make_list_response([dict(row) for row in rows], page=page, page_size=page_size, total=total or 0)
 
 
-@router.put("/games/{game_id}/mod-moderators/{user_id}", tags=["Game", "Moderation"],
+@router.patch("/games/{game_id}/mod-moderators/{user_id}", tags=["Game", "Moderation"],
             summary="Assign game mod moderator",
             description="Assigns a revocable mod moderation role for one game. Requires an administrator.", status_code=204)
-async def put_game_mod_moderator(request: Request, game_id: int, user_id: int, payload: GameModeratorUpsert):
+async def patch_game_mod_moderator(request: Request, game_id: int, user_id: int, payload: GameModeratorUpsert):
     await tools.access_admin(request)
     async with catalog.AsyncSessionLocal() as session:
         from open_workshop_manager.games.deletion import require_active_game
@@ -53,19 +53,25 @@ async def put_game_mod_moderator(request: Request, game_id: int, user_id: int, p
         user = await session.get(account.Account, user_id)
         if user is None or not user.username:
             raise standarts.NotFoundError(detail="User not found.", instance=str(request.url))
-        role = (await permissions.configured_rights_set(session, "game_moderator") if payload.rights_set_id is None
-                else await session.get(account.RightsSet, payload.rights_set_id))
+        table = account.game_mod_moderators
+        existing = (await session.execute(select(table).where(
+            table.c.game_id == game_id, table.c.user_id == user_id
+        ).with_for_update())).mappings().one_or_none()
+        role_id = payload.rights_set_id
+        if existing and "rights_set_id" not in payload.model_fields_set:
+            role_id = existing["rights_set_id"]
+        role = (await permissions.configured_rights_set(session, "game_moderator") if role_id is None
+                else await session.get(account.RightsSet, role_id))
         if role is None:
             raise standarts.NotFoundError(detail="Rights set not found.", instance=str(request.url))
         try:
-            override = await permissions.validate_rules(session, payload.permissions_override)
+            override = existing["permissions_override"] if existing else None
+            if "permissions_override" in payload.model_fields_set:
+                override = await permissions.apply_changes(session, override, payload.permissions_override)
             if any(not (code.startswith("mod:") and code.endswith(":game")) for code in permissions.parse_rules(override)):
                 raise ValueError("Game moderation overrides must use mod permissions scoped to game")
         except ValueError as exc:
             raise standarts.BadRequestError(detail=str(exc), instance=str(request.url)) from exc
-        existing = await session.scalar(select(account.game_mod_moderators.c.user_id).where(
-            account.game_mod_moderators.c.game_id == game_id, account.game_mod_moderators.c.user_id == user_id
-        ))
         values = {"rights_set_id": role.id, "permissions_override": override or None}
         if existing is None:
             await session.execute(insert(account.game_mod_moderators).values(game_id=game_id, user_id=user_id, **values))

@@ -184,6 +184,7 @@ def _mod(
         downloads=downloads,
         rating=rating,
         card_build=types.SimpleNamespace(
+            id=mod_id, version_id=mod_id,
             size_direct=size,
             size_torrent=size // 2,
             size_unpacked=size_unpacked,
@@ -210,7 +211,7 @@ def _modpack(
     rating: int = 0,
 ) -> types.SimpleNamespace:
     return types.SimpleNamespace(
-        id=modpack_id,
+        id=modpack_id, composition_revision=0,
         name=name,
         short_description=short_description,
         description=description,
@@ -599,11 +600,11 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertEqual(response.json()["pagination"]["total"], 21)
         for stmt in (session.scalar_statements[0], session.execute_statements[0]):
             sql = str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
-            self.assertIn("not (exists", sql)
-            self.assertIn("mod_build_relations.build_id =", sql)
+            self.assertIn("mod_search_builds", sql)
+            self.assertIn("mod_build_relations", sql)
+            self.assertNotIn("row_number()", sql)
             self.assertIn("mods.game = 1", sql)
-        # LIMIT 1 selects the latest release inside both queries. Only the
-        # result page may carry the requested pagination limit and offset.
+        # Only the result page should order and paginate the matching mods.
         count, page = [
             str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
             for stmt in (session.scalar_statements[0], session.execute_statements[0])
@@ -707,6 +708,51 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("optional", count_sql)
         self.assertIn("required", list_sql)
         self.assertIn("optional", list_sql)
+
+    def test_empty_mod_page_skips_the_build_lookup(self) -> None:
+        for page, total in [(0, 0), (1, 20)]:
+            session = _RecordingSession(rows=[], scalar_values=[total])
+            with patch.object(
+                self.api_mod.catalog, "AsyncSessionLocal", return_value=session
+            ):
+                response = self.client.get(
+                    f"{self.main_url}/mods",
+                    params={"page": page, "page_size": 20, "excluded_conflicts": [8]},
+                )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["pagination"]["total"], total)
+            self.assertEqual(response.json()["items"], [])
+            self.assertEqual(session.execute_statements, [])
+
+    def test_downloads_page_uses_only_allowed_author_mods_with_conflicts(self) -> None:
+        allowed = [7, 9, 10, 11, 12]
+        session = _RecordingSession(
+            rows=[_mod(mod_id=7)],
+            execute_results=[[7, 8, 9, 10, 11, 12]],
+            scalar_values=[5],
+        )
+        with (
+            patch.object(
+                self.api_mod.catalog, "AsyncSessionLocal", return_value=session
+            ),
+            patch.object(
+                self.api_mod.tools, "access_mods", AsyncMock(return_value=allowed)
+            ),
+        ):
+            response = self.client.get(
+                f"{self.main_url}/mods",
+                params={
+                    "page_size": 1,
+                    "sort": "-downloads",
+                    "author_id": 3,
+                    "show_not_public": True,
+                    "excluded_conflicts": [15],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        for stmt in (session.scalar_statements[0], session.execute_statements[-1]):
+            sql = str(stmt.compile(compile_kwargs={"literal_binds": True})).lower()
+            self.assertIn("mods.id in (7, 9, 10, 11, 12)", sql)
 
     def test_mod_list_excludes_conflicting_mods(self) -> None:
         session = _RecordingSession(rows=[_mod()], scalar_values=[1])
@@ -1317,21 +1363,21 @@ class ModListSizeFilterTests(unittest.TestCase):
         api = self.api_modpack
         session = _RecordingSession(
             get_value=_modpack(game=1),
-            execute_results=[[(7, 1), (8, 2), (9, None)]],
+            execute_results=[[], [(7, 1), (8, 2), (9, None)]],
         )
         with (
             patch.object(api.tools, "access_modpacks", AsyncMock()),
             patch.object(api.tools, "access_mods", AsyncMock()),
             patch.object(api.catalog, "AsyncSessionLocal", return_value=session),
         ):
-            response = self.client.put(
+            response = self.client.patch(
                 "/modpacks/17/mods",
-                json={"items": [{"mod_id": i, "build_id": i} for i in [7, 8, 9]]},
+                json={"revision":0,"add": [{"mod_id": i, "build_id": i} for i in [7, 8, 9]]},
             )
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["code"], "MODPACK_MOD_GAME_MISMATCH")
         self.assertEqual(session.commit_count, 0)
-        self.assertEqual(len(session.execute_statements), 1)
+        self.assertEqual(len(session.execute_statements), 2)
 
     def test_mod_cannot_change_game_while_in_a_modpack(self) -> None:
         api = self.api_mod
@@ -1623,10 +1669,10 @@ class ModListSizeFilterTests(unittest.TestCase):
         body = response.json()
         self.assertNotIn("id", body)
         self.assertEqual(body["mod_id"], 7)
-        self.assertEqual(body["filename"], "Downloadable_Mod")
+        self.assertNotIn("filename", body)
         self.assertEqual(
             body["download_url"],
-            f"{self.storage_url}/download/archive/mods/7/builds/abc?filename=Downloadable_Mod",
+            f"{self.storage_url}/download/archive/mods/7/builds/abc",
         )
         self.assertEqual(session.commit_count, 1)
         self.assertTrue(
@@ -2094,8 +2140,8 @@ class ModListSizeFilterTests(unittest.TestCase):
         for method, url, data in (
             ("POST", "/mods/build/check", {"game_id": 1, "build_ids": [5, 5]}),
             ("PATCH", "/mods/1/builds/1", {}),
-            ("PUT", "/modpacks/1/mods", {}),
-            ("PUT", "/modpacks/0/mods", {"items": []}),
+            ("PATCH", "/modpacks/1/mods", {}),
+            ("PATCH", "/modpacks/0/mods", {"items": []}),
             (
                 "PATCH",
                 "/mods/1/builds/1",
@@ -2127,7 +2173,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         paths = self.client.app.openapi()["paths"]
         for path, method, codes in [
             ("/modpacks/{modpack_id}/mods", "get", (401, 403, 404, 422)),
-            ("/modpacks/{modpack_id}/mods", "put", (409, 422, 429)),
+            ("/modpacks/{modpack_id}/mods", "patch", (409, 422, 429)),
             ("/mods/build/check", "post", (404, 409, 422, 429)),
             ("/mods/{mod_id}/builds/{build_id}", "patch", (401, 403, 404, 409, 422)),
         ]:
@@ -2284,26 +2330,27 @@ class ModListSizeFilterTests(unittest.TestCase):
         self.assertIn("git_url", mod_read["properties"])
         self.assertIn("/modpacks/{modpack_id}/mods", schema["paths"])
         self.assertIn("get", schema["paths"]["/modpacks/{modpack_id}/mods"])
-        self.assertIn("put", schema["paths"]["/modpacks/{modpack_id}/mods"])
+        self.assertIn("patch", schema["paths"]["/modpacks/{modpack_id}/mods"])
+        self.assertNotIn("put", schema["paths"]["/modpacks/{modpack_id}/mods"])
         self.assertIn("ModpackModRead", schema["components"]["schemas"])
         self.assertIn("ModpackModsRead", schema["components"]["schemas"])
-        self.assertIn("ModpackModUpsert", schema["components"]["schemas"])
-        self.assertIn("ModpackModsUpsert", schema["components"]["schemas"])
+        self.assertIn("MemberAdd", schema["components"]["schemas"])
+        self.assertIn("ModpackModsPatch", schema["components"]["schemas"])
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModRead"]["properties"]),
-            {"mod_id", "build_id", "sort_order", "auto_added"},
+            {"mod_id", "build_id", "sort_order", "auto_added", "filename", "version_name", "size_direct", "available"},
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModsRead"]["properties"]),
-            {"modpack_id", "items"},
+            {"modpack_id", "items", "revision"},
         )
         self.assertEqual(
-            set(schema["components"]["schemas"]["ModpackModUpsert"]["properties"]),
-            {"mod_id", "build_id", "auto_added"},
+            set(schema["components"]["schemas"]["MemberAdd"]["properties"]),
+            {"mod_id", "build_id", "auto_added","sort_order"},
         )
         self.assertEqual(
-            set(schema["components"]["schemas"]["ModpackModsUpsert"]["properties"]),
-            {"items"},
+            set(schema["components"]["schemas"]["ModpackModsPatch"]["properties"]),
+            {"revision","add","update","remove"},
         )
         self.assertIn("/mods/{mod_id}/rating", schema["paths"])
         self.assertIn("/mods/build/check", schema["paths"])

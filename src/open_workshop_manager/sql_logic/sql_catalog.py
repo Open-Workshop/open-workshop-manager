@@ -157,9 +157,8 @@ class ModBuild(Base):
     size_direct: Mapped[int | None] = mapped_column(BigInteger)
     size_torrent: Mapped[int | None] = mapped_column(BigInteger)
     size_unpacked: Mapped[int | None] = mapped_column(BigInteger)
-    supersedes_id: Mapped[int | None] = mapped_column(
-        ForeignKey("mod_builds.id", ondelete="SET NULL")
-    )
+    edit_revision: Mapped[int] = mapped_column(default=0, server_default=text("0"))
+    file_replaced_at: Mapped[datetime.datetime | None]
     status: Mapped[str] = mapped_column(String(16), default="staging")
     published_at: Mapped[datetime.datetime | None]
 
@@ -177,6 +176,25 @@ build_tags = Table(
     ),
     ForeignKeyConstraint(["tag_id", "game_id"], ["tags.id", "tags.game_id"]),
     Index("ix_build_tags_reverse", "tag_id", "build_id"),
+)
+
+
+# Derived under the mod lock, never supplied by a client.
+search_builds = Table(
+    "mod_search_builds",
+    Base.metadata,
+    Column("mod_id", Integer, primary_key=True),
+    Column("priority", Integer, primary_key=True),
+    Column("build_id", Integer, unique=True, nullable=False),
+    Column("version_order", Integer, nullable=False),
+    Column("size_direct", BigInteger),
+    Column("size_unpacked", BigInteger),
+    Column("size_torrent", BigInteger),
+    ForeignKeyConstraint(
+        ["build_id", "mod_id"],
+        ["mod_builds.id", "mod_builds.mod_id"],
+        ondelete="CASCADE",
+    ),
 )
 
 
@@ -219,6 +237,8 @@ class BuildRelation(Base):
         CheckConstraint(
             "lower_version_id <> upper_version_id OR (lower_inclusive AND upper_inclusive)"
         ),
+        Index("ix_build_rel_scope", "build_id", "target_mod_id", "kind"),
+        Index("ix_build_rel_group", "build_id", "any_of_group_id"),
         Index("ix_build_rel_target", "target_mod_id", "kind", "mod_id"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -262,7 +282,7 @@ class ModFileDeletion(Base):
     __tablename__ = "mod_file_deletions"
     __table_args__ = (
         Index("ix_mod_file_deletions_due", "retry_at", "id"),
-        CheckConstraint("kind IN ('archive', 'resource')"),
+        CheckConstraint("kind IN ('archive', 'resource', 'jar')"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -296,6 +316,7 @@ modpacks_and_mods = Table(
     ForeignKeyConstraint(
         ["build_id", "mod_id"], ["mod_builds.id", "mod_builds.mod_id"]
     ),
+    Column("checked_revision", Integer),
     Column("auto_added", Boolean, nullable=False, server_default=text("0")),
 )
 
@@ -404,6 +425,7 @@ Index("ix_mods_visible_created", Mod.condition, Mod.public, Mod.date_creation)
 
 class Modpack(Base):  # Таблица "модпаки"
     __tablename__ = "modpacks"
+    composition_revision: Mapped[int] = mapped_column(default=0, server_default=text("0"))
     __table_args__ = (UniqueConstraint("id", "game", name="uq_modpacks_id_game"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -475,6 +497,15 @@ Index(
 
 class UploadJob(Base):  # Очередь загрузочных задач
     __tablename__ = "upload_jobs"
+    __table_args__ = (
+        UniqueConstraint("owner_type", "owner_id", "request_id", name="uq_archive_request"),
+    )
+
+    build_id: Mapped[int | None]
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    filename: Mapped[str | None] = mapped_column(String(255))
+    pack_format: Mapped[str | None] = mapped_column(String(16))
+    previous_ref: Mapped[str | None] = mapped_column(String(255))
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     kind: Mapped[str] = mapped_column(String(64))
@@ -611,6 +642,14 @@ def _initialize_catalog(connection):
     def columns(table):
         return {c["name"] for c in schema.get_columns(table)} if table in tables else set()
 
+    if "mod_builds" in tables and (
+        "mod_search_builds_next" in tables
+        or not set(search_builds.c.keys()) <= columns(search_builds.name)
+    ):
+        raise RuntimeError(
+            "Run and verify the offline catalog_search migration before starting Manager."
+        )
+
     if (
         "unity_mods_dependencies" in tables
         or "unity_mods_conflicts" in tables
@@ -620,6 +659,17 @@ def _initialize_catalog(connection):
         or ("modpacks_and_mods" in tables and "build_id" not in columns("modpacks_and_mods"))
         or {"size_direct", "size_torrent", "size_unpacked", "date_update_file"} & columns("mods")
         or "severity" in columns("mod_build_relations")
+        or "replacement_migration_pending" in tables
+        or ("mod_builds" in tables and (
+            "edit_revision" not in columns("mod_builds")
+            or "checked_revision" not in columns("modpacks_and_mods")
+            or "composition_revision" not in columns("modpacks")
+            or "file_replaced_at" not in columns("mod_builds")
+            or "supersedes_id" in columns("mod_builds")
+        ))
+        or ("upload_jobs" in tables and not {
+            "build_id", "request_id", "filename", "pack_format", "previous_ref"
+        } <= columns("upload_jobs"))
     ):
         raise RuntimeError(
             "Run and verify the offline mod_versions migration before starting Manager."

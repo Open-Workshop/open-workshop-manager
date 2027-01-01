@@ -44,6 +44,19 @@ async def validate_rules(session, value: str | None) -> str:
     return serialize_rules(rules)
 
 
+async def apply_changes(session, current: str | None, changes) -> str:
+    """Apply only the supplied permission codes while holding the owner row lock."""
+    if changes is None:
+        raise ValueError("Provide permission changes.")
+    rules = parse_rules(current)
+    if rules.keys() & changes.add.keys() or not rules.keys() >= set(changes.update) | set(changes.remove):
+        raise ValueError("Permission selection has changed.")
+    await validate_rules(session, serialize_rules(changes.add | changes.update))
+    for code in changes.remove:
+        del rules[code]
+    return serialize_rules(rules | changes.add | changes.update)
+
+
 async def validate_configured_sets(connection) -> None:
     rows = (
         await connection.execute(

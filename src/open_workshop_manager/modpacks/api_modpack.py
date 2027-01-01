@@ -7,7 +7,7 @@ import re
 from typing import Literal, NoReturn, Sequence
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import and_, bindparam, delete, func, insert, select, update
 from sqlalchemy.orm import joinedload
 
 from open_workshop_manager import reputation, standarts, tools
@@ -23,7 +23,8 @@ from open_workshop_manager.api_models import (
     ModpackListResponse,
     ModpackModRead,
     ModpackModsRead,
-    ModpackModsUpsert,
+    Composition,
+    ModpackModsPatch,
     ModpackModUpsert,
     ModpackPatch,
     ModpackRatingRead,
@@ -40,7 +41,7 @@ from open_workshop_manager.mods.api_mod_build import CHECK_ERRORS, admission, ch
 from open_workshop_manager.mods.build_models import CheckBuilds, Id
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import serialize_tag
-from open_workshop_manager.mods.versions import visible_targets
+from open_workshop_manager.mods.versions import active, visible_targets
 from open_workshop_manager.sql_logic import sql_account as account
 from open_workshop_manager.sql_logic import sql_catalog as catalog
 
@@ -336,7 +337,14 @@ async def _load_modpack_mods(
             catalog.modpacks_and_mods.c.build_id,
             catalog.modpacks_and_mods.c.sort_order,
             catalog.modpacks_and_mods.c.auto_added,
+            and_(*active()).label("available"),
+            catalog.ModBuild.filename,
+            catalog.ModBuild.size_direct,
+            catalog.ModVersion.name,
         )
+        .select_from(catalog.modpacks_and_mods)
+        .join(catalog.ModBuild, catalog.ModBuild.id == catalog.modpacks_and_mods.c.build_id)
+        .join(catalog.ModVersion, catalog.ModVersion.id == catalog.ModBuild.version_id)
         .where(catalog.modpacks_and_mods.c.modpack_id.in_(modpack_ids))
         .order_by(
             catalog.modpacks_and_mods.c.modpack_id.asc(),
@@ -346,11 +354,15 @@ async def _load_modpack_mods(
     )
 
     mods_by_modpack: dict[int, list[ModpackModRead]] = {modpack_id: [] for modpack_id in modpack_ids}
-    for modpack_id, mod_id, build_id, sort_order, auto_added in result.all():
+    for modpack_id, mod_id, build_id, sort_order, auto_added, available, filename, size, version in result.all():
         mods_by_modpack.setdefault(int(modpack_id), []).append(
             ModpackModRead(
                 mod_id=int(mod_id),
                 build_id=int(build_id),
+                available=available,
+                filename=filename if available else None,
+                version_name=version if available else None,
+                size_direct=size if available else None,
                 sort_order=int(sort_order or 0),
                 auto_added=bool(auto_added),
             )
@@ -546,7 +558,7 @@ async def _protect_hidden_members(
     saved = await session.get(catalog.ModpackBuildDraft, modpack_id)
     previous = set()
     if saved:
-        draft_items = ModpackModsUpsert.model_validate_json(saved.items).items
+        draft_items = Composition.model_validate_json(saved.items).items
         removed = {item.mod_id for item in draft_items} - selected
         if removed:
             previous.update(
@@ -577,31 +589,55 @@ async def _protect_hidden_members(
         )
 
 
-async def _store_modpack_mods(
-    session,
-    modpack_id: int,
-    items: list[ModpackModUpsert],
-) -> None:
-    await session.execute(
-        delete(catalog.modpacks_and_mods).where(
-            catalog.modpacks_and_mods.c.modpack_id == modpack_id
+def _merge_members(items, patch):
+    members = {i.mod_id: i for i in items}
+    if (any(i.mod_id in members for i in patch.add)
+            or any(i.mod_id not in members for i in patch.update)
+            or not members.keys() >= set(patch.remove)):
+        raise standarts.ConflictError(code="STALE_EDIT", detail="Invalid member selection.")
+    for mid in patch.remove:
+        del members[mid]
+    for i in patch.update:
+        members[i.mod_id] = members[i.mod_id].model_copy(
+            update=i.model_dump(exclude={"sort_order"}, exclude_none=True)
         )
-    )
+    for i in patch.add:
+        members[i.mod_id] = ModpackModUpsert(**i.model_dump(exclude={"sort_order"}))
+    if len(members) > LIMITS.build.members_max:
+        raise standarts.ConflictError(code="BUILD_CHECK_LIMIT", detail="Modpack size limit exceeded.")
+    positions = {}
+    for i in [*patch.add, *patch.update]:
+        if i.sort_order is not None:
+            if i.sort_order >= len(members):
+                raise standarts.ConflictError(code="INVALID_ORDER", detail="Invalid final position.")
+            positions[i.sort_order] = members.pop(i.mod_id)
+    rest = iter(members.values())
+    return [positions[n] if n in positions else next(rest)
+            for n in range(len(positions) + len(members))]
 
-    if not items:
-        return
 
-    values = [
-        {
-            "modpack_id": modpack_id,
-            "mod_id": item.mod_id,
-            "build_id": item.build_id,
-            "sort_order": index,
-            "auto_added": bool(item.auto_added),
-        }
-        for index, item in enumerate(items)
-    ]
-    await session.execute(insert(catalog.modpacks_and_mods), values)
+async def _store_modpack_mods(session, modpack_id, items, previous, revisions):
+    table = catalog.modpacks_and_mods
+    removed = previous.keys() - {i.mod_id for i in items}
+    if removed:
+        await session.execute(delete(table).where(
+            table.c.modpack_id == modpack_id, table.c.mod_id.in_(removed)
+        ))
+    additions, updates = [], []
+    for index, item in enumerate(items):
+        values = dict(build_id=item.build_id, auto_added=item.auto_added,
+                      sort_order=index, checked_revision=revisions[item.mod_id])
+        old = previous.get(item.mod_id)
+        if old is None:
+            additions.append(dict(modpack_id=modpack_id, mod_id=item.mod_id, **values))
+        elif any(getattr(old, key) != value for key, value in values.items()):
+            updates.append(dict(member=item.mod_id, **values))
+    if updates:
+        await session.execute(update(table).where(
+            table.c.modpack_id == modpack_id, table.c.mod_id == bindparam("member")
+        ).values({name: bindparam(name) for name in updates[0] if name != "member"}), updates)
+    if additions:
+        await session.execute(insert(table), additions)
 
 
 @router.get(
@@ -849,7 +885,7 @@ async def get_modpack(
     "/modpacks/{modpack_id}/mods",
     tags=["Modpack", "Build"],
     summary="Get modpack mods",
-    description="Return visible pinned files in load order. Reading a private draft requires edit permission.",
+    description="Return visible pins in load order. Unpublished files retain their pin with available=false and no file metadata. Reading a private draft requires edit permission.",
     status_code=200,
     response_model=ModpackModsRead,
     response_model_exclude_none=True,
@@ -879,11 +915,19 @@ async def get_modpack_mods(
             saved = await session.get(catalog.ModpackBuildDraft, modpack_id)
             if not saved:
                 raise standarts.NotFoundError(detail="No composition draft.")
-            items = [
-                ModpackModRead(**item.model_dump(), sort_order=i)
-                for i, item in enumerate(
-                    ModpackModsUpsert.model_validate_json(saved.items).items
+            members = Composition.model_validate_json(saved.items).items
+            published = set(
+                await session.scalars(
+                    select(catalog.ModBuild.id)
+                    .join(catalog.ModVersion, catalog.ModVersion.id == catalog.ModBuild.version_id)
+                    .where(catalog.ModBuild.id.in_([i.build_id for i in members]), *active())
                 )
+            )
+            items = [
+                ModpackModRead(
+                    **item.model_dump(), sort_order=i, available=item.build_id in published
+                )
+                for i, item in enumerate(members)
             ]
         else:
             items = (await _load_modpack_mods(session, [modpack_id])).get(
@@ -893,7 +937,7 @@ async def get_modpack_mods(
         items = [item for item in items if item.mod_id in visible]
         for index, item in enumerate(items):
             item.sort_order = index
-        return ModpackModsRead(modpack_id=modpack_id, items=items)
+        return ModpackModsRead(modpack_id=modpack_id, revision=row.composition_revision, items=items)
 
 
 @router.get(
@@ -1003,11 +1047,11 @@ async def delete_modpack_tag(request: Request, modpack_id: int, tag_id: int):
     return Response(status_code=204)
 
 
-@router.put(
+@router.patch(
     "/modpacks/{modpack_id}/mods",
     tags=["Modpack", "Build"],
-    summary="Replace modpack mods",
-    description="Store a private draft or validate and publish pinned builds in the supplied order.",
+    summary="Edit modpack mods",
+    description="Apply changes to the published composition or private draft. Positions are zero-based in the final list. Omitted positions preserve relative order. New members append by default.",
     status_code=200,
     response_model=ModpackModsRead,
     response_model_exclude_none=True,
@@ -1018,27 +1062,35 @@ async def delete_modpack_tag(request: Request, modpack_id: int, tag_id: int):
         409: MODPACK_GAME_MISMATCH_RESPONSE,
     },
 )
-async def put_modpack_mods(
+async def patch_modpack_mods(
     request: Request,
     modpack_id: Id,
-    payload: ModpackModsUpsert,
+    payload: ModpackModsPatch,
     draft: bool = False,
 ) -> ModpackModsRead:
     await tools.access_modpacks(request=request, modpack_ids=[modpack_id], edit=True)
-
-    normalized_items = list(payload.items)
-    mod_ids = [item.mod_id for item in normalized_items]
-    if len(set(mod_ids)) != len(mod_ids) or len(
-        {i.build_id for i in normalized_items}
-    ) != len(mod_ids):
-        raise standarts.ConflictError(
-            code="DUPLICATE_MOD", detail="Select one file per mod."
-        )
 
     async with admission(request), catalog.AsyncSessionLocal() as session:
         row = await session.get(catalog.Modpack, modpack_id, with_for_update=True)
         if row is None:
             _raise_modpack_not_found(request)
+        if row.composition_revision != payload.revision:
+            raise standarts.ConflictError(code="STALE_EDIT", detail="Reload the composition.")
+        revision = row.composition_revision = payload.revision + 1
+        table = catalog.modpacks_and_mods
+        previous = {i.mod_id: i for i in (await session.execute(
+            select(table).where(table.c.modpack_id == modpack_id)
+            .order_by(table.c.sort_order, table.c.mod_id).with_for_update()
+        )).all()}
+        saved = await session.get(catalog.ModpackBuildDraft, modpack_id, with_for_update=True) if draft else None
+        base = Composition.model_validate_json(saved.items).items if saved else [
+            ModpackModUpsert(mod_id=i.mod_id, build_id=i.build_id, auto_added=i.auto_added)
+            for i in previous.values()
+        ]
+        normalized_items = _merge_members(base, payload)
+        mod_ids = [item.mod_id for item in normalized_items]
+        if len({i.build_id for i in normalized_items}) != len(mod_ids):
+            raise standarts.ConflictError(code="DUPLICATE_MOD", detail="Select one file per mod.")
         if mod_ids:
             await tools.access_mods(request=request, mods_ids=mod_ids)
         games = await _lock_mod_games(request, session, mod_ids)
@@ -1053,33 +1105,36 @@ async def put_modpack_mods(
         await _protect_hidden_members(
             session, request, modpack_id, set(mod_ids), draft=draft
         )
-        if mod_ids and draft:
-            files = {
-                build_id: mod_id
-                for build_id, mod_id in (
-                    await session.execute(
-                        select(catalog.ModBuild.id, catalog.ModBuild.mod_id).where(
-                            catalog.ModBuild.id.in_(
-                                [i.build_id for i in normalized_items]
-                            ),
-                            catalog.ModBuild.status == "published",
-                            catalog.ModBuild.game_id == row.game,
-                        )
-                    )
-                ).all()
-            }
-            if any(files.get(i.build_id) != i.mod_id for i in normalized_items):
-                raise standarts.ConflictError(
-                    code="BUILD_MOD_MISMATCH", detail="Invalid draft file."
+        revisions = {}
+        if mod_ids:
+            build = catalog.ModBuild
+            version = catalog.ModVersion
+            files = {i.id: i for i in (await session.execute(
+                select(build.id, build.mod_id, build.edit_revision)
+                .join(version, version.id == build.version_id).where(
+                    build.id.in_([i.build_id for i in normalized_items]),
+                    build.game_id == row.game, *active()
                 )
-        elif mod_ids:
+            )).all()}
+            if any(i.build_id not in files or files[i.build_id].mod_id != i.mod_id
+                   for i in normalized_items):
+                raise standarts.ConflictError(
+                    code="BUILD_MOD_MISMATCH", detail="Invalid or unavailable build."
+                )
+            revisions = {i.mod_id: i.edit_revision for i in files.values()}
+        if mod_ids and not draft:
+            affected = set(payload.remove)
+            affected.update(i.mod_id for i in payload.update if i.sort_order is not None)
+            affected.update(i.mod_id for i in normalized_items if i.mod_id not in previous
+                            or previous[i.mod_id].build_id != i.build_id
+                            or previous[i.mod_id].checked_revision != revisions[i.mod_id])
             report = await check(
                 session,
                 request,
                 CheckBuilds(
                     game_id=row.game, build_ids=[i.build_id for i in normalized_items]
                 ),
-                authorized_mods=set(mod_ids),
+                authorized_mods=set(mod_ids), affected=affected,
             )
             if report["status"] == "incomplete":
                 raise standarts.ConflictError(
@@ -1101,18 +1156,18 @@ async def put_modpack_mods(
         if draft:
             await session.merge(
                 catalog.ModpackBuildDraft(
-                    modpack_id=modpack_id, items=payload.model_dump_json()
+                    modpack_id=modpack_id, items=Composition(items=normalized_items).model_dump_json()
                 )
             )
             await session.commit()
             return ModpackModsRead(
-                modpack_id=modpack_id,
+                revision=revision, modpack_id=modpack_id,
                 items=[
-                    ModpackModRead(**i.model_dump(), sort_order=index)
+                    ModpackModRead(**i.model_dump(), sort_order=index, available=True)
                     for index, i in enumerate(normalized_items)
                 ],
             )
-        await _store_modpack_mods(session, modpack_id, normalized_items)
+        await _store_modpack_mods(session, modpack_id, normalized_items, previous, revisions)
         await session.execute(
             delete(catalog.ModpackBuildDraft).where(
                 catalog.ModpackBuildDraft.modpack_id == modpack_id
@@ -1121,7 +1176,7 @@ async def put_modpack_mods(
         mods = await _load_modpack_mods(session, [modpack_id])
         await session.commit()
 
-    return ModpackModsRead(modpack_id=modpack_id, items=mods.get(modpack_id, []))
+    return ModpackModsRead(revision=revision, modpack_id=modpack_id, items=mods.get(modpack_id, []))
 
 
 @router.put(
@@ -1334,7 +1389,7 @@ async def patch_modpack(
             )
             draft = await session.get(catalog.ModpackBuildDraft, modpack_id)
             if mod_id is not None or (
-                draft and ModpackModsUpsert.model_validate_json(draft.items).items
+                draft and Composition.model_validate_json(draft.items).items
             ):
                 raise standarts.ConflictError(
                     detail="Remove the modpack's mods before changing its game.",

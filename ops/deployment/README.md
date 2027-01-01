@@ -21,7 +21,10 @@ that service's signing key and no SSH credentials. Servers verify the signature,
 service, host, operation, run, revision, expiry and artifact hash before doing
 anything. A staging-only run never receives an activation authorization.
 
-Manager, Website and Access require Python 3.13 or newer. Production uses
+The SvelteKit website is built in [the website repository](https://github.com/Open-Workshop/open-workshop-website/actions/workflows/verify.yml)
+on pushes to `main`. Its release artifact is separate from this workflow.
+
+Manager and Access require Python 3.13 or newer. Production uses
 CPython 3.15.3 on both Base and Storage. Before staging the first release,
 install the interpreter at `/opt/ow-python/cpython-3.15.3-linux-x86_64-gnu/bin/python3.15`
 on both hosts, update the bootstrap environment and install the matching
@@ -30,9 +33,9 @@ Access uses the same tested wheels for both Linux x86-64 hosts.
 
 Python wheels and Rust binaries are built by GitHub. On a server, an
 unprivileged account installs only the supplied wheels offline and checks their
-imports; no source compilation occurs. The Manager,
-Website and Base Access checkouts remain in `/var/www`; Storage uses release
-directories under `/opt/ow-ci`. The base venv changes via a symlink. Existing
+imports; no source compilation occurs. The receiver uses the Manager and Access checkouts under
+`/var/www` on Base and release directories under `/opt/ow-ci` on Storage.
+The Base venv changes via a symlink. Existing
 configuration, secrets and untracked files are not included in the artifact.
 
 The receiver refuses a Manager release when migration or DB files changed.

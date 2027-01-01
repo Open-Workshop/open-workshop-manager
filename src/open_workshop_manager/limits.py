@@ -31,7 +31,7 @@ class ModLimits:
 @dataclass(frozen=True)
 class BuildLimits:
     members_max: int = 512
-    rules_max: int = 256
+    rule_changes_max: int = 256
     tags_max: int = 90
 
 

@@ -11,7 +11,7 @@ import aiohttp
 import bcrypt
 import jwt
 from fastapi import HTTPException, Request
-from sqlalchemy import delete, desc, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.orm import InstrumentedAttribute
 
 from open_workshop_manager import access_client, outbound_http
@@ -689,7 +689,7 @@ async def storage_file_delete(
         bool: True if the file was successfully deleted, False otherwise.
     """
 
-    if type not in {"archive", "resource", "avatar"}:
+    if type not in {"archive", "jar", "resource", "avatar"}:
         logger.error("Unknown storage type for deletion: %s", type)
         return False
     return await _storage_delete_dedup_file(type, path, request_id=request_id)
@@ -702,6 +702,34 @@ def _storage_command_headers(operation: str, fields: dict, timeout: int) -> dict
         ttl_seconds=timeout + 30,
     )
     return {"Authorization": f"Bearer {token}"} if token else None
+
+
+async def storage_torrent_bytes(selection: bytes) -> int | None:
+    """Sign the exact, ordered JSON list of keys selected by Manager."""
+    seconds = config.storage_timeout_seconds()
+    headers = _storage_command_headers(
+        "sizes", {"sha256": hashlib.sha256(selection).hexdigest()}, seconds
+    )
+    if not headers:
+        return None
+    headers["Content-Type"] = "application/json"
+    timeout = aiohttp.ClientTimeout(total=seconds)
+    try:
+        async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
+            async with session.post(
+                f"{config.STORAGE_INTERNAL_URL}/transfer/sizes",
+                data=selection, headers=headers, timeout=timeout, allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    logger.warning("Storage size calculation failed status=%s", response.status)
+                    return None
+                data = await response.json()
+                size = data.get("torrent_bytes") if isinstance(data, dict) else None
+                if type(size) is int and size >= 0:
+                    return size
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        logger.warning("Storage size calculation unavailable")
+    return None
 
 
 async def _storage_delete_dedup_file(
@@ -772,22 +800,52 @@ async def storage_job_move(
             return resp.status, payload, resp.status == 200
 
 
+async def _storage_job_command(
+    job_id: str, action: Literal["progress", "abandon", "cancel"]
+) -> dict | None:
+    seconds = config.storage_delete_timeout_seconds()
+    if action == "progress":
+        seconds = min(3, seconds)
+    timeout = aiohttp.ClientTimeout(total=seconds)
+    fields = {"job_id": job_id}
+    headers = _storage_command_headers(action, fields, seconds)
+    if headers is None:
+        return None
+    try:
+        async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
+            async with session.post(
+                f"{config.STORAGE_INTERNAL_URL}/transfer/{action}",
+                timeout=timeout, data=fields, headers=headers,
+            ) as response:
+                if action == "cancel":
+                    if response.status == 409:
+                        return {"canceled": False}
+                    return {"canceled": True} if response.status == 204 else None
+                if action == "abandon":
+                    return {} if response.status == 204 else None
+                if response.status == 200:
+                    data = await response.json()
+                    if isinstance(data, dict):
+                        return data
+    except (aiohttp.ClientError, TimeoutError, ValueError):
+        logger.warning("Storage command %s failed job_id=%s", action, job_id)
+    return None
+
+
+async def storage_upload_progress(job_id: str) -> dict | None:
+    """Read the incoming queue without renewing a ticket or touching stored files."""
+    return await _storage_job_command(job_id, "progress")
+
+
+async def storage_cancel_upload(job_id: str) -> bool | None:
+    """False if the file is in use, None if cancellation cannot be confirmed."""
+    result = await _storage_job_command(job_id, "cancel")
+    return None if result is None else result["canceled"]
+
+
 async def storage_retire_abandoned_job(job_id: str) -> bool:
     """Retire an inactive job in Loader; all uncertain outcomes are retried."""
-    timeout_seconds = config.storage_delete_timeout_seconds()
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    fields = {"job_id": job_id}
-    headers = _storage_command_headers("abandon", fields, timeout_seconds)
-    if headers is None:
-        return False
-    async with outbound_http.session_scope(name="storage", timeout=timeout) as session:
-        async with session.post(
-            f"{config.STORAGE_INTERNAL_URL}/transfer/abandon",
-            timeout=timeout,
-            data=fields,
-            headers=headers,
-        ) as response:
-            return response.status == 204
+    return await _storage_job_command(job_id, "abandon") is not None
 
 
 async def delete_resources(
@@ -894,7 +952,7 @@ def sort_mods(sort_by: str, dependents_count_stmt=None):
         "size_torrent": catalog.ModBuild.size_torrent,
         "size_unpacked": catalog.ModBuild.size_unpacked,
         "created_at": catalog.Mod.date_creation,
-        "file_updated_at": catalog.ModBuild.published_at,
+        "file_date": func.coalesce(catalog.ModBuild.file_replaced_at, catalog.ModBuild.published_at),
         "updated_at": catalog.Mod.date_edit,
         "source": catalog.Mod.source,
         "downloads": catalog.Mod.downloads,

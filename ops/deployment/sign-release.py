@@ -26,7 +26,7 @@ def main():
     reviewed = os.environ['MIGRATIONS_PREPARED'] == 'true'
     ttl = int(os.environ['TOKEN_LIFETIME_SECONDS'])
     key = Path(os.environ['SIGNING_KEY_PATH'])
-    roles = {'manager': ('base',), 'website': ('base',), 'access': ('base', 'storage'),
+    roles = {'manager': ('base',), 'access': ('base', 'storage'),
              'storage': ('storage',), 'botfilter': ('base', 'storage')}
     if (component not in roles or mode not in {'probe', 'stage', 'deploy'} or ttl <= 0
             or not re.fullmatch(r'[0-9]+-[0-9]+', runid)

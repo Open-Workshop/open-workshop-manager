@@ -56,7 +56,7 @@ class NamedPermissionsTests(unittest.IsolatedAsyncioTestCase):
         self.admin_access = SimpleNamespace(
             authenticated=True,
             edit=SimpleNamespace(
-                rights=SimpleNamespace(value=True, reason="forbidden")
+                rights=SimpleNamespace(value=True, reason="forbidden", reason_code="denied")
             ),
         )
 
@@ -72,21 +72,19 @@ class NamedPermissionsTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(return_value=self.admin_access),
             ),
         ):
-            result = await api_profile.put_profile_permission(
+            result = await api_profile.patch_profile_rights(
                 self.request,
                 7,
-                "game:create",
-                api_profile.ProfilePermissionPatch(value=True),
+                api_profile.ProfileRightsPatch(permissions_override={"add":{"game:create":True}}),
             )
             self.assertEqual(
                 permissions.parse_rules(result.permissions),
                 {"game:create": True, "game:edit:author": True, "mod:create": False},
             )
-            result = await api_profile.put_profile_permission(
+            result = await api_profile.patch_profile_rights(
                 self.request,
                 7,
-                "game:create",
-                api_profile.ProfilePermissionPatch(value=None),
+                api_profile.ProfileRightsPatch(permissions_override={"remove":["game:create"]}),
             )
             self.assertFalse(permissions.parse_rules(result.permissions)["game:create"])
             self.assertEqual(result.permissions_override, "mod:create=0")
@@ -101,9 +99,9 @@ class NamedPermissionsTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             for value in (
-                "game:create=1,game:create=0",
-                "game:unknown=1",
-                "game:create=yes",
+                {"add":{"mod:create":True}},
+                {"add":{"game:unknown":True}},
+                {"remove":["game:create"]},
             ):
                 with (
                     self.subTest(value=value),
@@ -143,7 +141,7 @@ class NamedPermissionsTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(permissions.parse_rules(result.permissions)["game:create"])
             await api_rights.patch_rights_set(
-                self.request, 1, api_rights.RightsSetPatch(permissions="game:create=1")
+                self.request, 1, api_rights.RightsSetPatch(permissions={"update":{"game:create":True}})
             )
         async with self.sessions() as session:
             self.assertTrue(
@@ -165,11 +163,10 @@ class NamedPermissionsTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             with self.assertRaises(standarts.ForbiddenError):
-                await api_profile.put_profile_permission(
+                await api_profile.patch_profile_rights(
                     self.request,
                     7,
-                    "game:create",
-                    api_profile.ProfilePermissionPatch(value=True),
+                    api_profile.ProfileRightsPatch(permissions_override={"add":{"game:create":True}}),
                 )
 
     async def test_new_permission_code_must_be_registered_and_well_formed(self):
