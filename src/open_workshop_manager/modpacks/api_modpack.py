@@ -37,7 +37,7 @@ from open_workshop_manager.api_models import (
 )
 from open_workshop_manager.games.deletion import require_active_game
 from open_workshop_manager.limits import LIMITS
-from open_workshop_manager.mods.api_mod_build import CHECK_ERRORS, admission, check
+from open_workshop_manager.mods.api_mod_build import CHECK_ERRORS, admission, check, separate_requirements
 from open_workshop_manager.mods.build_models import CheckBuilds, Id
 from open_workshop_manager.mods.tag_names import tag_language
 from open_workshop_manager.mods.tag_serialization import serialize_tag
@@ -881,6 +881,15 @@ async def get_modpack(
     )
 
 
+async def _separate_mods(session, request, build_ids):
+    if not build_ids:
+        return {}
+    rows = (await session.execute(separate_requirements(build_ids))).all()
+    names = {mid: name for _, _, mid, name in rows}
+    visible = await visible_targets(request, list(names)) if names else set()
+    return {mid: name for mid, name in names.items() if mid in visible}
+
+
 @router.get(
     "/modpacks/{modpack_id}/mods",
     tags=["Modpack", "Build"],
@@ -937,7 +946,12 @@ async def get_modpack_mods(
         items = [item for item in items if item.mod_id in visible]
         for index, item in enumerate(items):
             item.sort_order = index
-        return ModpackModsRead(modpack_id=modpack_id, revision=row.composition_revision, items=items)
+        return ModpackModsRead(
+            modpack_id=modpack_id, revision=row.composition_revision, items=items,
+            install_separately=await _separate_mods(
+                session, request, [i.build_id for i in items if i.available]
+            ),
+        )
 
 
 @router.get(
@@ -1153,6 +1167,7 @@ async def patch_modpack_mods(
                     detail="Fix build requirements before publishing.",
                     context={"errors": report["errors"]},
                 )
+        separate = await _separate_mods(session, request, [i.build_id for i in normalized_items])
         if draft:
             await session.merge(
                 catalog.ModpackBuildDraft(
@@ -1161,7 +1176,7 @@ async def patch_modpack_mods(
             )
             await session.commit()
             return ModpackModsRead(
-                revision=revision, modpack_id=modpack_id,
+                revision=revision, modpack_id=modpack_id, install_separately=separate,
                 items=[
                     ModpackModRead(**i.model_dump(), sort_order=index, available=True)
                     for index, i in enumerate(normalized_items)
@@ -1176,7 +1191,7 @@ async def patch_modpack_mods(
         mods = await _load_modpack_mods(session, [modpack_id])
         await session.commit()
 
-    return ModpackModsRead(revision=revision, modpack_id=modpack_id, items=mods.get(modpack_id, []))
+    return ModpackModsRead(revision=revision, modpack_id=modpack_id, install_separately=separate, items=mods.get(modpack_id, []))
 
 
 @router.put(

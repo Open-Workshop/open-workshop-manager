@@ -463,19 +463,21 @@ class ReputationRouteTests(unittest.TestCase):
         )
         catalog_session = _RatingSession(
             get_map={sql_catalog.Modpack: modpack},
-            execute_results=[[(17, 11, 111, 0, False, True, "demo.jar", 321, "1.1"), (17, 7, 107, 1, True, True, "demo.jar", 321, "1.1")]],
+            execute_results=[[(17, 11, 111, 0, False, True, "demo.jar", 321, "1.1"), (17, 7, 107, 1, True, True, "demo.jar", 321, "1.1")],
+                [(1, 107, 12, "Quality"), (2, 111, 12, "Quality"), (3, 111, 15, "Hidden")]],
         )
 
         with patch.object(
             api_modpack.catalog, "AsyncSessionLocal", return_value=catalog_session
         ), patch.object(
-            api_modpack, "visible_targets", AsyncMock(return_value={7, 11})
+            api_modpack, "visible_targets", AsyncMock(return_value={7, 11, 12})
         ):
             response = self.client.get("/modpacks/17/mods")
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["modpack_id"], 17)
+        self.assertEqual(body["install_separately"], {"12": "Quality"})
         self.assertEqual(
             body["items"],
             [
@@ -542,6 +544,7 @@ class ReputationRouteTests(unittest.TestCase):
                 [(11, 1), (7, 1)],
                 [],  # Existing composition
                 [SimpleNamespace(id=bid,mod_id=mid,edit_revision=0) for bid,mid in [(107,7),(111,11)]],
+                [],  # Separately installed requirements
                 [(17, 7, 107, 0, False, True, "demo.jar", 321, "1.1"), (17, 11, 111, 1, True, True, "demo.jar", 321, "1.1")],
             ],
         )

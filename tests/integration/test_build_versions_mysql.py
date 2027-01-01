@@ -1560,6 +1560,42 @@ class VersionTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone((await s.get(db.ModBuild, draft)).size_unpacked)
 
+    async def test_stub_requirement_survives_pack_publish_without_phantom_file(self):
+        async with self.engine.begin() as conn:
+            await conn.run_sync(db.Base.metadata.create_all)
+        _, addon = await self.file(1, "addon")
+        await self.edit_build(
+            f"/mods/1/builds/{addon}",
+            relations=dict(add=[dict(kind="required", target_mod_id=2)]),
+        )
+        for resolve in (False, True):
+            report = await self.call(
+                "POST", "/mods/build/check", dict(game_id=1, build_ids=[addon], resolve=resolve)
+            )
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["build_ids"], [addon])
+            self.assertEqual(report["warnings"], [
+                dict(code="INSTALL_SEPARATELY", build_id=addon, target_mod_id=2, name="Mod 2")
+            ])
+        url = "/modpacks/1/mods"
+        saved = await self.call(
+            "PATCH", url, dict(revision=0, add=[dict(mod_id=1, build_id=addon)])
+        )
+        self.assertEqual(saved["install_separately"], {"2": "Mod 2"})
+        self.assertEqual(len(saved["items"]), 1)
+        self.assertEqual(await self.call("GET", url), saved)
+        self.hidden = {2}
+        self.assertEqual((await self.call("GET", url))["install_separately"], {})
+        self.hidden.clear()
+        _, dependency = await self.file(2, "downloadable")
+        self.assertEqual((await self.call("GET", url))["install_separately"], {})
+        report = await self.call("POST", "/mods/build/check", dict(game_id=1, build_ids=[addon]))
+        self.assertEqual(report["status"], "invalid")
+        result = await self.call(
+            "POST", "/mods/build/check", dict(game_id=1, build_ids=[addon], resolve=True)
+        )
+        self.assertIn(dependency, result["build_ids"])
+
     async def test_unstable_is_not_a_dependency_or_a_blocker(self):
         async with self.engine.begin() as c:
             await c.run_sync(db.Base.metadata.create_all)

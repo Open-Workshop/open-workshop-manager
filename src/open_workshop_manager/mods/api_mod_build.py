@@ -90,6 +90,23 @@ async def admission(request: Request) -> AsyncIterator[None]:
             del _running[key]
 
 
+def separate_requirements(build_ids):
+    """Only unconditional requirements on published, fileless cards are external."""
+    mod = catalog.Mod
+    return (
+        select(R.id, R.build_id, mod.id, mod.name)
+        .join(mod, mod.id == R.target_mod_id)
+        .where(
+            R.build_id.in_(build_ids), R.kind == "required",
+            R.target_build_id.is_(None), R.any_of_group_id.is_(None),
+            R.lower_version_id.is_(None), R.upper_version_id.is_(None),
+            ~select(relation_tags.c.relation_id).where(relation_tags.c.relation_id == R.id).exists(),
+            mod.condition == 0,
+            ~select(B.id).where(B.mod_id == mod.id, B.status == "published").exists(),
+        )
+    )
+
+
 async def resolve(session, request, payload, budget, authorized_mods=None, affected=None):
     async def read(query):
         budget.spend()
@@ -131,6 +148,7 @@ async def resolve(session, request, payload, budget, authorized_mods=None, affec
     bounds = {}
     rules = defaultdict(list)
     visible = set(roots)
+    separate = defaultdict(dict)
     checked = set(roots)
     expanded = set(roots)
     pending = set(payload.mod_ids)
@@ -170,10 +188,16 @@ async def resolve(session, request, payload, budget, authorized_mods=None, affec
         tags = await tag_map(
             relation_tags, relation_tags.c.relation_id, [r.id for r in rows]
         )
+        external = {}
+        if any(r.kind == "required" and r.target_mod_id in visible for r in rows):
+            external = {rid: name for rid, _, _, name in await read(separate_requirements(ids))}
         boundaries = set()
         pending = set()
         for rule in rows:
             if rule.target_mod_id not in visible:
+                continue
+            if rule.id in external:
+                separate[rule.build_id][rule.target_mod_id] = external[rule.id]
                 continue
             rule.tags = frozenset(tags[rule.id])
             rules[rule.build_id].append(rule)
@@ -203,6 +227,11 @@ async def resolve(session, request, payload, budget, authorized_mods=None, affec
         sort=payload.sort,
         budget=budget,
     )
+    for bid in result["build_ids"]:
+        for mid, name in separate[bid].items():
+            result["warnings"].append({
+                "code": "INSTALL_SEPARATELY", "build_id": bid, "target_mod_id": mid, "name": name,
+            })
     metadata = {
         bid: dict(filename=name, version_name=version, size_direct=size)
         for bid, name, size, version in await read(

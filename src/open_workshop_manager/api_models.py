@@ -428,6 +428,9 @@ class ModpackModsRead(ReadModel):
     revision: int
     modpack_id: int
     items: list[ModpackModRead]
+    install_separately: dict[int, str] = Field(
+        default_factory=dict, description="Required mods without downloads, keyed by mod ID."
+    )
 
 
 class ModpackModUpsert(ApiModel):

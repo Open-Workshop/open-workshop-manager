@@ -379,6 +379,78 @@ class ModBatchQueryTests(unittest.TestCase):
         self.assertIsNotNone(self.session.get(account.ProfileDeletion, 7))
         self.assertEqual(self.session.execute(select(account.blocked_account_creation)).all(), [])
 
+    def test_separate_requirements_respect_visibility_and_build_constraints(self):
+        from open_workshop_manager.mods import api_mod_build as service
+        from open_workshop_manager.modpacks import api_modpack
+
+        catalog.Mod.__table__.create(self.engine)
+        for mid in (1, 2):
+            self.session.add(
+                catalog.Mod(
+                    id=mid, game=1, condition=0, public=0, name="Example",
+                    source="local", downloads=0,
+                )
+            )
+            self.session.add(
+                catalog.ModVersion(
+                    id=mid,
+                    mod_id=mid,
+                    game_id=1,
+                    name="v",
+                    request_id="v",
+                    status="published",
+                    version_order=1,
+                )
+            )
+            self.session.add(
+                catalog.ModBuild(
+                    id=mid,
+                    mod_id=mid,
+                    version_id=mid,
+                    game_id=1,
+                    request_id="b",
+                    file_ref=f"mods/{mid}/builds/test",
+                    filename="m.zip",
+                    pack_format="zip",
+                    status="published",
+                )
+            )
+        for mid in (3, 4):
+            self.session.add(catalog.Mod(
+                id=mid, game=1, condition=0, public=0, name=f"DLC {mid}", source="local", downloads=0,
+            ))
+            self.session.add(catalog.BuildRelation(
+                id=mid, build_id=1, game_id=1, mod_id=1, target_mod_id=mid, kind="required",
+            ))
+        self.session.commit()
+
+        def run(resolve=False):
+            with patch.object(service, "visible_targets", AsyncMock(return_value={1, 2, 3})):
+                return asyncio.run(service.check(
+                    self.adapter, None, service.CheckBuilds(game_id=1, build_ids=[1], resolve=resolve),
+                    authorized_mods={1},
+                ))
+
+        for report in (run(), run(True)):
+            self.assertEqual(report["status"], "ok")
+            self.assertEqual(report["build_ids"], [1])
+            self.assertEqual(report["warnings"], [
+                dict(code="INSTALL_SEPARATELY", build_id=1, target_mod_id=3, name="DLC 3")
+            ])
+        with patch.object(api_modpack, "visible_targets", AsyncMock(return_value={3})):
+            self.assertEqual(asyncio.run(api_modpack._separate_mods(self.adapter, None, [1])), {3: "DLC 3"})
+        self.session.add(catalog.BuildRelation(
+            id=5, build_id=1, game_id=1, mod_id=1, target_mod_id=2, kind="required",
+        ))
+        self.session.commit()
+        self.assertEqual(run()["status"], "invalid")
+        self.assertIn(2, run(True)["build_ids"])
+        # A specific file cannot be satisfied by an external installation.
+        self.session.get(catalog.BuildRelation, 3).target_build_id = 300
+        self.session.commit()
+        self.assertEqual(run(True)["status"], "invalid")
+        self.assertEqual(run()["warnings"], [])
+
     def test_batch_matches_single_mod_results_for_builds(self):
         catalog.Mod.__table__.create(self.engine)
         for mid in (1, 2):

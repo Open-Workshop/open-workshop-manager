@@ -2342,7 +2342,7 @@ class ModListSizeFilterTests(unittest.TestCase):
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["ModpackModsRead"]["properties"]),
-            {"modpack_id", "items", "revision"},
+            {"modpack_id", "items", "revision", "install_separately"},
         )
         self.assertEqual(
             set(schema["components"]["schemas"]["MemberAdd"]["properties"]),
